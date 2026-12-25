@@ -1,0 +1,261 @@
+{
+  "expected_image_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+  "expected_weights_hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+  "mac_tee_core": {
+    "rekor_inclusion_ed25519": {
+      "checkpoint_body": "rekor.staging.threadline.example/ed25519 - 1\n5\nEKJw09EOrSfgd0Ddc8l9bifmn3Os0NlkkQl6JcDHCZg=\n",
+      "checkpoint_signature_b64": "DkUJUdJJwe76RkHnQo1CDnWHE9kQBJVJ34StzXAqn9YFqei7PUhmMYUJ+4QjyTHtyPNNEwZ0V0wUQj07FpWxAQ==",
+      "entry_bytes_b64": "eyJhcGlWZXJzaW9uIjoiMC4wLjEiLCJraW5kIjoiaGFzaGVkcmVrb3JkIiwic3BlYyI6eyJkYXRhIjp7Imhhc2giOnsiYWxnb3JpdGhtIjoic2hhMjU2IiwidmFsdWUiOiI1ODg1ZTBhMDY3YzE4ODA3YzAwZDVmM2EyYjJlNjA1Y2U4NDUwMzQ2ZTE4MzdkMzAzYjk3YTQ3N2M2ZTAzYWM0In0sImltYWdlX2RpZ2VzdCI6InNoYTI1NjozMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwid2VpZ2h0c19oYXNoIjoic2hhMjU2OjQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQifX19",
+      "expected_leaf_hash_hex": "987c587d8cf03e5a4c23cc03490d735d5e697af4d35b899187bf4d2ee6270938",
+      "expected_root_hash_hex": "10a270d3d10ead27e07740dd73c97d6e27e69f73acd0d96491097a25c0c70998",
+      "inclusion_proof_hashes_b64": [
+        "k5go2LzagR8Dn2x5PBW+NogKeuL20Dl1UhzF1J97+8c=",
+        "5MbUjmvBJF43RQ/zjrz2Q9lEO1KofI6XvBuVqPp4/c0=",
+        "I9kRfjer6T/A1XVnuHgH1DTxSwOvNmdthgsTmxu8uXs="
+      ],
+      "inclusion_proof_hashes_hex": [
+        "939828d8bcda811f039f6c793c15be36880a7ae2f6d03975521cc5d49f7bfbc7",
+        "e4c6d48e6bc1245e37450ff38ebcf643d9443b52a87c8e97bc1b95a8fa78fdcd",
+        "23d9117e37abe93fc0d57567b87807d434f14b03af36676d860b139b1bbcb97b"
+      ],
+      "log_id_hex": "7a782dc18cca6830be84fd7f07e72d6eb1d014c61d57d7d012cafa299f1812f3",
+      "log_index": 2,
+      "tree_size": 5
+    },
+    "rekor_inclusion_p256": {
+      "checkpoint_body": "rekor.staging.threadline.example/p256 - 2\n8\nTmCZ9g4KcdZE63N/zSVaMXnOCv+M8nRv0n6WcG8fbYE=\n",
+      "checkpoint_signature_b64": "MEQCIA3pwGTBuem5qgWx/KEqHjSEeneorY1u5oikdc6Is8VTAiBYZMNxxKpuvv37b0FbQtYmKCCevUv/VJmsm7PgP2vzQQ==",
+      "entry_bytes_b64": "eyJhcGlWZXJzaW9uIjoiMC4wLjEiLCJraW5kIjoiaGFzaGVkcmVrb3JkIiwic3BlYyI6eyJkYXRhIjp7Imhhc2giOnsiYWxnb3JpdGhtIjoic2hhMjU2IiwidmFsdWUiOiI1ODg1ZTBhMDY3YzE4ODA3YzAwZDVmM2EyYjJlNjA1Y2U4NDUwMzQ2ZTE4MzdkMzAzYjk3YTQ3N2M2ZTAzYWM0In0sImltYWdlX2RpZ2VzdCI6InNoYTI1NjozMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzIiwid2VpZ2h0c19oYXNoIjoic2hhMjU2OjQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQifX19",
+      "expected_leaf_hash_hex": "987c587d8cf03e5a4c23cc03490d735d5e697af4d35b899187bf4d2ee6270938",
+      "expected_root_hash_hex": "4e6099f60e0a71d644eb737fcd255a3179ce0aff8cf2746fd27e96706f1f6d81",
+      "inclusion_proof_hashes_b64": [
+        "ePfiH1djh98VZQ3Y9wv9C8KIQHMiGs2JC2a6W44DDRE=",
+        "nZt18oaMBuFvS+ibvPW9nxU7dDfGobmWlybUxXfgJAE=",
+        "m7eXsMzajxTQFQ6h0lTXrIhC+fn8efaSdfI1rqga6Jw="
+      ],
+      "inclusion_proof_hashes_hex": [
+        "78f7e21f576387df15650dd8f70bfd0bc2884073221acd890b66ba5b8e030d11",
+        "9d9b75f2868c06e16f4be89bbcf5bd9f153b7437c6a1b9969726d4c577e02401",
+        "9bb797b0ccda8f14d0150ea1d254d7ac8842f9f9fc79f69275f235aea81ae89c"
+      ],
+      "log_id_hex": "917036aaa50b6fed6a6402651a2f7ef1b284535bfdd97a0d3a562249bf5bc78a",
+      "log_index": 5,
+      "tree_size": 8
+    },
+    "roots_v1": {
+      "min_policy_version": 1,
+      "rekor_logs": [
+        {
+          "algorithm": "ed25519",
+          "log_id_hex": "7a782dc18cca6830be84fd7f07e72d6eb1d014c61d57d7d012cafa299f1812f3",
+          "origin": "rekor.staging.threadline.example/ed25519 - 1",
+          "pubkey_b64": "8SH9cfI12Dv1+68YAmDGYCZcP/FGwQrukXx97iZRXjM="
+        },
+        {
+          "algorithm": "ecdsa-p256-sha256",
+          "log_id_hex": "917036aaa50b6fed6a6402651a2f7ef1b284535bfdd97a0d3a562249bf5bc78a",
+          "origin": "rekor.staging.threadline.example/p256 - 2",
+          "pubkey_b64": "BDoO3LCOJXtfRuJoJbvWF2iQ0TGPO9046s2w8HfSiEkt0OpiBGdPJR+vbqNsGEcsvgq+V8J/zm5Uod76ZKXEEm0="
+        }
+      ],
+      "root_keys": [
+        {
+          "ed25519_pubkey_b64": "n6+WzmVJ4QHztkUBa3m2hNUXgqxNE9RIjFGlQUA9zWc=",
+          "key_id": "tl-root-2026-1"
+        },
+        {
+          "ed25519_pubkey_b64": "HafEnFVFhVHT6ozn3nbg2V02oA0qGvrMaNwh6oMXxFY=",
+          "key_id": "tl-root-2026-2"
+        },
+        {
+          "ed25519_pubkey_b64": "91yBKW/+0h83FgyNKzlD4azSyT1aDnBftPWQHa4lr5U=",
+          "key_id": "tl-root-2026-3"
+        }
+      ],
+      "schema_version": 1,
+      "signature_threshold": 2
+    },
+    "signed_policy_envelope": {
+      "canonical_payload_b64": "eyJhbGxvd2VkX2ltYWdlX2RpZ2VzdHMiOlsic2hhMjU2OjMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMiXSwiYWxsb3dlZF93ZWlnaHRzX2hhc2hlcyI6WyJzaGEyNTY6NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NCJdLCJhbGxvd2VkX3pvbmVfcHJlZml4ZXMiOlsidXMtIl0sImV4cGlyZXNfYXQiOjE4MDI1OTIwMDAsImlzc3VlZF9hdCI6MTc5OTk5NjQwMCwibWluX3N3dmVyc2lvbiI6MjYxMTAwLCJwb2xpY3lfdmVyc2lvbiI6MiwicHJvamVjdF9pZCI6InRocmVhZGxpbmUtc3RhZ2luZy0wMSIsInJlcHJvZHVjaWJsZV9idWlsZF9yZWNpcGUiOnsiY29tcHJlc3Npb24iOiJnemlwIiwiY29tcHJlc3Npb25fbGV2ZWwiOjksImZvcmNlX2NvbXByZXNzaW9uIjp0cnVlLCJnaXRfY29tbWl0IjoiYTFiMmMzZDRlNWY2YTFiMmMzZDRlNWY2YTFiMmMzZDRlNWY2YTFiMiIsInByb3ZlbmFuY2VfaW5saW5lIjpmYWxzZSwicmV3cml0ZV90aW1lc3RhbXAiOnRydWUsInNib21faW5saW5lIjpmYWxzZSwic291cmNlX2RhdGVfZXBvY2giOjE3OTk5OTY0MDB9LCJyb2xlcyI6eyJjb29yZGluYXRvciI6InNoYTI1NjoxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwiaW5mZXJlbmNlIjoic2hhMjU2OjMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMiLCJ3b3JrZXIiOiJzaGEyNTY6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9LCJzZXJ2aWNlX2FjY291bnQiOiJ0bC1pbmZlcmVuY2Utc2FAdGhyZWFkbGluZS1zdGFnaW5nLTAxLmlhbS5nc2VydmljZWFjY291bnQuY29tIn0=",
+      "policy_sha256_hex": "5885e0a067c18807c00d5f3a2b2e605ce8450346e1837d303b97a477c6e03ac4",
+      "signatures": [
+        {
+          "key_id": "tl-root-2026-1",
+          "signature_b64": "m3RM6suS9dLr8CT636poUmpv6w8aAV/578D7pvJXeyw84vsPHBUTCXjgfGhrGZ360g2e3Peu1485ecF8d0AvAg=="
+        },
+        {
+          "key_id": "tl-root-2026-3",
+          "signature_b64": "8FrEcvmhQUwlyXqP6tA4XYmmWc8k6ERkaZULihm+weSUnxluPaiddvNegWjv1wpccqvIRbDgdVHERc0KOJ0ADA=="
+        }
+      ]
+    }
+  },
+  "now_epoch": 1800000000,
+  "python_trust_bundle": {
+    "release_sha256": "03598b877e5ffad9e9be51b11f656c4d111a0dde419d82c659a80339b0422ec0",
+    "roots_v1": {
+      "checkpoint_algorithm": "ecdsa-p256-sha256",
+      "checkpoint_origin": "rekor.staging.threadline.example - 1",
+      "checkpoint_spki_der": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7yyMIxWj6bS6jW1U7xaZ4YfJBjhLPs89lbwBDPDF36b6xnY9GK3KU1rHjLJlxJ5pLGos4b7funcFWMS0VnMj7g==",
+      "log_id": "8a11484c60adac28f695b4e7a85b615500e98697222930ba21f630a0ac06e7b7",
+      "note_hint": "14319328",
+      "note_signer": "rekor.staging.threadline.example",
+      "policy": {
+        "allowed_zone_prefixes": [
+          "us-"
+        ],
+        "inference_gpu": "h100-spt",
+        "min_swversion": 261100,
+        "profile": "threadline-cs-v1",
+        "project_id": "threadline-staging-01",
+        "service_accounts": {
+          "coordinator": "tl-coordinator-sa@threadline-staging-01.iam.gserviceaccount.com",
+          "inference": "tl-inference-sa@threadline-staging-01.iam.gserviceaccount.com",
+          "worker": "tl-worker-sa@threadline-staging-01.iam.gserviceaccount.com"
+        },
+        "wif_cel_sha256": {
+          "coordinator": "c55b6f1ce00731c9bdd4a30ec80bb374538a333b7c7fd2e5a1f990574e3bad15",
+          "inference": "80851a0bd0d80f4590b683fb09543b720c019336eb7d89e31619b305b730793c",
+          "worker": "e06913164edcfc84cdb672277dee8ee4c90a63fe9f61e46f6777c81755ec1ed1"
+        },
+        "worker_gpu": "h100-spt"
+      },
+      "release_spki_der": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVYW9ll9a0hWwdunynvzn0sIUPJCZ4Dy/EoeNpKDdpLrX2bXFjJL2Sm4Wsxf6FtPFGo79GlHSH8137m6KcQZ4Og==",
+      "repositories": {
+        "coordinator": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/coordinator",
+        "inference": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/inference",
+        "worker": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/worker"
+      },
+      "schema_version": "threadline-roots-v1",
+      "set_spki_der": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVtnhvdsCxPw0+jVAJohX9Va1QAFsz40tSIRljZlyb0okUhbgL2bc9ze1e5sQIENIh7BdiJrwAJRzt92GB1GeeQ==",
+      "source_repo": "https://github.com/byblio/threadline",
+      "valid_from": 1799996400,
+      "valid_until": 1802592000,
+      "version": 1
+    },
+    "trust_bundle_envelope": {
+      "payload": {
+        "git_commit": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+        "policy": {
+          "allowed_zone_prefixes": [
+            "us-"
+          ],
+          "inference_gpu": "h100-spt",
+          "min_swversion": 261100,
+          "profile": "threadline-cs-v1",
+          "project_id": "threadline-staging-01",
+          "service_accounts": {
+            "coordinator": "tl-coordinator-sa@threadline-staging-01.iam.gserviceaccount.com",
+            "inference": "tl-inference-sa@threadline-staging-01.iam.gserviceaccount.com",
+            "worker": "tl-worker-sa@threadline-staging-01.iam.gserviceaccount.com"
+          },
+          "wif_cel_sha256": {
+            "coordinator": "c55b6f1ce00731c9bdd4a30ec80bb374538a333b7c7fd2e5a1f990574e3bad15",
+            "inference": "80851a0bd0d80f4590b683fb09543b720c019336eb7d89e31619b305b730793c",
+            "worker": "e06913164edcfc84cdb672277dee8ee4c90a63fe9f61e46f6777c81755ec1ed1"
+          },
+          "worker_gpu": "h100-spt"
+        },
+        "release_id": "v1.0.0-staging.1",
+        "roles": {
+          "coordinator": {
+            "dockerfile_sha256": "962fa1380966850e0c769aa49b409d93097c8b06dae309fd56ad986f87a7cd64",
+            "image_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "inputs_tree_sha256": "962fa1380966850e0c769aa49b409d93097c8b06dae309fd56ad986f87a7cd64",
+            "materials_sha256": "962fa1380966850e0c769aa49b409d93097c8b06dae309fd56ad986f87a7cd64",
+            "media_type": "application/vnd.oci.image.manifest.v1+json",
+            "platform": "linux/amd64",
+            "repository": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/coordinator",
+            "reproducible_build_flags": {
+              "buildkit_image": "sha256:c2b38c181e69d57ded9bada28b681099a4f649d27fbca724bc4e0946640de5b5",
+              "compression": "gzip",
+              "compression_level": 9,
+              "force_compression": true,
+              "frontend_image": "sha256:4be5db49d40cb158cc0c571ff5e77f68ba20d42d29f7c696cb0e754f006219e7",
+              "provenance_inline": false,
+              "rewrite_timestamp": true,
+              "root": false,
+              "sbom_inline": false,
+              "source_date_epoch": 1799996400,
+              "target": "default"
+            }
+          },
+          "inference": {
+            "dockerfile_sha256": "8178d117d8cd710a23a6f78149638b5205e146c83b14965cc4d9dd69703228f0",
+            "image_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "inputs_tree_sha256": "8178d117d8cd710a23a6f78149638b5205e146c83b14965cc4d9dd69703228f0",
+            "materials_sha256": "8178d117d8cd710a23a6f78149638b5205e146c83b14965cc4d9dd69703228f0",
+            "media_type": "application/vnd.oci.image.manifest.v1+json",
+            "platform": "linux/amd64",
+            "repository": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/inference",
+            "reproducible_build_flags": {
+              "buildkit_image": "sha256:c2b38c181e69d57ded9bada28b681099a4f649d27fbca724bc4e0946640de5b5",
+              "compression": "gzip",
+              "compression_level": 9,
+              "force_compression": true,
+              "frontend_image": "sha256:4be5db49d40cb158cc0c571ff5e77f68ba20d42d29f7c696cb0e754f006219e7",
+              "provenance_inline": false,
+              "rewrite_timestamp": true,
+              "root": false,
+              "sbom_inline": false,
+              "source_date_epoch": 1799996400,
+              "target": "confidential"
+            }
+          },
+          "worker": {
+            "dockerfile_sha256": "3de013bdebad79e5176fdaf6ae2d7d8b939c121ef20ba79ccdced52cd00820aa",
+            "image_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "inputs_tree_sha256": "3de013bdebad79e5176fdaf6ae2d7d8b939c121ef20ba79ccdced52cd00820aa",
+            "materials_sha256": "3de013bdebad79e5176fdaf6ae2d7d8b939c121ef20ba79ccdced52cd00820aa",
+            "media_type": "application/vnd.oci.image.manifest.v1+json",
+            "platform": "linux/amd64",
+            "repository": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/worker",
+            "reproducible_build_flags": {
+              "buildkit_image": "sha256:c2b38c181e69d57ded9bada28b681099a4f649d27fbca724bc4e0946640de5b5",
+              "compression": "gzip",
+              "compression_level": 9,
+              "force_compression": true,
+              "frontend_image": "sha256:4be5db49d40cb158cc0c571ff5e77f68ba20d42d29f7c696cb0e754f006219e7",
+              "provenance_inline": false,
+              "rewrite_timestamp": true,
+              "root": false,
+              "sbom_inline": false,
+              "source_date_epoch": 1799996400,
+              "target": "default"
+            }
+          }
+        },
+        "schema_version": "threadline-release-v1",
+        "sequence": 2,
+        "source_repo": "https://github.com/byblio/threadline",
+        "valid_from": 1799996400,
+        "valid_until": 1802592000
+      },
+      "rekor": {
+        "canonicalized_body": "eyJhcGlWZXJzaW9uIjoiMC4wLjEiLCJraW5kIjoiaGFzaGVkcmVrb3JkIiwic3BlYyI6eyJkYXRhIjp7Imhhc2giOnsiYWxnb3JpdGhtIjoic2hhMjU2IiwidmFsdWUiOiIwMzU5OGI4NzdlNWZmYWQ5ZTliZTUxYjExZjY1NmM0ZDExMWEwZGRlNDE5ZDgyYzY1OWE4MDMzOWIwNDIyZWMwIn19LCJzaWduYXR1cmUiOnsiY29udGVudCI6Ik1FVUNJUUN6YiswWnFUbUxHVWk0SGZhY05FSmZNRWlLN2V2TXZNdVd5Ukl3WkZhOUdnSWdGWktYcnEzVjF6eTlhNEhRcXhHeG5OOG5mM1dubDlkM2JOZXQzVDNMaDlNPSIsInB1YmxpY0tleSI6eyJjb250ZW50IjoiTFMwdExTMUNSVWRKVGlCUVZVSk1TVU1nUzBWWkxTMHRMUzBLVFVacmQwVjNXVWhMYjFwSmVtb3dRMEZSV1VsTGIxcEplbW93UkVGUlkwUlJaMEZGVmxsWE9XeHNPV0V3YUZkM1pIVnVlVzUyZW00d2MwbFZVRXBEV2dvMFJIa3ZSVzlsVG5CTFJHUndUSEpZTW1KWVJtcEtUREpUYlRSWGMzaG1Oa1owVUVaSGJ6YzVSMnhJVTBnNE1UTTNiVFpMWTFGYU5FOW5QVDBLTFMwdExTMUZUa1FnVUZWQ1RFbERJRXRGV1MwdExTMHRDZz09In19fX0=",
+        "inclusion_proof": {
+          "hashes": [
+            "b5fb3b548f6498634017b886cbcfc24f7349903fab676bb8ed9d02ea628c678d",
+            "4126865ab8bef7144a5e0eb725bdd1c6a5853706feb9bd960a50d76d0b3a2907",
+            "e11e8f730e441e1f3adb2fe8b8d2c8c445525b24b8d320f99249b4bf26fd9f7e"
+          ],
+          "root_hash": "c230926903a47bacc4cb2c5eab11338a35c01bdebeadd9e0784cbd1a08ffe57e",
+          "tree_size": 5
+        },
+        "integrated_time": 1800000000,
+        "log_id": "8a11484c60adac28f695b4e7a85b615500e98697222930ba21f630a0ac06e7b7",
+        "log_index": 2,
+        "profile": "rekor-v1-hashedrekord-p256",
+        "signed_checkpoint": "cmVrb3Iuc3RhZ2luZy50aHJlYWRsaW5lLmV4YW1wbGUgLSAxCjUKd2pDU2FRT2tlNnpFeXl4ZXF4RXppalhBRzk2K3JkbmdlRXk5R2dqLzVYND0KCuKAlCByZWtvci5zdGFnaW5nLnRocmVhZGxpbmUuZXhhbXBsZSBGREdUS0RCRkFpRUF6QW5OV3Ribjc1YlJzc2J5b1VYd0pCNEJ2Mng4My9Wb1BKaEIxcTNYZnkwQ0lCb2thZUo4SFB5ZXpyUXFKcm1zM2hmVUxZaDRqUVRpbHBVRjVsVnk5UDNNCg==",
+        "signed_entry_timestamp": "MEUCIQD6HkSY/zbsWMMgtohiPx6MHg68LG1FJ6QvXH1zWse7YQIgeIjFIrRFnXfq4ENvOOgu/dH+6aVsyWyIv9hx6UE9rf0="
+      },
+      "release_signature": {
+        "algorithm": "ecdsa-p256-sha256",
+        "der": "MEUCIQCzb+0ZqTmLGUi4HfacNEJfMEiK7evMvMuWyRIwZFa9GgIgFZKXrq3V1zy9a4HQqxGxnN8nf3Wnl9d3bNet3T3Lh9M=",
+        "key_id": "661c30278f49d7f0f6a0281a9815941405bb91c6013786e2215844e75a15c942"
+      },
+      "schema_version": "trust-bundle-v1"
+    }
+  },
+  "schema_version": "threadline-release-rekor-fixture-v1"
+}

@@ -1,0 +1,20 @@
+{
+  "about": "What the FlashInfer 0.7.7 jit-cache wheels ship, read from their zip central directories (github.com/flashinfer-ai/flashinfer releases v0.7.7), and what flashinfer-python 0.7.7 and vLLM d85892a64 do with them. The shim is a 4 KB pure-Python wheel; each provider is a data-only wheel.",
+  "shim": {
+    "distribution": "flashinfer-jit-cache",
+    "version": "0.7.7+cu130",
+    "sha256_x86_64": "7dc8f5fef8f61542f12314684107b61909dcf271e749879133d1ccd135736e9c",
+    "python_files": ["flashinfer_jit_cache/__init__.py", "flashinfer_jit_cache/_build_meta.py"],
+    "requires_dist": ["flashinfer-jit-cache-sm100a==0.7.7+cu130", "flashinfer-jit-cache-sm103a==0.7.7+cu130", "flashinfer-jit-cache-sm120f==0.7.7+cu130", "flashinfer-jit-cache-sm80==0.7.7+cu130", "flashinfer-jit-cache-sm89==0.7.7+cu130", "flashinfer-jit-cache-sm90a==0.7.7+cu130"]
+  },
+  "provider_sm90a": {
+    "distribution": "flashinfer-jit-cache-sm90a",
+    "version": "0.7.7+cu130",
+    "python_files": ["flashinfer_jit_cache/providers/sm90a/__init__.py", "flashinfer_jit_cache/providers/sm90a/_build_meta.py"],
+    "entry_points": {"flashinfer.jit_cache.providers": "sm90a = flashinfer_jit_cache.providers.sm90a:get_provider"}
+  },
+  "consumers": {
+    "flashinfer/jit/env.py (0.7.7)": "has_flashinfer_jit_cache() is find_spec('flashinfer_jit_cache'); _get_aot_providers() then reads flashinfer_jit_cache.__version__ and calls flashinfer_jit_cache.get_jit_cache_providers() at import time of flashinfer, catching only RuntimeError",
+    "vllm/utils/flashinfer.py (d85892a64)": "warn_if_flashinfer_kernels_missing() reads the version of the DISTRIBUTION 'flashinfer-jit-cache' (the shim) and warns that kernels will be downloaded and compiled when it is absent or differs from flashinfer-python"
+  }
+}

@@ -1,0 +1,122 @@
+# syntax=docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+# Direct-Attested Private TEE Generation Image (Qwen 4 35B-A3B-FP8, public-only reproducible worker)
+#
+# Single co-located a3-highgpu-1g Confidential Space H100 CC image:
+#   - 100% public source & upstream dependencies — byte-for-byte reproducible from the public repo
+#   - Closed extraction archive and model weights are NOT baked in; they are hash-pinned in
+#     /opt/threadline/closed-pins.json, fetched at boot, SHA-256-verified, and loaded strictly inside jails
+#   - Built FROM the shared Qwen 4 runtime image (Dockerfile.qwen4-runtime) by digest or local OCI layout
+#   - ZERO cloud LLM SDKs or credentials
+#   - Rootless 10001:10001 with allowlist-seccomp & networkless extraction/render jails
+
+# The runtime image by digest (qwen4_runtime.runtime_image_ref()) or local OCI layout via repro_build.py.
+# No default, so a build that does not name it fails instead of building on an unpinned vLLM.
+ARG QWEN4_RUNTIME_IMAGE
+FROM ${QWEN4_RUNTIME_IMAGE} AS teegen-qwen4
+
+ARG SOURCE_DATE_EPOCH
+ARG TL_RUN_AS=10001:10001
+ARG BROKER_ROOTS_PATH=macapp/Resources/TEE/roots-v1.json
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONNOUSERSITE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HOME=/tmp \
+    TMPDIR=/tmp \
+    XDG_CACHE_HOME=/tmp/xdg_cache \
+    VLLM_CACHE_ROOT=/tmp/vllm_cache \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor \
+    VLLM_NO_USAGE_STATS=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    DO_NOT_TRACK=1 \
+    TEEGEN_MODEL_FAMILY=qwen4_multilora \
+    TEEGEN_MODEL_PATH=/opt/tl-artifacts/weights \
+    TEEGEN_MODEL_NAME=qwen4-r1-fp8 \
+    TEEGEN_VLLM_UDS=/dev/shm/vllm.sock \
+    TEEGEN_RUNTIME_MANIFEST=/opt/threadline/closed-pins.json \
+    PYTHONPATH=/app/tee_platform/src:/opt/threadline:/opt/threadline/tee:/opt/threadline/perimeter-deps:/opt/threadline/dial_render
+
+WORKDIR /opt/threadline/tee
+
+# Fail fast if the runtime lacks a flag the launcher passes (tee_platform build_vllm_command for the single-model recipe: fp8 KV, MTP 2,
+# 128 sequences, 16384 batched tokens, chunked prefill, no LoRA). A test keeps this list equal to that argv. The flags that vLLM builds from
+# dataclass fields (--trust-remote-code, --uds, --disable-uvicorn-access-log) are checked by their field names.
+RUN which python3 && python3 -B --version && which vllm \
+ && python3 -B -c "import tiktoken" \
+ && test -n "${TL_QWEN4_RUNTIME_ID}" \
+ && VLLM_DIR="$(python3 -B -c 'import importlib.util, pathlib; spec = importlib.util.find_spec("vllm"); assert spec and spec.origin; print(pathlib.Path(spec.origin).parent)')" \
+ && grep -q -- '"--served-model-name"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--kv-cache-dtype"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--attention-config"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--enable-log-requests"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--structured-outputs-config"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--max-model-len"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--max-num-seqs"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--max-num-batched-tokens"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--enable-chunked-prefill"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--gpu-memory-utilization"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--reasoning-parser"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--language-model-only"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--enable-prefix-caching"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--prefix-caching-hash-algo"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- '"--speculative-config"' "${VLLM_DIR}/engine/arg_utils.py" \
+ && grep -q -- 'uds: str' "${VLLM_DIR}/entrypoints/common/cli_args.py" \
+ && grep -q -- 'disable_uvicorn_access_log: ' "${VLLM_DIR}/entrypoints/common/cli_args.py" \
+ && grep -rq -- 'indexer_kv_dtype' "${VLLM_DIR}/config" \
+ && grep -q -- 'VLLM_API_KEY' "${VLLM_DIR}/envs.py" \
+ && grep -q -- 'VLLM_USE_RUST_FRONTEND' "${VLLM_DIR}/envs.py" \
+ && grep -rq -- 'cache_salt' "${VLLM_DIR}/entrypoints/openai" \
+ && grep -q -- '"qwen4"' "${VLLM_DIR}/reasoning/__init__.py" \
+ && ! grep -rq -- 'disable-log-requests' "${VLLM_DIR}/engine" "${VLLM_DIR}/entrypoints"
+
+# Hash-locked service dependencies (requirements.inference.lock) — zero cloud LLM SDKs.
+COPY tee/infra/gcp/images/requirements.inference.lock /tmp/perimeter-requirements.lock
+RUN python3 -B -m pip install --no-cache-dir --no-compile --require-hashes --no-deps --only-binary=:all: \
+        --target /opt/threadline/perimeter-deps -r /tmp/perimeter-requirements.lock \
+ && rm -f /tmp/perimeter-requirements.lock \
+ && python3 -B -c "import pathlib; root = pathlib.Path('/opt/threadline/perimeter-deps'); [p.unlink() for p in sorted(root.rglob('direct_url.json'))]; [p.write_text('\n'.join(sorted(p.read_text(encoding='utf-8').splitlines())) + '\n', encoding='utf-8') for p in sorted(root.rglob('*.dist-info/RECORD'))]; [p.unlink() for p in sorted(root.rglob('*.pyc'))]"
+
+# Open-source security perimeter, closed-artifact hash pins, trust verification, platform jails, and offline HTML renderer.
+COPY tee/gen_perimeter/ /opt/threadline/tee/gen_perimeter/
+COPY tee/gen_perimeter/closed-pins.json /opt/threadline/closed-pins.json
+COPY tee/key_broker/__init__.py tee/key_broker/protocol.py /opt/threadline/tee/key_broker/
+COPY tee/verify/__init__.py tee/verify/release_sign.py tee/verify/trust_bundle.py /opt/threadline/tee/verify/
+COPY ${BROKER_ROOTS_PATH} /opt/threadline/roots-v1.json
+COPY tee_platform/src/tee_platform/__init__.py /app/tee_platform/src/tee_platform/__init__.py
+COPY tee_platform/src/tee_platform/core/ /app/tee_platform/src/tee_platform/core/
+COPY tee_platform/src/tee_platform/perimeter/ /app/tee_platform/src/tee_platform/perimeter/
+COPY tee/dial_render/dial_pkg/ /opt/threadline/dial_render/dial_pkg/
+
+# Deterministic unprivileged runtime user 10001:10001 (fixed sp_lstchg=0, no useradd/shadow day drift); read-only code & deps.
+# /opt/tl-artifacts (0700, 10001:10001) holds boot-fetched hash-verified weights & closed archive OUTSIDE /tmp and pool_root.
+RUN printf 'threadline:x:10001:\n' >> /etc/group \
+ && printf 'threadline:x:10001:10001::/nonexistent:/usr/sbin/nologin\n' >> /etc/passwd \
+ && printf 'threadline:!:0:0:99999:7:::\n' >> /etc/shadow \
+ && install -d -o 10001 -g 10001 -m 0700 /opt/tl-artifacts \
+ && chmod 0444 /opt/threadline/roots-v1.json /opt/threadline/closed-pins.json \
+ && chmod 1777 /tmp \
+ && chmod -R a+rX,a-w /opt/threadline/tee /opt/threadline/perimeter-deps /opt/threadline/dial_render /app/tee_platform /opt/threadline/roots-v1.json /opt/threadline/closed-pins.json
+
+# Confidential Space 261100+ launch policy labels (fail closed: no overrides, no log redirect, no memory monitoring).
+LABEL "tee.launch_policy.allow_cmd_override"="false" \
+      "tee.launch_policy.allow_env_override"="" \
+      "tee.launch_policy.log_redirect"="never" \
+      "tee.launch_policy.monitoring_memory_allow"="never" \
+      "org.threadline.role"="tee-gen" \
+      "org.threadline.cs_min_swversion"="261100"
+
+USER ${TL_RUN_AS}
+# The finished image imports its public modules, cannot import the closed package, and holds the public file layout only.
+RUN python3 -B -c "import importlib.util, json, os, pathlib, gen_perimeter.runner, gen_perimeter.batch_supervisor, gen_perimeter.box, gen_perimeter.page; \
+from tee.verify import release_sign, trust_bundle; from dial_pkg.dial_explorer import render_dial_html; assert callable(render_dial_html); \
+pins = json.loads(pathlib.Path('/opt/threadline/closed-pins.json').read_text(encoding='utf-8')); assert pins.get('schema') == 'threadline-closed-pins-v1'; \
+assert importlib.util.find_spec('closed_box') is None, 'closed code is importable in the public worker image'; \
+layout = {'/app/tee_platform/src': ['tee_platform'], '/opt/threadline': ['closed-pins.json', 'dial_render', 'perimeter-deps', 'roots-v1.json', 'tee'], '/opt/threadline/dial_render': ['dial_pkg'], '/opt/threadline/tee': ['gen_perimeter', 'key_broker', 'verify'], '/opt/threadline/tee/key_broker': ['__init__.py', 'protocol.py']}; \
+assert all(sorted(os.listdir(d)) == names for d, names in layout.items()), {d: sorted(os.listdir(d)) for d in layout}; \
+public = ['__init__.py', 'artifact_loader.py', 'batch_supervisor.py', 'box.py', 'c7_canary_harness.py', 'cache_probe.py', 'closed-pins.json', 'decryptor.py', 'model_files.py', 'page.py', 'protocol.py', 'provenance.py', 'recipe_env.py', 'runner.py', 'sealer.py', 'serving.py', 'vllm_launcher.py']; \
+unexpected = sorted(set(os.listdir('/opt/threadline/tee/gen_perimeter')) - set(public)); assert not unexpected, unexpected"
+
+ENTRYPOINT ["python3", "-m", "gen_perimeter.runner"]

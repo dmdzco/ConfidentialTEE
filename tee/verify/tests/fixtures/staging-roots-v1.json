@@ -1,0 +1,40 @@
+{
+  "checkpoint_algorithm": "ecdsa-p256-sha256",
+  "checkpoint_origin": "rekor.staging.threadline.example - 1",
+  "checkpoint_spki_der": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7yyMIxWj6bS6jW1U7xaZ4YfJBjhLPs89lbwBDPDF36b6xnY9GK3KU1rHjLJlxJ5pLGos4b7funcFWMS0VnMj7g==",
+  "log_id": "8a11484c60adac28f695b4e7a85b615500e98697222930ba21f630a0ac06e7b7",
+  "note_hint": "14319328",
+  "note_signer": "rekor.staging.threadline.example",
+  "policy": {
+    "allowed_zone_prefixes": [
+      "us-"
+    ],
+    "inference_gpu": "h100-spt",
+    "min_swversion": 261100,
+    "profile": "threadline-cs-v1",
+    "project_id": "threadline-staging-01",
+    "service_accounts": {
+      "coordinator": "tl-coordinator-sa@threadline-staging-01.iam.gserviceaccount.com",
+      "inference": "tl-inference-sa@threadline-staging-01.iam.gserviceaccount.com",
+      "worker": "tl-worker-sa@threadline-staging-01.iam.gserviceaccount.com"
+    },
+    "wif_cel_sha256": {
+      "coordinator": "c55b6f1ce00731c9bdd4a30ec80bb374538a333b7c7fd2e5a1f990574e3bad15",
+      "inference": "80851a0bd0d80f4590b683fb09543b720c019336eb7d89e31619b305b730793c",
+      "worker": "e06913164edcfc84cdb672277dee8ee4c90a63fe9f61e46f6777c81755ec1ed1"
+    },
+    "worker_gpu": "h100-spt"
+  },
+  "release_spki_der": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVYW9ll9a0hWwdunynvzn0sIUPJCZ4Dy/EoeNpKDdpLrX2bXFjJL2Sm4Wsxf6FtPFGo79GlHSH8137m6KcQZ4Og==",
+  "repositories": {
+    "coordinator": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/coordinator",
+    "inference": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/inference",
+    "worker": "us-docker.pkg.dev/threadline-staging-01/threadline-tee/worker"
+  },
+  "schema_version": "threadline-roots-v1",
+  "set_spki_der": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVtnhvdsCxPw0+jVAJohX9Va1QAFsz40tSIRljZlyb0okUhbgL2bc9ze1e5sQIENIh7BdiJrwAJRzt92GB1GeeQ==",
+  "source_repo": "https://github.com/byblio/threadline",
+  "valid_from": 1799996400,
+  "valid_until": 1802592000,
+  "version": 1
+}

@@ -1,0 +1,21 @@
+{
+  "min_broker_release_version": 1,
+  "min_policy_version": 1,
+  "rekor_logs": [
+    {
+      "algorithm": "ecdsa-p256-sha256",
+      "log_id_hex": "c0d23d6ad406973f9559f3ba2d1ca01f84147d8ffc5b8445c224f98b9591801d",
+      "origin": "rekor.sigstore.dev - 4550998590437189948",
+      "pubkey_b64": "BNhtmPtrWm3U1eQXBogSMdGvXwBcK5AW5i0hrZLOC96l+smGNM7nwZ4QvFK/4sueRoVj//QP22Ni4Qt9DPfkWLc="
+    }
+  ],
+  "root_keys": [
+    {
+      "algorithm": "ecdsa-p256-sha256",
+      "key_id": "tl-root-1",
+      "pubkey_b64": "BHhxM/+RltobobplFnFVPI3dApGuYzMq3uAtZEXNojMFc+5qxvF1TpqlodtAK4fbsfC9WhF8FXh6kIGSdctIX84="
+    }
+  ],
+  "schema_version": 1,
+  "signature_threshold": 1
+}
