@@ -75,6 +75,7 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         #expect(opened.images == [workerImage] && opened.weights == [weights])
         #expect(grant.job.brokerBootID == bootID)  // from the broker's own evidence: the caller names none
         #expect(grant.job.brokerSignPublicKey == job.broker.signing.publicKey.rawRepresentation)
+        #expect(grant.job.brokerImageDigest == brokerImage)  // from its token
         #expect(grant.job.terms == job.terms && grant.job.parkedAt == now)
         let stored = try JSONEncoder().encode(grant.job)
         #expect(try JSONDecoder().decode(TLParkedJob.self, from: stored) == grant.job)
@@ -129,6 +130,131 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
             }
         }
         _ = try job.seal(nonce: nonce, evidence: evidence)
+    }
+
+    /// The worker opens its input by this manifest with these keys. A mix-up must show before the job is parked.
+    @Test func theInputManifestMustBeTheOneInTheTermsAndNameExactlyTheKeys() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        let evidence = try job.broker.evidence(for: nonce)
+        let key = job.bundle.memberKey
+        func refuse(
+            _ what: String, terms: TLJobTerms? = nil, manifest: Data? = nil, keys: [String: SecretBytes]? = nil
+        ) {
+            #expect(throws: TLCoreError.invalidArgument, "\(what)") {
+                try job.seal(nonce: nonce, evidence: evidence, terms: terms, manifest: manifest, bundleKeys: keys)
+            }
+        }
+        /// Terms that commit to `manifest`, whatever it is.
+        func terms(for manifest: Data) -> TLJobTerms {
+            var terms = job.terms
+            terms.inputManifestSha256 = hex(sha256(manifest))
+            return terms
+        }
+        let (other, _) = try TLSealedBundle.inputManifest(["bundle-2": job.bundle.meta])
+        refuse("another manifest than the terms name", manifest: other)
+        refuse("another hash", terms: terms(for: other))
+        refuse("another bundle", terms: terms(for: other), manifest: other)
+        refuse("another name", keys: ["bundle-2": key])
+        refuse("another key", keys: ["bundle-1": SecretBytes(copying: TestJob.randomKey())])
+        refuse("one key too many", keys: ["bundle-1": key, "bundle-2": key])
+        refuse("no key", keys: [:])
+        let meta: [W] = [
+            .text(job.bundle.meta.ciphertextSha256), .text(job.bundle.meta.keySha256),
+            .int(Int64(job.bundle.meta.chunkCount)), .int(Int64(job.bundle.meta.totalCiphertextBytes)),
+        ]
+        #expect(job.inputManifest == wire([.map(["bundle-1": meta])]))
+        let entry = W.text("bundle-1").data + W.join(meta)
+        let twice = Data([4, 0, 0, 0, 2]) + entry + entry
+        for manifest in [Data(), Data([4]), job.inputManifest.dropLast(), job.inputManifest + [0], twice] {
+            refuse("malformed", terms: terms(for: manifest), manifest: manifest)
+        }
+        refuse("one bundle named twice", terms: terms(for: twice), manifest: twice, keys: ["bundle-1": key, "b": key])
+        _ = try job.seal(nonce: nonce, evidence: evidence)  // the same nonce still works
+    }
+
+    @Test func aGrantThatRustRefusesLeavesTheNonce() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        let evidence = try job.broker.evidence(for: nonce)
+        let changes: [(inout TLJobTerms) -> Void] = [
+            { $0.allowedImageDigests = Array(repeating: workerImage, count: 65) },
+            { $0.allowedWeightsHashes = Array(repeating: weights, count: 65) }, { $0.notAfter = now + 3601 },
+        ]
+        for change in changes {
+            var terms = job.terms
+            change(&terms)
+            #expect(throws: TLCoreError.crypto) { try job.seal(nonce: nonce, evidence: evidence, terms: terms) }
+        }
+        _ = try job.seal(nonce: nonce, evidence: evidence)
+        #expect(throws: TLCoreError.nonce) { try job.seal(nonce: nonce, evidence: evidence) }
+    }
+
+    // MARK: Cancel and acknowledgements
+
+    @Test func aCancelIsSignedForThisGrantOnly() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let seed = SecretBytes(copying: job.tenantSeed)
+        let tenant = try Curve25519.Signing.PrivateKey(rawRepresentation: job.tenantSeed).publicKey
+        let signature = try TLCoreBridge.signCancel(for: grant.job, tenantSeed: seed)
+        func message(_ digest: String) -> Data {
+            signingInput("tl.cancel/v4", aad("tl.cancel/v4", "job-1", job.tenantID, bootID, digest))
+        }
+        #expect(signature.count == 64 && tenant.isValidSignature(signature, for: message(grant.job.grantDigest)))
+        // The same job id parked again is another grant.
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        var terms = job.terms
+        terms.notAfter -= 1
+        let again = try job.seal(nonce: nonce, evidence: job.broker.evidence(for: nonce), terms: terms)
+        #expect(again.job.grantDigest != grant.job.grantDigest)
+        #expect(!tenant.isValidSignature(signature, for: message(again.job.grantDigest)))
+
+        var body = try WireReader(try TLCoreBridge.cancelRequest(for: grant.job, tenantSeed: seed))
+        #expect(body.text() == "job-1")
+        #expect(tenant.isValidSignature(body.bytes(), for: message(grant.job.grantDigest)) && body.isAtEnd)
+
+        #expect(throws: TLCoreError.crypto) {
+            try TLCoreBridge.signCancel(for: grant.job, tenantSeed: SecretBytes(copying: TestJob.randomKey()))
+        }
+        #expect(throws: TLCoreError.invalidArgument) {
+            try TLCoreBridge.signCancel(for: grant.job, tenantSeed: SecretBytes(zeroed: 31))
+        }
+    }
+
+    @Test func aBrokersAnswerCountsOnlyForTheGrantItSigned() throws {
+        let job = try TestJob()
+        let parked = try job.park().job
+        let (park, cancel) = (try job.broker.parkAck(parked), try job.broker.cancelAck(parked))
+        let asParked = try TLCoreBridge.verifyParkAck(park, for: parked)
+        #expect(asParked == TLBrokerAck(status: "parked", instancesServed: 0, maxInstances: 0))
+        let asCancelled = try TLCoreBridge.verifyCancelAck(cancel, for: parked)
+        #expect(asCancelled == TLBrokerAck(status: "cancelled", instancesServed: 1, maxInstances: 2))
+
+        func refuse(_ park: Data, _ cancel: Data, _ job: TLParkedJob) {
+            #expect(throws: TLCoreError.crypto) { try TLCoreBridge.verifyParkAck(park, for: job) }
+            #expect(throws: TLCoreError.crypto) { try TLCoreBridge.verifyCancelAck(cancel, for: job) }
+        }
+        refuse(cancel, park, parked)  // each is not the other
+        refuse(Data(), Data(), parked)
+        refuse(park.dropLast(), cancel.dropLast(), parked)
+        let changes: [(inout TLParkedJob) -> Void] = [
+            { $0.grantDigest = String(repeating: "56", count: 32) }, { $0.brokerBootID = String(repeating: "0c", count: 32) },
+            { $0.terms.jobID = "job-2" }, { $0.terms.grantID = "grant-2" },
+            { $0.brokerSignPublicKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation },
+        ]
+        for change in changes {
+            var other = parked
+            change(&other)
+            refuse(park, cancel, other)
+        }
+        // A changed count, and counts that the broker signed but that cannot be.
+        var tampered = cancel
+        tampered[cancel.count - 64 - 6] ^= 2
+        refuse(park.dropLast(), tampered, parked)
+        for (served, max) in [("3", "2"), ("0", "0"), ("01", "2"), ("", "2")] {
+            refuse(Data(), try job.broker.cancelAck(parked, served: served, of: max), parked)
+        }
     }
 
     @Test func grantMayNotExceedTheSignedPolicy() throws {
@@ -243,6 +369,7 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
             TLTrustFloor(revokedImageDigests: [digest("ee"), workerImage]),
             TLTrustFloor(revokedWeightsHashes: [weights]),
             TLTrustFloor(revokedWeightsHashes: [String(weights.dropFirst("sha256:".count))]),
+            TLTrustFloor(revokedImageDigests: [brokerImage]),  // it held the keys too
         ] {
             #expect(throws: TLCoreError.revoked) { try job.collect(documents, grant.job, floor: floor) }
         }
@@ -254,8 +381,15 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         // Another job's receipt is a mismatch, even with its image revoked.
         var other = grant.job
         other.grantDigest = String(repeating: "56", count: 32)
-        let revoked = TLTrustFloor(revokedImageDigests: [workerImage])
+        let revoked = TLTrustFloor(revokedImageDigests: [workerImage, brokerImage])
         #expect(throws: TLCoreError.crypto) { try job.collect(documents, other, floor: revoked) }
+        // A record that does not say which broker held the keys cannot be checked.
+        var unknown = grant.job
+        unknown.brokerImageDigest = ""
+        #expect(throws: TLCoreError.crypto) { try job.collect(documents, unknown) }
+        var stored = try J(parsing: JSONEncoder().encode(grant.job))
+        stored = stored.removing("brokerImageDigest")
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(TLParkedJob.self, from: stored.data) }
     }
 
     @Test func aFloorRaisedDuringAJobStopsNewJobsButNotItsCollection() throws {

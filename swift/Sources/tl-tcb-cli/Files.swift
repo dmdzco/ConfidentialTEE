@@ -52,14 +52,15 @@ struct FolderStore: TEESecretStore {
         return folder.appendingPathComponent(account)
     }
 
-    func load(account: String) throws -> Data? {
+    func load(account: String) throws -> SecretBytes? {
         let file = try file(account)
-        return exists(file) ? try read(file) : nil
+        return exists(file) ? SecretBytes(copying: try read(file)) : nil
     }
 
-    func create(account: String, data: Data) throws -> Data {
+    func create(account: String, item: SecretBytes) throws -> SecretBytes {
+        let data = item.withUnsafeBytes { Data($0) }  // no better kept than the file it goes to
         do { try write(data, to: file(account)) } catch let error as CLIError where error == CLIError("file_exists") {}
-        return try read(file(account))
+        return SecretBytes(copying: try read(file(account)))
     }
 
     /// Replaces the item in one step.
@@ -80,9 +81,9 @@ struct TestKeys {
     init(_ folder: URL) throws {
         let store = FolderStore(folder: try privateFolder(folder))
         let locks = folder.appendingPathComponent("locks")
-        let seed = try store.create(account: "tenant-seed", data: Curve25519.Signing.PrivateKey().rawRepresentation)
-        guard let tenant = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else { throw CLIError("tenant_key_invalid") }
-        tenantSeed = SecretBytes(copying: seed)
+        let new = SecretBytes(copying: Curve25519.Signing.PrivateKey().rawRepresentation)
+        tenantSeed = try store.create(account: "tenant-seed", item: new)
+        guard let tenant = try? Curve25519.Signing.PrivateKey(rawRepresentation: tenantSeed) else { throw CLIError("tenant_key_invalid") }
         tenantID = hex(SHA256.hash(data: tenant.publicKey.rawRepresentation))
         client = try TEEKeyStoreV3(store: store, wrapper: nil, locks: TEELockDirectory(locks)).loadOrCreateClientKey()
         state = try MonotonicSeqStoreV3(directory: locks, secrets: store)

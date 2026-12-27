@@ -1,0 +1,90 @@
+# A workspace of its own: `tee/tcb/Cargo.toml` and its lock file do not know this folder exists, and
+# nothing here is ever part of a shipped image.
+[workspace]
+
+[package]
+name = "tl-tcb-fuzz"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+autobins = false
+description = "Adversarial fuzz and property tests of every parser in the TCB that reads untrusted bytes"
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# Builds `fuzz_targets/` against libFuzzer. The deterministic runner never needs it.
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+tl-ffi = { path = "../crates/tl-ffi" }
+tl-key-broker = { path = "../crates/tl-key-broker" }
+tl-tee-core = { path = "../crates/tl-tee-core" }
+
+# The test kit's own dependencies, at the versions that `tee/tcb/Cargo.lock` already pins.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+ring = "0.17"
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attest"
+path = "fuzz_targets/attest.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http1"
+path = "fuzz_targets/http1.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker"
+path = "fuzz_targets/broker.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi"
+path = "fuzz_targets/ffi.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+# Optimized, but with every check that a shipped build leaves out: overflow, `debug_assert!`, and the
+# precondition checks of `slice::from_raw_parts` and `ptr::copy_nonoverlapping`.
+[profile.release]
+opt-level = 3
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+panic = "unwind"

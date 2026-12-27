@@ -137,12 +137,14 @@ pub fn serve_pool<S: Send>(
     });
 }
 
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+/// An RFC 9110 `token`, which methods and header names are.
+fn is_token(text: &str) -> bool {
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !text.is_empty() && text.bytes().all(tchar)
 }
 
 /// Reads one request head. Anything two parsers could read differently is refused: chunked
-/// bodies, repeated or signed lengths, bare line breaks, odd header names.
+/// bodies, repeated or signed lengths, bare line breaks, odd header names, control characters.
 pub fn read_head<R: Read>(
     br: &mut BufReader<R>,
     max_head: usize,
@@ -166,12 +168,16 @@ pub fn read_head<R: Read>(
     let [method, target, "HTTP/1.1" | "HTTP/1.0"] = request[..] else {
         return Err("invalid_http_version");
     };
+    ensure(is_token(method), "invalid_method")?;
+    let visible = !target.is_empty() && target.bytes().all(|b| b.is_ascii_graphic());
+    ensure(visible, "invalid_target")?;
     let mut headers = BTreeMap::new();
     let mut content_len = 0;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or("malformed_header")?;
-        let name_ok = !name.is_empty() && name.bytes().all(is_tchar);
-        ensure(name_ok, "invalid_header_name")?;
+        ensure(is_token(name), "invalid_header_name")?;
+        let printable = value.bytes().all(|b| b == b'\t' || !b.is_ascii_control());
+        ensure(printable, "invalid_header_value")?;
         let name = name.to_ascii_lowercase();
         let value = value.trim_matches([' ', '\t']);
         match name.as_str() {
@@ -296,6 +302,51 @@ mod tests {
         }
         let endless = "A".repeat(5000);
         assert_eq!(head_error(&endless), "headers_too_large");
+    }
+
+    /// Found by fuzzing: a NUL or another control character got through in the method, the target and
+    /// the values.
+    #[test]
+    fn read_head_refuses_control_characters_everywhere() {
+        let controls = (0..0x20).chain([0x7f]).map(char::from);
+        for c in controls.filter(|c| !"\r\n".contains(*c)) {
+            for (raw, want) in [
+                (format!("G{c}ET / HTTP/1.1\r\n\r\n"), "invalid_method"),
+                (format!("{c}GET / HTTP/1.1\r\n\r\n"), "invalid_method"),
+                (format!("GET /a{c} HTTP/1.1\r\n\r\n"), "invalid_target"),
+                (
+                    format!("GET / HTTP/1.1\r\nX{c}: y\r\n\r\n"),
+                    "invalid_header_name",
+                ),
+            ] {
+                assert_eq!(head_error(&raw), want, "{raw:?}");
+            }
+            if c != '\t' {
+                for value in [format!("a{c}b"), format!("{c}"), format!("a{c}")] {
+                    let raw = format!("GET / HTTP/1.1\r\nX: {value}\r\n\r\n");
+                    assert_eq!(head_error(&raw), "invalid_header_value", "{raw:?}");
+                }
+            }
+        }
+        for (raw, want) in [
+            (" / HTTP/1.1\r\n\r\n", "invalid_method"),
+            ("G(T / HTTP/1.1\r\n\r\n", "invalid_method"),
+            ("G\u{c9}T / HTTP/1.1\r\n\r\n", "invalid_method"),
+            ("GET  HTTP/1.1\r\n\r\n", "invalid_target"),
+            ("GET /\u{e9} HTTP/1.1\r\n\r\n", "invalid_target"),
+            ("GET / HTTP/1.1\r\n: y\r\n\r\n", "invalid_header_name"),
+        ] {
+            assert_eq!(head_error(raw), want, "{raw:?}");
+        }
+        // A tab is allowed inside a value and around it.
+        let raw = "M-SEARCH /a?b=%00~ HTTP/1.1\r\nX:\ta\tb c~\t\r\nY: \u{e9}\r\n\r\n";
+        let head = read_head(&mut BufReader::new(raw.as_bytes()), 4096, 0);
+        let head = head.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((&*head.method, &*head.target), ("M-SEARCH", "/a?b=%00~"));
+        assert_eq!(
+            (&*head.headers["x"], &*head.headers["y"]),
+            ("a\tb c~", "\u{e9}")
+        );
     }
 
     /// Step 0: a body whose length two parsers read differently is how requests are smuggled, so no

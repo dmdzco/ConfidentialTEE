@@ -1,6 +1,8 @@
-//! The broker's state machine: challenge, park, release, cancel. Slow cryptography runs outside
-//! the lock; the check that a VM and a grant are still unused, and marking them used, are one step
-//! inside it. All times are Unix seconds and never go backwards: the state keeps the latest time it
+//! The broker's state machine: challenge, park, release, cancel. Tokens are verified and grants are
+//! opened outside the lock. What must be one step runs inside it: `release` checks that a VM and a
+//! grant are still unused, signs the receipt and the envelope, seals the envelope and marks both
+//! used, all under the lock, so no failure can use one up without an answer. Challenges,
+//! acknowledgements and cancels are signed or checked under it too. All times are Unix seconds and never go backwards: the state keeps the latest time it
 //! was given, and every check uses that one.
 #![forbid(unsafe_code)]
 
@@ -19,10 +21,10 @@ use tl_tee_core::crypto::{
 };
 use tl_tee_core::trust::{RootsV1, VerifiedWorkerPolicy};
 use tl_tee_core::wire::{
-    broker_boot_eat_nonces, encode_aad, encode_message, lists_weights, signing_input,
-    BrokerChallengeV4, Codec, Document, Fields, ParkGrantV4, ParkRequest, Release,
-    ReleaseEnvelopeV4, ReleaseReceiptV4, ReleaseRequest, GRANT_TTL_SECS, HPKE_INFO_PARK_V4,
-    HPKE_INFO_RELEASE_V4,
+    broker_boot_eat_nonces, cancel_signing_input, encode_aad, encode_message, lists_weights,
+    signing_input, BrokerChallengeV4, Codec, Document, Fields, ParkGrantV4, ParkRequest, Release,
+    ReleaseEnvelopeV4, ReleaseReceiptV4, ReleaseRequest, CANCEL_ACK_V4, GRANT_TTL_SECS,
+    HPKE_INFO_PARK_V4, HPKE_INFO_RELEASE_V4, PARK_ACK_V4,
 };
 use tl_tee_core::{hex_encode, CoreError, CoreResult};
 
@@ -76,7 +78,7 @@ impl From<CoreError> for Refusal {
 /// The body of a successful answer.
 pub type Reply = Result<Vec<u8>, Refusal>;
 
-/// The body of `/cancel`.
+/// The body of `/cancel`. The tenant signs [`cancel_signing_input`] for the grant it parked.
 #[derive(Clone, Default)]
 pub struct CancelRequest {
     pub job_id: String,
@@ -88,11 +90,6 @@ impl Fields for CancelRequest {
         self.job_id.fields(c)?;
         self.tenant_sig.fields(c)
     }
-}
-
-/// The bytes a tenant signs to cancel a job at one broker boot.
-pub fn cancel_message(boot_id: &str, job_id: &str) -> Vec<u8> {
-    format!("threadline/cancel-v4\0{boot_id}\0{job_id}").into_bytes()
 }
 
 struct Challenge {
@@ -108,12 +105,35 @@ struct ParkedGrant {
     releases_used: u64,
 }
 
+/// What a cancel is checked against and answered with, while its job is parked and afterwards.
+#[derive(Clone)]
+struct GrantRecord {
+    tenant_pub: [u8; 32],
+    tenant_id: String,
+    grant_id: String,
+    digest: String,
+    releases_used: u64,
+    max_instances: u64,
+}
+
+impl ParkedGrant {
+    fn record(&self) -> GrantRecord {
+        let (grant, binding) = (&self.grant, &self.grant.binding);
+        GrantRecord {
+            tenant_pub: grant.tenant_pub,
+            tenant_id: binding.tenant_id.clone(),
+            grant_id: binding.grant_id.clone(),
+            digest: self.digest.clone(),
+            releases_used: self.releases_used,
+            max_instances: grant.max_instances,
+        }
+    }
+}
+
 /// A finished, cancelled or expired job. It keeps the id from being used again and lets the tenant
 /// cancel after the last release, or repeat a cancel and get the same answer.
 struct Retired {
-    tenant_pub: [u8; 32],
-    grant_id: String,
-    releases_used: u64,
+    record: GrantRecord,
     expires: i64,
 }
 
@@ -281,7 +301,7 @@ impl BrokerState {
 
         let not_after = grant.not_after.to_string();
         let parts = [&b.grant_id, &b.job_id, &grant_digest, &not_after];
-        let reply = self.acknowledge("tl.park-ack/v4", parts.map(String::as_str))?;
+        let reply = self.acknowledge(PARK_ACK_V4, parts.map(String::as_str))?;
         let entry = ParkAck {
             reply: reply.clone(),
             request_digest: digest,
@@ -418,29 +438,27 @@ impl BrokerState {
         Ok(reply)
     }
 
-    /// Cancels a job for the tenant who parked it, before or after its last release. The signed
-    /// answer says how many VMs already got the keys. It holds no time, so a retry repeats it.
+    /// Cancels a job for the tenant who parked it, before or after its last release. The signature
+    /// must name this very grant: one for an earlier grant under the same job id is refused. The
+    /// signed answer says how many VMs already got the keys, of how many that could. It holds no
+    /// time, so a retry repeats it.
     pub fn cancel(&self, req: &CancelRequest, now: i64) -> Reply {
         let mut g = self.lock(now);
         let job = &req.job_id;
-        let parked = g.grants.get(job).map(|p| {
-            let grant_id = &p.grant.binding.grant_id;
-            (p.grant.tenant_pub, grant_id.clone(), p.releases_used)
-        });
-        let retired = g.retired.get(job);
-        let retired = retired.map(|r| (r.tenant_pub, r.grant_id.clone(), r.releases_used));
-        let (tenant_pub, grant_id, releases_used) =
-            parked.or(retired).ok_or(refuse(409, "grant_not_found"))?;
-        ed25519_verify(
-            &tenant_pub,
-            &cancel_message(self.boot_id(), job),
-            &req.tenant_sig,
-        )?;
+        let parked = g.grants.get(job).map(ParkedGrant::record);
+        let retired = || g.retired.get(job).map(|r| r.record.clone());
+        let known = parked.or_else(retired);
+        let known = known.ok_or(refuse(409, "grant_not_found"))?;
+        let signed = cancel_signing_input(job, &known.tenant_id, self.boot_id(), &known.digest)?;
+        ed25519_verify(&known.tenant_pub, &signed, &req.tenant_sig)?;
 
         g.releases.retain(|(j, _, _), _| j != job);
-        g.park_acks.remove(&grant_id);
+        g.park_acks.remove(&known.grant_id);
         g.retire(job);
-        self.acknowledge("tl.cancel-ack/v4", [job, &releases_used.to_string()])
+        let (used, max) = (known.releases_used, known.max_instances);
+        let (used, max) = (used.to_string(), max.to_string());
+        let parts = [&known.grant_id, job, &known.digest, &used, &max];
+        self.acknowledge(CANCEL_ACK_V4, parts.map(String::as_str))
     }
 
     /// Drops whatever has expired. Every request does this too; a timer calls it when idle.
@@ -485,19 +503,12 @@ impl BrokerState {
 impl Inner {
     /// Ends a grant, which wipes its keys. The job id stays taken for one more grant lifetime.
     fn retire(&mut self, job_id: &str) {
-        let Some(ParkedGrant {
-            grant,
-            releases_used,
-            ..
-        }) = self.grants.remove(job_id)
-        else {
+        let Some(parked) = self.grants.remove(job_id) else {
             return;
         };
         let retired = Retired {
-            tenant_pub: grant.tenant_pub,
-            grant_id: grant.binding.grant_id,
-            releases_used,
-            expires: grant.not_after.max(self.now) + MAX_GRANT_TTL_SECS,
+            record: parked.record(),
+            expires: parked.grant.not_after.max(self.now) + MAX_GRANT_TTL_SECS,
         };
         self.retired.insert(job_id.into(), retired);
     }
@@ -643,13 +654,26 @@ pub(crate) mod tests {
         }
     }
 
-    fn cancel(b: &BrokerState, job: &str, now: i64) -> Reply {
-        let msg = cancel_message(b.boot_id(), job);
-        let req = CancelRequest {
+    /// The digest of the grant that is, or was, parked for `job`.
+    fn digest_of(b: &BrokerState, job: &str) -> String {
+        let g = held(b);
+        let parked = g.grants.get(job).map(|p| p.digest.clone());
+        let digest = parked.or_else(|| g.retired.get(job).map(|r| r.record.digest.clone()));
+        digest.unwrap_or("00".repeat(32))
+    }
+
+    /// The tenant's signature that cancels the grant `digest` of `job` at the broker boot `boot`.
+    fn cancel_request(job: &str, boot: &str, digest: &str) -> CancelRequest {
+        let (kp, tenant_pub) = tenant();
+        let msg = cancel_signing_input(job, &sha256_hex(&tenant_pub), boot, digest).unwrap();
+        CancelRequest {
             job_id: job.into(),
-            tenant_sig: ed25519_sign(&tenant().0, &msg).into(),
-        };
-        b.cancel(&req, now)
+            tenant_sig: ed25519_sign(&kp, &msg).into(),
+        }
+    }
+
+    fn cancel(b: &BrokerState, job: &str, now: i64) -> Reply {
+        b.cancel(&cancel_request(job, b.boot_id(), &digest_of(b, job)), now)
     }
 
     fn code(reply: Reply) -> (u16, &'static str) {
@@ -716,7 +740,7 @@ pub(crate) mod tests {
         let kind = "tl.cancel-ack/v4";
         assert_eq!(
             acknowledged(&b, kind, &cancelled),
-            [kind, b.boot_id(), "job-1", "1"]
+            [kind, b.boot_id(), "grant-job-1", "job-1", &digest, "1", "1"]
         );
         assert_eq!(cancel(&b, "job-1", NOW + 9).unwrap(), cancelled);
         assert!(held(&b).releases.is_empty() && held(&b).park_acks.is_empty());
@@ -733,15 +757,46 @@ pub(crate) mod tests {
     fn a_cancelled_job_is_never_released_and_only_its_tenant_can_cancel() {
         let (world, b) = setup(BrokerConfig::default());
         park(&b, "job-1", NOW, |_| ()).unwrap();
-        let forged = CancelRequest {
-            job_id: "job-1".into(),
-            tenant_sig: ed25519_sign(&tenant().0, &cancel_message(b.boot_id(), "job-2")).into(),
-        };
-        assert_eq!(b.cancel(&forged, NOW).unwrap_err().status, 401);
+        let digest = digest_of(&b, "job-1");
+        let mut other_job = cancel_request("job-2", b.boot_id(), &digest);
+        other_job.job_id = "job-1".into();
+        let mut other_tenant = cancel_request("job-1", b.boot_id(), &digest);
+        let msg = cancel_signing_input("job-1", &sha256_hex(&tenant().1), b.boot_id(), &digest);
+        let stranger = ed25519_generate().unwrap().0;
+        other_tenant.tenant_sig = ed25519_sign(&stranger, &msg.unwrap()).into();
+        for forged in [
+            other_job,
+            other_tenant,
+            cancel_request("job-1", &"0a".repeat(32), &digest),
+            cancel_request("job-1", b.boot_id(), &"0a".repeat(32)),
+        ] {
+            assert_eq!(b.cancel(&forged, NOW).unwrap_err().status, 401);
+        }
         cancel(&b, "job-1", NOW + 1).unwrap();
         let late = Vm::new(&world, &b, "111").release("job-1", NOW + 2);
         assert_eq!(code(late), (409, "grant_not_found_or_consumed"));
         assert_eq!(code(cancel(&b, "job-9", NOW)), (409, "grant_not_found"));
+    }
+
+    /// A job id is free again once its retired entry expires. Whoever kept the old signature must not
+    /// be able to cancel the job that is parked under it next.
+    #[test]
+    fn a_cancel_does_not_work_on_a_later_grant_with_the_same_job_id() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let first = cancel_request("job-1", b.boot_id(), &digest_of(&b, "job-1"));
+        let ack = b.cancel(&first, NOW).unwrap();
+        assert_eq!(b.cancel(&first, NOW + 1).unwrap(), ack, "the same grant");
+
+        let later = NOW + 3600 + MAX_GRANT_TTL_SECS;
+        assert_eq!(code(b.cancel(&first, later)), (409, "grant_not_found"));
+        park(&b, "job-1", later, |_| ()).unwrap();
+        let second = cancel_request("job-1", b.boot_id(), &digest_of(&b, "job-1"));
+        assert_eq!(b.cancel(&first, later).unwrap_err().status, 401);
+        // The replay changed nothing: the new grant is still there, and then retired as itself.
+        Vm::new(&world, &b, "111").release("job-1", later).unwrap();
+        assert_eq!(b.cancel(&first, later).unwrap_err().status, 401);
+        assert_ne!(b.cancel(&second, later).unwrap(), ack);
     }
 
     #[test]

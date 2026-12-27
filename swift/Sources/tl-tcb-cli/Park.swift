@@ -1,5 +1,4 @@
 // Park.swift — seals a job's input and keys, and parks them with a broker that proved itself.
-import CryptoKit
 import Foundation
 import ThreadlineTCBClient
 
@@ -27,11 +26,14 @@ extension Options {
         return try TLCoreBridge(expectedRootsSHA256: one("--roots-sha256"), documents: documents)
     }
 
-    /// The tenant's stored floor, with the revocations given here added to it for good.
+    /// The tenant's stored floor, with the revocations given here added to it for good. A tenant without results
+    /// gets the lowest floor. One that has some and no floor lost it, and only revocations given here start a new one.
     func floor(_ keys: TestKeys) throws -> TLTrustFloor {
-        var floor = try keys.state.state(for: keys.tenantID).floor
+        let state = try keys.state.state(for: keys.tenantID)
+        var floor = state.floor
         floor.revokedImageDigests.formUnion(all("--revoked-image"))
         floor.revokedWeightsHashes.formUnion(all("--revoked-weights"))
+        guard floor != state.floor || state.chain.lastSeq == 0 else { return floor }
         return try keys.state.raiseFloor(tenantID: keys.tenantID, to: floor).floor
     }
 }
@@ -50,6 +52,7 @@ extension CLI {
         let broker = try Broker(options, context.session)
         let (bridge, jobID) = (try options.bridge(), try options.one("--job-id"))
         let floor = try options.floor(keys)
+        _ = try keys.state.stateForNextJob(tenantID: keys.tenantID)
         // Before any input is read. `sealGrant` checks the documents again, and the broker under them.
         let trust = try bridge.verifyTrustBundle(floor: floor, now: context.now())
 
@@ -64,7 +67,7 @@ extension CLI {
         let (manifest, manifestSHA256) = try TLSealedBundle.inputManifest(metas)
         try write(manifest, to: sealed.appendingPathComponent("manifest.bin"))
 
-        let chain = try keys.state.state(for: keys.tenantID).chain
+        let chain = try keys.state.stateForNextJob(tenantID: keys.tenantID).chain
         let nonce = try TLCoreBridge.beginNonce(now: context.now())
         let evidence = try broker.ask("GET", "attest?nonce=\(nonce.nonceHex)")
         let now = context.now()
@@ -74,9 +77,11 @@ extension CLI {
             allowedImageDigests: [try options.one("--worker-image")], allowedWeightsHashes: [try options.one("--weights-hash")],
             notAfter: now + lifetime)
         let grant = try bridge.sealGrant(
-            terms, to: evidence, nonce: nonce, tenantSeed: keys.tenantSeed, bundleKeys: bundleKeys,
+            terms, inputManifest: manifest, to: evidence, nonce: nonce, tenantSeed: keys.tenantSeed, bundleKeys: bundleKeys,
             clientExportPublicKey: keys.client.publicKey, floor: floor, now: now)
-        try verifyParkAck(broker.ask("POST", "park", grant.parkRequest), of: grant.job)
+        let ack = try broker.ask("POST", "park", grant.parkRequest)
+        // The broker that proved itself says, under its signature, that it holds exactly this grant.
+        do { try TLCoreBridge.verifyParkAck(ack, for: grant.job) } catch { throw CLIError("park_ack_not_verified") }
 
         try write(JSONEncoder().encode(grant.job), to: out.appendingPathComponent(parkStateName))
         return try line([
@@ -101,20 +106,6 @@ extension CLI {
         try target.close()
         return try sealer.finish()
     }
-}
-
-/// Checks that the broker which proved itself says, under its signature, that it holds exactly this grant.
-///
-/// The answer is a v4 message, one list of texts, and then 64 signature bytes (`state.rs`). The expected one is written here and
-/// compared byte for byte, so there is nothing to parse.
-func verifyParkAck(_ ack: Data, of job: TLParkedJob) throws {
-    let texts = ["tl.park-ack/v4", job.brokerBootID, job.terms.grantID, job.terms.jobID, job.grantDigest, "\(job.terms.notAfter)"]
-    func length(_ count: Int) -> Data { withUnsafeBytes(of: UInt32(count).bigEndian) { Data($0) } }
-    let body = texts.reduce(Data([4]) + length(texts.count)) { $0 + length($1.utf8.count) + Data($1.utf8) }
-    guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: job.brokerSignPublicKey), ack.count == body.count + 64,
-        Data(ack.prefix(body.count)) == body,
-        key.isValidSignature(Data(ack.suffix(64)), for: Data("threadline/park-ack/v4\0".utf8) + body)
-    else { throw CLIError("park_ack_not_verified") }
 }
 
 /// The broker's routes over plain HTTP: what passes is sealed or signed, and the client trusts no answer before it checked it.

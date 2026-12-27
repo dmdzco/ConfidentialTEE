@@ -48,7 +48,8 @@ extern "C" {
  *   meta    = text ciphertext_sha256, text key_sha256, int chunk_count, int total_ciphertext_bytes
  */
 
-/* int now -> int nonce_id, 32 nonce. Good for one grant, within 15 minutes. */
+/* int now -> int nonce_id, 32 nonce. Good for one grant, within 15 minutes. At most 256 are kept at a
+ * time, or TL_ERR_CAPACITY; when they are that many, those made by a clock far ahead of now go. */
 #define TL_OP_NONCE_BEGIN 1u
 /* int now, trust -> int policy_version, text policy_sha256, int policy_rekor_index, and the same
  * three for the broker release. */
@@ -56,19 +57,33 @@ extern "C" {
 /* int now, trust, revoked, int nonce_id, text broker_jwt, bytes broker_challenge, 32 tenant_seed,
  * terms, map 32 bundle_keys, 32 client_export_pubkey, list text allowed_images,
  * list text allowed_weights, int not_after, int max_instances
- *   -> bytes park_request, text grant_digest, text broker_boot_id, 32 broker_sign_pub.
- * park_request is the whole body of the broker's /park. The broker's boot id comes from its verified
- * evidence, never from the caller. TL_ERR_REVOKED means that an allowed image or weights hash, or
- * the image the broker runs, is revoked; it leaves the nonce unspent, as does any request that does
- * not parse. Every other attempt spends it. */
+ *   -> bytes park_request, text grant_digest, text broker_boot_id, 32 broker_sign_pub,
+ *      text broker_image_digest.
+ * park_request is the whole body of the broker's /park. The broker's boot id and image come from its
+ * verified evidence, never from the caller; keep both for the calls below. Each allowed list holds
+ * at most 64 entries.
+ *
+ * Two outcomes spend the nonce: a sealed grant, and a broker whose evidence does not verify
+ * (usually TL_ERR_ATTEST; TL_ERR_CRYPTO for a malformed or wrongly signed challenge). These leave it
+ * unspent, so the same evidence can be used again while the nonce lives:
+ *   - a request that does not parse, or holds a malformed field (TL_ERR_CRYPTO)
+ *   - trust documents that do not verify (usually TL_ERR_TRUST)
+ *   - TL_ERR_REVOKED: an allowed image or weights hash, or the image the broker runs, is revoked
+ *   - TL_ERR_NONCE: the nonce is unknown, spent, expired, or from a clock far ahead of now
+ *   - TL_ERR_BUFFER_TOO_SMALL
+ *   - a grant that may not be sealed (TL_ERR_CRYPTO): outside the signed policy or lifetime, a
+ *     tenant_id that is not the seed's, or a list that is too long
+ * TL_ERR_CRYPTO therefore does not say whether the nonce is spent. If it is, the next attempt gets
+ * TL_ERR_NONCE. */
 #define TL_OP_SEAL_GRANT 3u
-/* trust, revoked, 32 broker_sign_pub, job, text grant_digest, int grant_not_after,
+/* trust, revoked, 32 broker_sign_pub, text broker_image_digest, job, text grant_digest, int grant_not_after,
  * list text allowed_images, list text allowed_weights, int park_time, int collect_time,
  * bytes receipt, text worker_jwt, bytes manifest, bytes wrapped_keys, 32 client_export_secret
  *   -> list of five texts: manifest_sha256, image_digest, weights_hash, runtime_manifest_hash,
  *      instance_id; map of members: meta, 32 key.
- * Trust is checked as of park_time, revocations as of today. TL_ERR_REVOKED is only ever about this
- * job: a receipt for another one is TL_ERR_CRYPTO. */
+ * Trust is checked as of park_time, revocations as of today. TL_ERR_REVOKED means that the worker's
+ * image or weights, or the image of the broker that held the keys, is revoked. It is only ever about
+ * this job: a receipt for another one is TL_ERR_CRYPTO. */
 #define TL_OP_VERIFY_RESULT 4u
 /* int last_seq, opt text last_manifest_hash, int new_seq, opt text prev_manifest_hash,
  * text new_manifest_hash -> int last_seq, opt text last_manifest_hash */
@@ -80,6 +95,23 @@ extern "C" {
 /* job, text image_digest, text weights_hash, text member, meta, 32 key -> int stream.
  * Decrypts one result member. */
 #define TL_OP_OPENER_NEW 8u
+/* 32 tenant_seed, text job_id, text tenant_id, text broker_boot_id, text grant_digest
+ *   -> 64 bytes with no length: the tenant's signature for the broker's /cancel.
+ * It cancels this one grant at this one broker boot, not a later grant with the same job id. The seed
+ * must be that of tenant_id. The body of /cancel is the message: text job_id, bytes signature. */
+#define TL_OP_SIGN_CANCEL 9u
+/* 32 broker_sign_pub, text schema, job, text grant_digest, int grant_not_after, bytes ack
+ *   -> text status, int instances_served, int max_instances.
+ * Checks the broker's signed answer to /park (schema "tl.park-ack/v4", status "parked") or /cancel
+ * ("tl.cancel-ack/v4", "cancelled") against the grant that was sealed: its boot, grant id, job id and
+ * digest, which covers everything else in the grant, and for /park when it ends. A park answer states
+ * no counts, and both are 0. For /cancel, instances_served VMs already had the keys, of max_instances
+ * that could; 0 means that no worker ever got them. Another schema is TL_ERR_INVALID_ARG; an answer
+ * that does not match is TL_ERR_CRYPTO.
+ *   ack = list of texts, then a 64-byte Ed25519 signature with no length. The texts are schema,
+ *         broker_boot_id, grant_id, job_id, grant_digest, then for /park not_after, and for /cancel
+ *         instances_served and max_instances. Numbers are decimal. */
+#define TL_OP_VERIFY_ACK 10u
 
 int32_t tl_call(
     uint32_t op,
@@ -103,7 +135,8 @@ int32_t tl_call(
  * returns TL_OK and CONSUMES that chunk.
  *
  * Streams may be used from different threads at the same time. Calls on ONE stream must be
- * serialized by the caller: one that overlaps another gets TL_ERR_HANDLE_NOT_FOUND.
+ * serialized by the caller: a chunk or a finish that overlaps a chunk gets TL_ERR_HANDLE_NOT_FOUND and
+ * changes nothing. Only tl_stream_drop may overlap. After TL_ERR_PANIC the stream is gone.
  */
 int32_t tl_stream_chunk(
     uint64_t stream,
@@ -121,7 +154,8 @@ int32_t tl_stream_chunk(
  */
 int32_t tl_stream_finish(uint64_t stream, uint8_t *out, size_t out_cap, size_t *out_written);
 
-/* Aborts and drops an unfinished stream. */
+/* Aborts and drops an unfinished stream. During a chunk it is TL_OK too: that chunk still answers, and
+ * the stream ends with it. */
 int32_t tl_stream_drop(uint64_t stream);
 
 #ifdef __cplusplus

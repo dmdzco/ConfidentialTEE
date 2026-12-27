@@ -26,6 +26,17 @@ public final class SecretBytes: ContiguousBytes, @unchecked Sendable {
         buffer.initializeMemory(as: UInt8.self, repeating: 0)
     }
 
+    /// Copies the bytes of a Core Foundation object straight from where they are, so no `Data` in between
+    /// keeps some. `CFData` is where this package's reach ends: it is immutable, so writing to its bytes is
+    /// not allowed, and Security or Core Foundation may share them. That one copy stays until the system
+    /// frees it. Callers let go of theirs at once.
+    convenience init(copyingCFData data: CFData) {
+        let count = CFDataGetLength(data)
+        self.init(zeroed: count)
+        guard count > 0, let bytes = CFDataGetBytePtr(data) else { return }
+        buffer.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: count))
+    }
+
     /// Copies `bytes`. The caller still has to wipe the original.
     public convenience init(copying bytes: some ContiguousBytes) {
         self.init(zeroed: bytes.withUnsafeBytes { $0.count })
@@ -33,9 +44,12 @@ public final class SecretBytes: ContiguousBytes, @unchecked Sendable {
     }
 
     deinit {
-        zeroize(buffer)
+        wipe()
         buffer.deallocate()
     }
+
+    /// What `deinit` does before it frees the memory.
+    func wipe() { zeroize(buffer) }
 
     public var count: Int { buffer.count }
 

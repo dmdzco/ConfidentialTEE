@@ -6,7 +6,7 @@ AI personalization is incredible, but only as far as we can trust it.
 
 GlassBoxTEE runs one AI job on one person's data in one fresh confidential VM, then throws the VM away. The client
 encrypts its input to a machine whose code it has checked. The operator who runs the machine, the storage and the
-network sees ciphertext. The trusted part is 7,186 lines of code, small enough to read.
+network sees ciphertext. The trusted part is 7,471 lines of code, small enough to read.
 
 Your workload does not have to be public. It runs in a jail without a network, pinned by hash, and the open code around
 it decides what goes in and what comes out.
@@ -47,15 +47,15 @@ The orchestrator runs inside the worker VM as its own user, and is drawn outside
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,851 | 3,500 |
-| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 5 | 905 | 1,903 |
-| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: attest, open, jail, seal, wipe | 14 | 2,771 | 4,923 |
+| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,872 | 3,597 |
+| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 5 | 916 | 2,009 |
+| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: attest, open, jail, seal, wipe | 14 | 2,789 | 5,063 |
 | `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 200 |
-| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 606 | 1,491 |
-| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 896 | 1,172 |
-| **Trusted code** | | **34** | **7,186** | **13,189** |
+| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 764 | 1,955 |
+| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 973 | 1,301 |
+| **Trusted code** | | **34** | **7,471** | **14,125** |
 
-The first four rows run inside attested images: **5,684** lines. SLOC are lines that are neither blank, nor
+The first four rows run inside attested images: **5,734** lines. SLOC are lines that are neither blank, nor
 comments or docstrings, nor in `#[cfg(test)]`; `wc -l` counts everything, tests in the same file included. The export
 measures both from the exact files you see here. [SECURITY.md](SECURITY.md#size-of-each-trusted-file) has them per file.
 
@@ -64,7 +64,7 @@ Not trusted, and not counted above:
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
 | `orchestrator/orchestrator.py` | Moves ciphertext; can stop a job, cannot open it | 1 | 276 | 405 |
-| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 329 | 413 |
+| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 324 | 405 |
 
 ## Quickstart
 
@@ -82,6 +82,7 @@ run takes about half a second. No GPU, no cloud account, no Python packages.
 
 ```bash
 cargo test --workspace                                                 # Rust: the trusted code
+cargo test --manifest-path fuzz/Cargo.toml --release                   # Adversarial parser fuzzing
 python3 -m unittest stub/test_box_stub.py orchestrator/test_orchestrator.py
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p tl-ffi          # then, on a Mac:
 swift test --package-path swift
@@ -147,6 +148,8 @@ Two things are set in the trusted code and need an edit there, and a review, if 
 | [`stub/`](stub/) | The first Python code in the jail |
 | [`swift/`](swift/README.md) | The Mac client, and a command-line tool for test machines |
 | [`orchestrator/`](orchestrator/) | The untrusted program that moves ciphertext |
+| [`fuzz/`](fuzz/README.md) | Adversarial fuzz and property tests for every parser that reads untrusted bytes |
+| [`tests_linux/`](tests_linux/) | Hostile workload harness that tries 23 sandbox escapes on Linux |
 | [`Dockerfile.broker`](Dockerfile.broker), [`Dockerfile.kernel`](Dockerfile.kernel) | The two attested images |
 | [The hello example](examples/hello_glassbox/README.md) | The reference example. Not part of any attested image |
 | [`GLASSBOX_EXPORT_MANIFEST.json`](GLASSBOX_EXPORT_MANIFEST.json) | The commit this was cut from, the SHA-256 of every file, and every file that differs from that commit, with the reason |

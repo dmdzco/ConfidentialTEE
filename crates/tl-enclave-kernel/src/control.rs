@@ -9,11 +9,22 @@
 //!
 //! Every message is v4 binary. An answer is a fixed error code, empty on success, and then the bytes
 //! above. The first failure ends the script. The end of the channel ends the VM.
+//!
+//! How the third request fails says whether the job began:
+//! - Before it does, the answer is a bare error code with no bytes, as for the first two requests:
+//!   `bad_request` for a message that does not parse, `bundle_not_a_file`, and `fd_count_mismatch`
+//!   when names and files do not pair up. Nothing was opened, and no slot-done is signed.
+//! - Once it began, the code is empty and the answer is a [`JobReply`], whose own `error_code` says
+//!   what failed. It carries the signed slot-done, unless the batch or attempt id is not usable.
+//!
+//! A frame that is itself broken (too long, cut short, or with other descriptors than its header
+//! says) gets no answer at any step: what follows it on the channel has no meaning.
 #![forbid(unsafe_code)]
 
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use tl_tee_core::wire::{decode_message, encode_message, Codec, Fields};
 use tl_tee_core::CoreResult;
@@ -25,6 +36,10 @@ use crate::job::{
 };
 
 const MAX_BODY: usize = 1024 * 1024;
+/// How long PID 1 waits for the orchestrator after the last answer. The orchestrator uploads the
+/// results in that time, and tries a slow upload more than once, so this is far longer than a job
+/// needs. It only bounds a VM whose orchestrator hangs.
+const LAST_ANSWER_PATIENCE: Duration = Duration::from_secs(600);
 
 /// Number of descriptors, length of the body, body. The descriptors come with the first byte.
 pub fn send_frame(sock: &UnixStream, body: &[u8], files: &[File]) -> Result<(), &'static str> {
@@ -58,12 +73,14 @@ fn file(fd: OwnedFd) -> File {
     fd.into()
 }
 
-/// The answer to the third request. A failed job has one too: it still carries the signature that
-/// frees the slot.
+/// The answer to the third request once the job began. A job that failed has one too: it still carries
+/// the signature that frees the slot. A request refused before that has none, only its code.
 #[derive(Clone, Default)]
 pub struct JobReply {
     /// Why the job failed, or empty.
     pub error_code: String,
+    /// The job folder is gone. It says nothing of `/tmp`, `/dev/shm` or the GPU's memory, which are
+    /// cleared when the VM ends.
     pub wiped: bool,
     /// The 64 raw bytes, or none if the batch or attempt id was not usable.
     pub slot_done_sig: Vec<u8>,
@@ -128,12 +145,19 @@ fn step<Q: Fields + Default, T>(
 
 impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
     /// Serves one job. However it ends, the job folder is wiped first, and then this waits for the
-    /// orchestrator to be done with the last answer: the end of PID 1 would end it too.
+    /// orchestrator to be done with the last answer: the end of PID 1 would end it too. It waits for
+    /// ten minutes at most.
     pub fn serve(&mut self, sock: &UnixStream) -> Result<(), &'static str> {
+        self.serve_within(sock, LAST_ANSWER_PATIENCE)
+    }
+
+    fn serve_within(&mut self, sock: &UnixStream, patience: Duration) -> Result<(), &'static str> {
         let done = self.run_script(sock);
         let wiped = self.wipe();
-        // The channel's end, or a fourth request, which nobody will read.
-        let _ = recv_with_fds(sock, &mut [0], 0);
+        // The channel's end, or a fourth request, which nobody will read. No wait without a limit.
+        if sock.set_read_timeout(Some(patience)).is_ok() {
+            let _ = recv_with_fds(sock, &mut [0], 0);
+        }
         done.and_then(|()| ensure(wiped, "slot_scrub_failed"))
     }
 
@@ -148,6 +172,7 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
             let (release, attested) = self.attest(claim, &request)?;
             Ok((release, vec![], attested))
         })?;
+        // Up to `run_job` a failure is a bare code; from there on it is in the reply.
         // A pipe could keep opened messages in memory for as long as nobody writes to it.
         step(sock, |request: RunRequest, files| {
             let regular = |f: &File| f.metadata().is_ok_and(|m| m.is_file());
@@ -209,6 +234,11 @@ mod tests {
         AttestFile,
         RunCount,
         RunPipe,
+        RunShape,
+        // From here on the job begins, and fails.
+        Bundle,
+        Release,
+        BatchId,
     }
 
     /// Plays the orchestrator. Returns the last answer, once the kernel has ended the script.
@@ -240,8 +270,20 @@ mod tests {
         send(sock, &attest, stray);
         let release = rig.release(&answer(sock)?.0);
 
+        if spoil == Spoil::RunShape {
+            send(sock, &"no run request".to_string(), &[rig.file(&bundle)]);
+            return Err(answer(sock).unwrap_err());
+        }
+        let batch_id = match spoil {
+            Spoil::BatchId => "../batch",
+            _ => "batch-1",
+        };
+        let release = match spoil {
+            Spoil::Release => vec![],
+            _ => release,
+        };
         let run = RunRequest {
-            batch_id: "batch-1".into(),
+            batch_id: batch_id.into(),
             attempt_id: "attempt-1".into(),
             release,
             input_manifest: manifest,
@@ -251,6 +293,7 @@ mod tests {
         let files = match spoil {
             Spoil::RunCount => vec![],
             Spoil::RunPipe => vec![pipe(&bundle)],
+            Spoil::Bundle => vec![rig.file(&vec![0; bundle.len()])],
             _ => vec![rig.file(&bundle)],
         };
         send(sock, &run, &files);
@@ -295,6 +338,7 @@ mod tests {
             (Spoil::AttestFile, "unexpected_fds"),
             (Spoil::RunCount, "fd_count_mismatch"),
             (Spoil::RunPipe, "bundle_not_a_file"),
+            (Spoil::RunShape, "bad_request"),
         ] {
             let rig = Rig::new("refused");
             let mut kernel = good_kernel(&rig);
@@ -306,6 +350,54 @@ mod tests {
                 orch.write_all(b"\0").unwrap();
                 assert_eq!(served.join().unwrap(), Err(code));
             });
+        }
+    }
+
+    /// The other side of the line: what fails once the job began still frees the slot.
+    #[test]
+    fn a_job_that_began_and_failed_has_a_signed_reply() {
+        for (spoil, code, signature) in [
+            (Spoil::Bundle, "bundle_decrypt_failed", 64),
+            (Spoil::Release, "release_malformed", 64),
+            // There is no batch that the signature could name.
+            (Spoil::BatchId, "invalid_id", 0),
+        ] {
+            let rig = Rig::new("began");
+            let mut kernel = good_kernel(&rig);
+            let (orch, ours) = UnixStream::pair().unwrap();
+            thread::scope(|s| {
+                let served = s.spawn(move || kernel.serve(&ours));
+                let (reply, files) = drive(&rig, &orch, spoil).unwrap();
+                assert_eq!(reply.error_code, code);
+                assert_eq!(reply.slot_done_sig.len(), signature, "{code}");
+                assert!(reply.wiped && files.is_empty());
+                assert!(reply.manifest.is_empty() && reply.wrapped_keys.is_empty());
+                drop(orch);
+                assert_eq!(served.join().unwrap(), Ok(()), "it was answered in full");
+            });
+        }
+    }
+
+    #[test]
+    fn an_orchestrator_that_never_closes_does_not_hold_the_vm() {
+        for spoil in [Spoil::Nothing, Spoil::RunCount] {
+            let rig = Rig::new("patience");
+            let mut kernel = good_kernel(&rig);
+            let (orch, ours) = UnixStream::pair().unwrap();
+            thread::scope(|s| {
+                let patience = Duration::from_millis(200);
+                let served = s.spawn(move || {
+                    let done = kernel.serve_within(&ours, patience);
+                    (done, std::time::Instant::now())
+                });
+                let started = std::time::Instant::now();
+                let refused = drive(&rig, &orch, spoil).err();
+                // `orch` stays open and silent.
+                let (done, ended) = served.join().unwrap();
+                assert_eq!(done.err().map(String::from), refused);
+                assert!(ended.duration_since(started) >= patience, "it did wait");
+            });
+            drop(orch);
         }
     }
 

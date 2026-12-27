@@ -180,6 +180,22 @@ struct TestBroker {
         body + (try signing.signature(for: signingInput(schema, body)))
     }
 
+    /// The signed answer to `/park`.
+    func parkAck(_ job: TLParkedJob) throws -> Data {
+        let terms = job.terms
+        return try sign(
+            "tl.park-ack/v4",
+            aad("tl.park-ack/v4", bootID, terms.grantID, terms.jobID, job.grantDigest, "\(terms.notAfter)"))
+    }
+
+    /// The signed answer to `/cancel`.
+    func cancelAck(_ job: TLParkedJob, served: String = "1", of max: String = "2") throws -> Data {
+        let terms = job.terms
+        return try sign(
+            "tl.cancel-ack/v4",
+            aad("tl.cancel-ack/v4", bootID, terms.grantID, terms.jobID, job.grantDigest, served, max))
+    }
+
     /// Opens a `/park` body as the real broker does, and checks the tenant's signature on it.
     func open(_ grant: TLSealedGrant) throws -> OpenedGrant {
         var park = try WireReader(grant.parkRequest)
@@ -276,6 +292,7 @@ struct TestJob {
     let input: Data
     let inputCiphertext: Data
     let bundle: TLSealedBundle
+    let inputManifest: Data
     let terms: TLJobTerms
 
     var tenantID: String { terms.tenantID }
@@ -297,18 +314,21 @@ struct TestJob {
         let sealer = try TLSealer(jobID: "job-1", tenantID: tenantID, bundleID: "bundle-1")
         inputCiphertext = try sealer.seal(input)
         bundle = try sealer.finish()
+        let (manifest, manifestSHA256) = try TLSealedBundle.inputManifest(["bundle-1": bundle.meta])
+        inputManifest = manifest
         terms = TLJobTerms(
             jobID: "job-1", grantID: "grant-1", tenantID: tenantID, seq: seq, prevManifestHash: prev,
-            inputManifestSha256: try TLSealedBundle.inputManifest(["bundle-1": bundle.meta]).sha256,
+            inputManifestSha256: manifestSHA256,
             allowedImageDigests: [workerImage], allowedWeightsHashes: [weights], notAfter: now + 3600)
     }
 
     func seal(
-        nonce: TLNonce, evidence: Data, terms: TLJobTerms? = nil, bundleKeys: [String: SecretBytes]? = nil,
-        floor: TLTrustFloor = TLTrustFloor()
+        nonce: TLNonce, evidence: Data, terms: TLJobTerms? = nil, manifest: Data? = nil,
+        bundleKeys: [String: SecretBytes]? = nil, floor: TLTrustFloor = TLTrustFloor()
     ) throws -> TLSealedGrant {
         try world.bridge(documents).sealGrant(
-            terms ?? self.terms, to: evidence, nonce: nonce, tenantSeed: SecretBytes(copying: tenantSeed),
+            terms ?? self.terms, inputManifest: manifest ?? inputManifest, to: evidence, nonce: nonce,
+            tenantSeed: SecretBytes(copying: tenantSeed),
             bundleKeys: bundleKeys ?? ["bundle-1": bundle.memberKey], clientExportPublicKey: clientKey.publicKey,
             maxInstances: 2, floor: floor, now: now)
     }
@@ -404,7 +424,7 @@ struct TestWorker {
     }
 }
 
-/// An in-memory `TEESecretStore`, so tests never meet the Keychain.
+/// An in-memory `TEESecretStore`, so tests never meet the Keychain. It keeps and gives copies of its own.
 final class MemoryStore: TEESecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var items: [String: Data] = [:]
@@ -415,15 +435,16 @@ final class MemoryStore: TEESecretStore, @unchecked Sendable {
         set { lock.withLock { items[account] = newValue } }
     }
 
-    func load(account: String) throws -> Data? { self[account] }
+    func load(account: String) throws -> SecretBytes? { self[account].map { SecretBytes(copying: $0) } }
     func save(account: String, data: Data) throws {
         if failsToSave { throw TEEKeyStoreV3Error.keychain(errSecIO) }
         self[account] = data
     }
-    func create(account: String, data: Data) throws -> Data {
+    func create(account: String, item: SecretBytes) throws -> SecretBytes {
         lock.withLock {
-            items[account] = items[account] ?? data
-            return items[account]!
+            let stored = items[account] ?? item.withUnsafeBytes { Data($0) }
+            items[account] = stored
+            return SecretBytes(copying: stored)
         }
     }
 }

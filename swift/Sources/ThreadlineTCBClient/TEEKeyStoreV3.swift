@@ -26,11 +26,13 @@ public enum TEEKeychainNames {
     public static let statePrefix = "threadline.tee.state-v3."
 }
 
-/// Where small secrets are kept. Tests use one in memory, so they never touch the Keychain.
+/// Where small secrets are kept. Tests use one in memory, so they never touch the Keychain. Every item comes
+/// out in memory that is wiped, since any of them may be a key.
 public protocol TEESecretStore: Sendable {
-    func load(account: String) throws -> Data?
+    func load(account: String) throws -> SecretBytes?
     /// Creates the item unless there is one, and returns whichever is stored afterwards.
-    func create(account: String, data: Data) throws -> Data
+    func create(account: String, item: SecretBytes) throws -> SecretBytes
+    /// Creates or replaces an item that holds no key.
     func save(account: String, data: Data) throws
 }
 
@@ -49,7 +51,9 @@ public struct TEEClientKeyV3: Sendable {
 
     public var publicKey: Data { key.publicKey.rawRepresentation }
 
-    /// The private key, for `TLCoreBridge.verifyReceiptAndManifest` in this process and nothing else.
+    /// The private key, for `TLCoreBridge.verifyReceiptAndManifest` in this process and nothing else. It is a
+    /// copy, wiped with its last reference. `rawRepresentation` itself must not be wiped: it is a view of
+    /// the live key, not a temporary buffer, and CryptoKit overwrites it when the key goes away.
     public func secret() -> SecretBytes { SecretBytes(copying: key.rawRepresentation) }
 
     fileprivate init(raw: SecretBytes, isSecureEnclaveWrapped: Bool) throws {
@@ -90,9 +94,7 @@ public final class TEEKeyStoreV3: Sendable {
 
     /// The stored key, or `nil` when there is none. Never creates one.
     public func clientKey() throws -> TEEClientKeyV3? {
-        guard var item = try store.load(account: TEEKeychainNames.clientExportKey) else { return nil }
-        defer { item.zeroize() }
-        return try parse(item)
+        try store.load(account: TEEKeychainNames.clientExportKey).map(parse)
     }
 
     /// The stored key, or a new one. An item that cannot be read is an error and is never replaced:
@@ -107,28 +109,37 @@ public final class TEEKeyStoreV3: Sendable {
 
     private func loadOrCreateLocked() throws -> TEEClientKeyV3 {
         if let existing = try clientKey() { return existing }
+        // A copy, for the reason that `TEEClientKeyV3.secret` gives. The new key's own memory goes with it.
         let raw = SecretBytes(copying: Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
-        var item = try newItem(raw)
-        defer { item.zeroize() }
-        var stored = try store.create(account: TEEKeychainNames.clientExportKey, data: item)
-        defer { stored.zeroize() }
-        return try parse(stored)
+        return try parse(store.create(account: TEEKeychainNames.clientExportKey, item: newItem(raw)))
     }
 
     /// Wraps `raw` and proves that it opens again. Only without a wrapper does it stay raw.
-    private func newItem(_ raw: SecretBytes) throws -> Data {
-        guard let wrapper else { return raw.withDataView { Data([Format.raw.rawValue]) + $0 } }
+    private func newItem(_ raw: SecretBytes) throws -> SecretBytes {
+        guard let wrapper else { return Self.item(.raw, raw) }
         let sealed = try wrapper.wrap(raw)
         let check = try wrapper.unwrap(sealed)
         guard raw.withDataView({ raw in check.withDataView { $0 == raw } }) else {
             throw TEEKeyStoreV3Error.secureEnclave
         }
-        return Data([Format.secureEnclave.rawValue]) + sealed
+        return Self.item(.secureEnclave, sealed)
     }
 
-    private func parse(_ item: Data) throws -> TEEClientKeyV3 {
-        let body = SecretBytes(copying: item.dropFirst())  // overwritten when this returns
-        switch item.first.flatMap(Format.init(rawValue:)) {
+    /// Put together in the memory that is wiped, so no other buffer ever holds a raw key.
+    private static func item(_ format: Format, _ body: some ContiguousBytes) -> SecretBytes {
+        body.withUnsafeBytes { body in
+            let item = SecretBytes(zeroed: 1 + body.count)
+            item.buffer[0] = format.rawValue
+            UnsafeMutableRawBufferPointer(rebasing: item.buffer[1...]).copyMemory(from: body)
+            return item
+        }
+    }
+
+    private func parse(_ item: SecretBytes) throws -> TEEClientKeyV3 {
+        let (format, body) = item.withUnsafeBytes {
+            ($0.first, SecretBytes(copying: UnsafeRawBufferPointer(rebasing: $0.dropFirst())))
+        }
+        switch format.flatMap(Format.init(rawValue:)) {
         case .raw:
             return try TEEClientKeyV3(raw: body, isSecureEnclaveWrapped: false)
         case .secureEnclave:
@@ -175,7 +186,7 @@ public struct DataProtectionKeychain: TEESecretStore {
         guard status == errSecSuccess else { throw TEEKeyStoreV3Error.keychain(status) }
     }
 
-    public func load(account: String) throws -> Data? {
+    public func load(account: String) throws -> SecretBytes? {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query(account, [kSecReturnData: true]), &item)
         if status == errSecItemNotFound { return nil }
@@ -184,16 +195,16 @@ public struct DataProtectionKeychain: TEESecretStore {
     }
 
     /// Anything but bytes is an error: `nil` would read as "there is no item".
-    static func bytes(_ item: CFTypeRef?) throws -> Data {
-        guard let data = item as? Data else { throw TEEKeyStoreV3Error.unexpectedItem }
-        return data
+    static func bytes(_ item: CFTypeRef?) throws -> SecretBytes {
+        guard let item, CFGetTypeID(item) == CFDataGetTypeID() else { throw TEEKeyStoreV3Error.unexpectedItem }
+        return SecretBytes(copyingCFData: unsafeDowncast(item, to: CFData.self))
     }
 
-    public func create(account: String, data: Data) throws -> Data {
-        let status = add(account, data)
+    public func create(account: String, item: SecretBytes) throws -> SecretBytes {
+        let status = item.withDataView { add(account, $0) }
         if status == errSecDuplicateItem, let winner = try load(account: account) { return winner }
         try check(status)
-        return data
+        return item
     }
 
     public func save(account: String, data: Data) throws {
@@ -233,7 +244,7 @@ public struct SecureEnclaveWrapper: TEEKeyWrapper {
         guard !keys.isEmpty else { throw TEEKeyStoreV3Error.wrappingKeyMissing }
         for key in keys {
             if let secret = SecKeyCreateDecryptedData(key, algorithm, wrapped as CFData, nil) {
-                return SecretBytes(copying: secret as Data)
+                return SecretBytes(copyingCFData: secret)
             }
         }
         throw TEEKeyStoreV3Error.secureEnclave

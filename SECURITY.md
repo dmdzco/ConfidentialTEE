@@ -95,7 +95,7 @@ in the worker VM but has no key. `swift/Sources/tl-tcb-cli` keeps keys in files 
 
 ## Size of each trusted file
 
-7,186 SLOC in all, 5,684 of them inside attested images.
+7,471 SLOC in all, 5,734 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
@@ -105,33 +105,33 @@ in the worker VM but has no key. `swift/Sources/tl-tcb-cli` keeps keys in files 
 | `crates/tl-tee-core/src/lib.rs` | 96 | 133 |
 | `crates/tl-tee-core/src/stream.rs` | 133 | 248 |
 | `crates/tl-tee-core/src/trust.rs` | 381 | 729 |
-| `crates/tl-tee-core/src/wire.rs` | 525 | 1,027 |
+| `crates/tl-tee-core/src/wire.rs` | 546 | 1,124 |
 | `crates/tl-key-broker/src/http.rs` | 131 | 265 |
-| `crates/tl-key-broker/src/http1.rs` | 210 | 436 |
+| `crates/tl-key-broker/src/http1.rs` | 215 | 487 |
 | `crates/tl-key-broker/src/lib.rs` | 3 | 17 |
 | `crates/tl-key-broker/src/main.rs` | 113 | 199 |
-| `crates/tl-key-broker/src/state.rs` | 448 | 986 |
+| `crates/tl-key-broker/src/state.rs` | 454 | 1,041 |
 | `crates/tl-enclave-kernel/build.rs` | 50 | 61 |
 | `crates/tl-enclave-kernel/src/artifacts.rs` | 171 | 299 |
-| `crates/tl-enclave-kernel/src/control.rs` | 125 | 365 |
+| `crates/tl-enclave-kernel/src/control.rs` | 132 | 457 |
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 97 | 226 |
 | `crates/tl-enclave-kernel/src/jail.rs` | 270 | 422 |
-| `crates/tl-enclave-kernel/src/job.rs` | 489 | 1,065 |
+| `crates/tl-enclave-kernel/src/job.rs` | 489 | 1,068 |
 | `crates/tl-enclave-kernel/src/json_out.rs` | 84 | 104 |
 | `crates/tl-enclave-kernel/src/lib.rs` | 15 | 27 |
 | `crates/tl-enclave-kernel/src/live.rs` | 192 | 297 |
 | `crates/tl-enclave-kernel/src/main.rs` | 201 | 245 |
 | `crates/tl-enclave-kernel/src/model_link.rs` | 23 | 81 |
-| `crates/tl-enclave-kernel/src/proxy.rs` | 407 | 704 |
+| `crates/tl-enclave-kernel/src/proxy.rs` | 418 | 749 |
 | `crates/tl-enclave-kernel/src/sandbox.rs` | 387 | 477 |
 | `crates/tl-enclave-kernel/src/spawn.rs` | 260 | 550 |
 | `stub/box_stub.py` | 157 | 200 |
-| `crates/tl-ffi/src/client_ops.rs` | 211 | 247 |
-| `crates/tl-ffi/src/lib.rs` | 395 | 1,244 |
+| `crates/tl-ffi/src/client_ops.rs` | 288 | 337 |
+| `crates/tl-ffi/src/lib.rs` | 476 | 1,618 |
 | `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 34 | 47 |
-| `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 115 | 151 |
-| `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 35 | 53 |
-| `swift/Sources/ThreadlineTCBClient/TEEKeyStoreV3.swift` | 210 | 276 |
-| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 502 | 645 |
+| `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 124 | 165 |
+| `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 42 | 67 |
+| `swift/Sources/ThreadlineTCBClient/TEEKeyStoreV3.swift` | 214 | 287 |
+| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 559 | 735 |
 
 SLOC are lines that are neither blank, nor comments or docstrings, nor in `#[cfg(test)]`.

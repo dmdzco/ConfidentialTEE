@@ -149,6 +149,7 @@ pub struct JobOutcome {
     pub result: Result<SealedJobResult, &'static str>,
     /// Tells the scheduler that this slot is done.
     pub slot_done_sig: Option<[u8; 64]>,
+    /// The job folder is gone. That is all it says: see [`EnclaveKernel::wipe`].
     pub wiped: bool,
 }
 
@@ -501,7 +502,9 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         ed25519_sign(&self.boot_key, &message)
     }
 
-    /// Deletes the job folder and returns whether it is gone.
+    /// Deletes the job folder, which holds the opened inputs and the box's results, and returns whether
+    /// it is gone. It covers nothing else: what the box or the model server left in `/tmp`,
+    /// `/dev/shm`, the GPU's memory or its prefix cache goes when the VM ends, which runs one job only.
     pub fn wipe(&self) -> bool {
         wipe_dir(&self.cfg.job_dir)
     }
@@ -557,7 +560,7 @@ fn give_to_box(file: &File, uid: Option<u32>) -> Result<(), &'static str> {
     given.map_err(|_| "chown_failed")
 }
 
-/// Tries for two seconds: the last processes of a box that was killed at its deadline need a moment
+/// Deletes one folder. Tries for two seconds: the last processes of a box that was killed at its deadline need a moment
 /// to die, and until then may still add a file to a folder that is being emptied.
 fn wipe_dir(dir: &Path) -> bool {
     let gone = || matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound);

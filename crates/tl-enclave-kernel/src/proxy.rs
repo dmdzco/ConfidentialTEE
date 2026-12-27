@@ -27,6 +27,8 @@ pub const PROFILE_VLLM: JsonProfile = JsonProfile {
     ..PROFILE_STRICT
 };
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// The most that vLLM may answer, head and body.
+const MAX_ANSWER_BYTES: usize = MAX_BODY_BYTES + MAX_HEADER_BYTES;
 const MAX_IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CONCURRENT_REQUESTS: usize = 96;
 const MAX_JOB_REQUESTS: u64 = 500_000;
@@ -457,12 +459,26 @@ impl SingleTenantProxy {
             if n == 0 {
                 return Ok((answer, Some(guard)));
             }
-            let fits = answer.len() + n <= MAX_BODY_BYTES + MAX_HEADER_BYTES;
-            check(fits, 502, "upstream_response_too_large")?;
             guard.grow(n)?;
-            answer.extend_from_slice(&piece[..n]);
+            append_wiped(&mut answer, &piece[..n], MAX_ANSWER_BYTES)?;
         }
     }
+}
+
+/// Appends `more` to `kept`, which never holds or reserves more than `max` bytes. A `Vec` that grows
+/// by itself frees its old memory with the model's words still in it; here every buffer that is
+/// outgrown is wiped.
+fn append_wiped(kept: &mut Zeroizing<Vec<u8>>, more: &[u8], max: usize) -> Result<(), Refusal> {
+    let len = kept.len().checked_add(more.len()).filter(|len| *len <= max);
+    let len = len.ok_or(refuse(502, "upstream_response_too_large"))?;
+    if len > kept.capacity() {
+        let room = kept.capacity().saturating_mul(2).clamp(len, max);
+        let mut grown = Zeroizing::new(Vec::with_capacity(room));
+        grown.extend_from_slice(kept);
+        *kept = grown; // the old buffer is wiped as it is dropped
+    }
+    kept.extend_from_slice(more); // fits, so it does not move
+    Ok(())
 }
 
 type Answer<'a> = (Zeroizing<Vec<u8>>, Option<ByteGuard<'a>>);
@@ -518,6 +534,35 @@ mod tests {
         let tag = br#"{"messages":[],"structured_outputs":{"structural_tag":"{}"}}"#;
         let refused = sanitize_chat_payload(tag, "s").err();
         assert_eq!(refused, Some(refuse(403, "schema_written_as_string")));
+    }
+
+    #[test]
+    fn an_answer_grows_to_its_limit_and_not_past_it() {
+        let too_large = Err(refuse(502, "upstream_response_too_large"));
+        let mut kept = Zeroizing::new(Vec::new());
+        let mut want = Vec::new();
+        // Uneven pieces, so that the buffer is outgrown in the middle of one.
+        for (i, len) in [0, 1, 6, 100, 1, 300, 92].into_iter().enumerate() {
+            let piece = vec![i as u8 + 1; len];
+            append_wiped(&mut kept, &piece, 500).unwrap();
+            want.extend(piece);
+            assert_eq!(*kept, want);
+            assert!(kept.capacity() <= 500);
+        }
+        // Exactly full: nothing more fits, and a refusal changes nothing.
+        assert_eq!(kept.len(), 500);
+        assert_eq!(append_wiped(&mut kept, b"x", 500), too_large);
+        assert_eq!(append_wiped(&mut kept, b"", 500), Ok(()));
+        assert_eq!(*kept, want);
+        let mut fresh = Zeroizing::new(Vec::new());
+        assert_eq!(append_wiped(&mut fresh, &[0; 501], 500), too_large);
+        assert!(fresh.is_empty());
+
+        // Room for more is taken without moving: only then is there no old copy to wipe.
+        let mut roomy = Zeroizing::new(Vec::with_capacity(64));
+        let at = roomy.as_ptr();
+        append_wiped(&mut roomy, &[7; 64], 500).unwrap();
+        assert_eq!(roomy.as_ptr(), at);
     }
 
     #[test]

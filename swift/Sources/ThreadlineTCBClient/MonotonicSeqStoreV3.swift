@@ -13,6 +13,8 @@ public enum MonotonicSeqV3Error: Error, Equatable, Sendable {
     case invalidFloor
     /// A version is below the stored one, which stays. The rest of the new floor was stored.
     case floorLowered
+    /// There are results but no floor. Call `raiseFloor` with what the app knows before the next job.
+    case missingFloor
 }
 
 public struct TEETenantState: Codable, Equatable, Sendable {
@@ -20,10 +22,12 @@ public struct TEETenantState: Codable, Equatable, Sendable {
     public fileprivate(set) var revision: UInt64 = 0
     public fileprivate(set) var chain = TLChainState()
     public fileprivate(set) var floor = TLTrustFloor()
+    /// `raiseFloor` was called, if only with the lowest floor there is. Absent in items older than this field.
+    fileprivate var hasFloor: Bool?
 
     /// There are results but no floor: this tenant's item was made by an older app, or was lost and the older
     /// app's chain took its place. What was revoked is not known here, so call `raiseFloor` before the next job.
-    public var isMissingFloor: Bool { chain.lastSeq > 0 && floor == TLTrustFloor() }
+    public var isMissingFloor: Bool { chain.lastSeq > 0 && hasFloor != true && floor == TLTrustFloor() }
 }
 
 public final class MonotonicSeqStoreV3: Sendable {
@@ -38,6 +42,14 @@ public final class MonotonicSeqStoreV3: Sendable {
 
     public func state(for tenantID: String) throws -> TEETenantState {
         try locked(tenantID) { try load(tenantID) }
+    }
+
+    /// The state to make the next job from: its floor for `sealGrant`, and the end of its chain. Throws
+    /// `missingFloor` rather than let a job go out under a floor that has forgotten what was revoked.
+    public func stateForNextJob(tenantID: String) throws -> TEETenantState {
+        let state = try state(for: tenantID)
+        guard !state.isMissingFloor else { throw MonotonicSeqV3Error.missingFloor }
+        return state
     }
 
     /// Records a result under the tenant it was verified for. Rust decides whether it directly follows the
@@ -76,8 +88,8 @@ public final class MonotonicSeqStoreV3: Sendable {
             floor.minBrokerReleaseVersion = max(floor.minBrokerReleaseVersion, new.minBrokerReleaseVersion)
             floor.revokedImageDigests.formUnion(new.revokedImageDigests)
             floor.revokedWeightsHashes.formUnion(new.revokedWeightsHashes)
-            if floor != state.floor {
-                state.floor = floor
+            if floor != state.floor || state.hasFloor != true {
+                (state.floor, state.hasFloor) = (floor, true)
                 state = try commit(state, tenantID)
             }
             guard new.minPolicyVersion == floor.minPolicyVersion,
@@ -118,10 +130,12 @@ public final class MonotonicSeqStoreV3: Sendable {
 
     /// The older app wrote `last_seq` where this store writes `lastSeq`. Neither has a map whose keys the
     /// decoder could change.
-    private func decode<T: Decodable>(_ data: Data) throws -> T {
+    private func decode<T: Decodable>(_ item: SecretBytes) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        do { return try decoder.decode(T.self, from: data) } catch { throw MonotonicSeqV3Error.corruptedState }
+        do {
+            return try item.withDataView { try decoder.decode(T.self, from: $0) }
+        } catch { throw MonotonicSeqV3Error.corruptedState }
     }
 
     private func locked<T>(_ tenantID: String, _ body: () throws -> T) throws -> T {

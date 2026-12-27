@@ -46,13 +46,15 @@ use tl_tee_core::trust::TrustDocs;
 use tl_tee_core::wire::{
     decode_message, encode_message, BrokerChallengeV4, Document, Fields, JobBinding, KeyBundle,
     MemberCipherMeta, Release, ReleaseReceiptV4, ReleaseRequest, WorkerClaim, BROKER_AUDIENCE_V4,
-    WORKER_AUDIENCE_V4,
+    CANCEL_ACK_V4, PARK_ACK_V4, WORKER_AUDIENCE_V4,
 };
 use zeroize::Zeroizing;
 
 #[path = "../../tl-tee-core/tests/testkit/mod.rs"]
 mod testkit;
-use testkit::{digest, end_answer, text, worker_image, worker_policy, JsonOut, World, NOW};
+use testkit::{
+    broker_image, digest, end_answer, text, worker_image, worker_policy, JsonOut, World, NOW,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const TENANT_SEED: [u8; 32] = [7; 32];
@@ -94,12 +96,14 @@ fn finish(stream: u64) -> Result<Vec<u8>, i32> {
 
 type Trust = (String, TrustDocs);
 type Lists = (Vec<String>, Vec<String>);
-/// `sealed`: the body of `/park`, the grant's digest, the broker's boot id and its public key.
-type Sealed = ((Vec<u8>, String), (String, [u8; 32]));
+/// A broker's public key, and the image that its token names.
+type Broker = ([u8; 32], String);
+/// `sealed`: the body of `/park`, the grant's digest, the broker's boot id and the broker.
+type Sealed = ((Vec<u8>, String), (String, Broker));
 /// `collected`: five texts, then every member's metadata and key.
 type Collected = (Vec<String>, BTreeMap<String, Member>);
 type Member = (MemberCipherMeta, Zeroizing<[u8; 32]>);
-type ParkedFields = (([u8; 32], JobBinding), ((String, i64), (Lists, (i64, i64))));
+type ParkedFields = ((Broker, JobBinding), ((String, i64), (Lists, (i64, i64))));
 type DocFields = ((Vec<u8>, String), (Vec<u8>, Vec<u8>));
 type CollectRequest = ((Trust, Lists), (ParkedFields, (DocFields, [u8; 32])));
 
@@ -108,6 +112,7 @@ struct Parked {
     binding: JobBinding,
     grant_digest: String,
     broker_pub: [u8; 32],
+    broker_image: String,
     weights: String,
     input_manifest: Vec<u8>,
     bundle: Vec<u8>,
@@ -129,6 +134,15 @@ fn sealed_bundle(
     let mut bundle: Vec<u8> = full.flatten().collect();
     bundle.extend(chunk(sealer, TL_CHUNK_SEAL_LAST, last).unwrap());
     (bundle, decode_message(&finish(sealer).unwrap()).unwrap())
+}
+
+/// Checks a broker's signed answer to `/park` or `/cancel`: its status, and how many VMs of how many
+/// had the keys.
+fn verify_ack(parked: &Parked, schema: &str, ack: &[u8]) -> Result<(String, (u64, u64)), i32> {
+    let grant = (parked.grant_digest.clone(), NOW + 3600);
+    let expected = (parked.binding.clone(), grant);
+    let signer = (parked.broker_pub, schema.to_string());
+    call(TL_OP_VERIFY_ACK, &(signer, (expected, ack.to_vec())))
 }
 
 impl Rig {
@@ -163,12 +177,10 @@ impl Rig {
             (trust, (Lists::default(), nonce_id)),
             ((evidence, TENANT_SEED), (terms, (keys, limits))),
         );
-        let ((park, grant_digest), (broker_boot_id, broker_pub)): Sealed =
+        let ((park, grant_digest), (broker_boot_id, (broker_pub, broker_image))): Sealed =
             call(TL_OP_SEAL_GRANT, &request).unwrap();
 
         let ack = self.http("POST", "/park", park).unwrap();
-        let ack: Vec<String> = decode_message(&ack[..ack.len() - 64]).unwrap();
-        assert_eq!(ack[4], grant_digest);
         let binding = JobBinding {
             job_id: job.into(),
             grant_id,
@@ -178,14 +190,18 @@ impl Rig {
             input_manifest_sha256: input_sha256,
             broker_boot_id,
         };
-        Parked {
+        let parked = Parked {
             binding,
             grant_digest,
             broker_pub,
+            broker_image,
             weights: self.weights.clone(),
             input_manifest,
             bundle,
-        }
+        };
+        let answer = verify_ack(&parked, PARK_ACK_V4, &ack);
+        assert_eq!(answer, Ok(("parked".into(), (0, 0))));
+        parked
     }
 
     fn trust(&self) -> Trust {
@@ -199,7 +215,10 @@ impl Rig {
     /// The client's check of a collected result.
     fn collect_request(&self, parked: &Parked, vm: &Finished) -> CollectRequest {
         let job = (
-            (parked.broker_pub, parked.binding.clone()),
+            (
+                (parked.broker_pub, parked.broker_image.clone()),
+                parked.binding.clone(),
+            ),
             (
                 (parked.grant_digest.clone(), NOW + 3600),
                 (self.allowed(), (NOW, NOW + 86_400)),
@@ -841,6 +860,76 @@ fn the_real_orchestrator_says_why_a_job_failed_and_uploads_no_result() {
     assert!(!ok && made.keys().eq(["done.json", "status.json"]));
 }
 
+/// The body of `/cancel` for the grant `grant_digest` at the broker that `parked` names.
+fn cancel_body(parked: &Parked, grant_digest: &str) -> Vec<u8> {
+    let job = &parked.binding;
+    let at = (job.broker_boot_id.clone(), grant_digest.to_string());
+    let request = (
+        TENANT_SEED,
+        (job.job_id.clone(), (job.tenant_id.clone(), at)),
+    );
+    let sig: ([u8; 32], [u8; 32]) = call(TL_OP_SIGN_CANCEL, &request).unwrap();
+    let body = (job.job_id.clone(), [sig.0, sig.1].concat());
+    encode_message(&body).unwrap().to_vec()
+}
+
+#[test]
+fn a_real_broker_takes_the_clients_cancel_and_the_client_its_answer() {
+    let rig = Rig::new("cancel");
+    let cancel = |body: Vec<u8>| rig.http("POST", "/cancel", body);
+    let first = rig.park("job-1", 1, None);
+    let second = rig.park("job-2", 1, None);
+
+    // A signature for another grant is refused, and the job goes on.
+    let wrong = cancel_body(&first, &second.grant_digest);
+    assert_eq!(cancel(wrong).unwrap_err().0, 401);
+    run_vm(&rig, "111", "job-1", &first).unwrap();
+
+    // One job ran and one did not, and the signed answers say which.
+    for (parked, served) in [(&first, 1), (&second, 0)] {
+        let body = cancel_body(parked, &parked.grant_digest);
+        let ack = cancel(body.clone()).unwrap();
+        let answer = verify_ack(parked, CANCEL_ACK_V4, &ack);
+        assert_eq!(answer, Ok(("cancelled".into(), (served, 1))));
+        assert_eq!(cancel(body).unwrap(), ack, "a retry gets the same answer");
+
+        // The texts end with the two counts, one digit each after its length.
+        let mut tampered = ack.clone();
+        let served_at = ack.len() - 64 - 1 - 4 - 1;
+        assert_eq!(ack[served_at], b'0' + u8::try_from(served).unwrap());
+        tampered[served_at] ^= 1;
+        let bad = Err(TL_ERR_CRYPTO);
+        assert_eq!(verify_ack(parked, CANCEL_ACK_V4, &tampered), bad);
+        assert_eq!(verify_ack(parked, PARK_ACK_V4, &ack), bad);
+    }
+    let refused = refused_release(&rig, "222", "job-2");
+    assert_eq!(refused, (409, "grant_not_found_or_consumed".into()));
+
+    // The broker's real answer does not pass for another grant or another boot.
+    let ack = cancel(cancel_body(&second, &second.grant_digest)).unwrap();
+    let mut other = rig.park("job-3", 1, None);
+    other.binding = second.binding.clone();
+    let bad = Err(TL_ERR_CRYPTO);
+    assert_eq!(verify_ack(&other, CANCEL_ACK_V4, &ack), bad, "digest");
+    other.grant_digest.clone_from(&second.grant_digest);
+    assert!(verify_ack(&other, CANCEL_ACK_V4, &ack).is_ok());
+    other.binding.broker_boot_id = "0b".repeat(32);
+    assert_eq!(verify_ack(&other, CANCEL_ACK_V4, &ack), bad, "boot");
+}
+
+/// The relay keeps every request it carried. A broker that started again has the job id free.
+#[test]
+fn an_old_cancel_does_nothing_to_the_same_job_parked_again() {
+    let old = Rig::new("cancel-old");
+    let replayed = old.park("job-1", 1, None);
+    let replayed = cancel_body(&replayed, &replayed.grant_digest);
+    let new = Rig::new("cancel-new");
+    let parked = new.park("job-1", 1, None);
+    let refused = new.http("POST", "/cancel", replayed);
+    assert_eq!(refused.unwrap_err().0, 401);
+    run_vm(&new, "111", "job-1", &parked).unwrap();
+}
+
 #[test]
 fn a_vm_that_already_got_keys_gets_no_second_job() {
     let rig = Rig::new("burned");
@@ -925,6 +1014,8 @@ fn the_client_refuses_tampered_and_revoked_results() {
         (vec![worker_image()], vec![], revoked),
         (vec![], vec![rig.weights.clone()], revoked),
         (vec![], vec![bare], revoked),
+        // The broker had the keys as well.
+        (vec![broker_image()], vec![], revoked),
         (vec![digest("ee")], vec![digest("ee")], None),
     ] {
         let mut request = request.clone();

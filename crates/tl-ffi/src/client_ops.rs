@@ -1,6 +1,6 @@
-//! What a client does with the core: seal a grant to an attested broker, check a finished job's
-//! receipt and manifest up to 30 days later against today's revocations, and keep the chain of
-//! results from rolling back.
+//! What a client does with the core: seal a grant to an attested broker, cancel it, check the
+//! broker's signed answers, check a finished job's receipt and manifest up to 30 days later against
+//! today's revocations, and keep the chain of results from rolling back.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -10,19 +10,23 @@ use ring::signature::Ed25519KeyPair;
 use tl_tee_core::attest::{
     verify_cs_pki_jwt, AttestationExpectation, AttestationRole, TimeCheck, MAX_CLOCK_SKEW_SECS,
 };
-use tl_tee_core::crypto::{hpke_seal, sha256_hex, HpkeKey};
+use tl_tee_core::crypto::{
+    ed25519_from_seed, ed25519_sign, ed25519_verify, hpke_seal, sha256_hex, HpkeKey,
+};
 use tl_tee_core::stream::check_key_commitment;
 use tl_tee_core::trust::{VerifiedTrustBundle, VerifiedWorkerPolicy};
 use tl_tee_core::wire::{
-    decode_message, lists_weights, validate_hex64, validate_sha256_digest, validate_weights_hash,
-    BrokerChallengeV4, Codec, Document, Fields, JobBinding, ParkGrantV4, ParkRequest,
-    ReleaseReceiptV4, ResultManifestV4, HPKE_INFO_PARK_V4, HPKE_INFO_RESULT_V4,
+    cancel_signing_input, decode_message, lists_weights, signing_input, validate_hex64,
+    validate_sha256_digest, validate_weights_hash, BrokerChallengeV4, Codec, Document, Fields,
+    JobBinding, ParkGrantV4, ParkRequest, ReleaseReceiptV4, ResultManifestV4, CANCEL_ACK_V4,
+    HPKE_INFO_PARK_V4, HPKE_INFO_RESULT_V4, MAX_GRANT_INSTANCES, PARK_ACK_V4,
 };
 use tl_tee_core::{CoreError, CoreResult, Domain};
 use zeroize::Zeroizing;
 
 const CLIENT: Domain = Domain("client");
 const CHAIN: Domain = Domain("chain");
+const ARGUMENT: Domain = Domain("argument");
 
 /// The newest result a client accepted for a tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +86,84 @@ pub fn seal_grant(
     Ok((park, sha256_hex(&pt)))
 }
 
+/// Signs the cancel of one grant at one broker boot. The seed must be that of the tenant it names.
+pub fn sign_cancel(
+    tenant_seed: &[u8; 32],
+    job_id: &str,
+    tenant_id: &str,
+    broker_boot_id: &str,
+    grant_digest: &str,
+) -> CoreResult<[u8; 64]> {
+    let (tenant_kp, tenant_pub) = ed25519_from_seed(tenant_seed)?;
+    CLIENT.check(sha256_hex(&tenant_pub) == tenant_id, "tenant key")?;
+    let message = cancel_signing_input(job_id, tenant_id, broker_boot_id, grant_digest)?;
+    Ok(ed25519_sign(&tenant_kp, &message))
+}
+
+/// What a broker signed about one grant.
+pub struct BrokerAck {
+    pub status: &'static str,
+    /// VMs that already had the keys at the cancel, and the most the grant allowed. A park-ack
+    /// states neither, and both are 0.
+    pub instances_served: u64,
+    pub max_instances: u64,
+}
+
+/// Checks a broker's signed answer to `/park` or `/cancel` against the grant the client sealed. The
+/// grant's digest covers what the answer does not repeat, such as the sequence number.
+pub fn verify_ack(
+    broker_sign_pub: &[u8; 32],
+    schema: &str,
+    job: &JobBinding,
+    grant_digest: &str,
+    grant_not_after: i64,
+    ack: &[u8],
+) -> CoreResult<BrokerAck> {
+    let known = [PARK_ACK_V4, CANCEL_ACK_V4].contains(&schema);
+    ARGUMENT.check(known, "acknowledgement kind")?;
+    let mismatch = CLIENT.err("acknowledgement");
+    let (body, sig) = ack.split_last_chunk::<64>().ok_or(mismatch.clone())?;
+    ed25519_verify(broker_sign_pub, &signing_input(schema, body), sig)?;
+    let texts: Vec<String> = decode_message(body)?;
+    let grant = [
+        schema,
+        &job.broker_boot_id,
+        &job.grant_id,
+        &job.job_id,
+        grant_digest,
+    ];
+    let rest = texts.split_first_chunk().filter(|(t, _)| **t == grant);
+    match rest.ok_or(mismatch.clone())?.1 {
+        [not_after] if schema == PARK_ACK_V4 => {
+            CLIENT.check(*not_after == grant_not_after.to_string(), "park lifetime")?;
+            Ok(BrokerAck {
+                status: "parked",
+                instances_served: 0,
+                max_instances: 0,
+            })
+        }
+        [served, max] if schema == CANCEL_ACK_V4 => {
+            let (instances_served, max_instances) = (count(served)?, count(max)?);
+            let counts_ok = (1..=MAX_GRANT_INSTANCES).contains(&max_instances)
+                && instances_served <= max_instances;
+            CLIENT.check(counts_ok, "cancel counts")?;
+            Ok(BrokerAck {
+                status: "cancelled",
+                instances_served,
+                max_instances,
+            })
+        }
+        _ => Err(mismatch),
+    }
+}
+
+/// A count as the broker writes it: digits only, and no leading zero.
+fn count(text: &str) -> CoreResult<u64> {
+    let n = text.parse::<u64>().ok();
+    let n = n.filter(|n| n.to_string() == text);
+    n.ok_or(CLIENT.err("count"))
+}
+
 /// Images and weights revoked as of today. No grant is sealed to them, and no result is accepted
 /// from them, even one made while they were still allowed.
 #[derive(Default)]
@@ -113,6 +195,8 @@ impl RevocationFloor {
 #[derive(Default)]
 pub struct ParkedJob {
     pub broker_sign_pub: [u8; 32],
+    /// The image that the broker's verified token named when the grant was sealed to it.
+    pub broker_image_digest: String,
     pub binding: JobBinding,
     pub grant_digest: String,
     pub grant_not_after: i64,
@@ -125,6 +209,8 @@ pub struct ParkedJob {
 impl Fields for ParkedJob {
     fn fields(&mut self, c: &mut Codec<'_>) -> CoreResult<()> {
         self.broker_sign_pub.fields(c)?;
+        self.broker_image_digest.fields(c)?;
+        validate_sha256_digest(&self.broker_image_digest)?;
         self.binding.fields(c)?;
         self.grant_digest.fields(c)?;
         self.grant_not_after.fields(c)?;
@@ -172,8 +258,12 @@ pub fn verify_result(
     // client would report a revocation that never touched this job.
     let bound = receipt.binding == job.binding && receipt.grant_digest == job.grant_digest;
     CLIENT.check(bound, "receipt binding")?;
-    let (image, weights) = (&receipt.worker_image_digest, &receipt.worker.weights_hash);
-    revocations.check(slice::from_ref(image), slice::from_ref(weights))?;
+    // The broker held the job's keys too, so its image counts as much as the worker's.
+    let images = [
+        receipt.worker_image_digest.clone(),
+        job.broker_image_digest.clone(),
+    ];
+    revocations.check(&images, slice::from_ref(&receipt.worker.weights_hash))?;
     check_allowed(&trust.worker_policy, job, &receipt)?;
     check_worker(trust, job, &receipt, &docs.worker_jwt)?;
 

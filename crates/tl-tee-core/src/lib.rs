@@ -29,7 +29,7 @@ pub struct CoreError {
 }
 
 impl CoreError {
-    /// The worker's image or weights are on the caller's current revocation list. Kept apart from
+    /// An image or weights of this job are on the caller's current revocation list. Kept apart from
     /// every other failure so that a client can explain it.
     pub const REVOKED: Self = Domain("revoked").err("image or weights revoked");
 }

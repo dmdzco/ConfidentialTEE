@@ -65,13 +65,23 @@ private final class RacyWrapper: TEEKeyWrapper, @unchecked Sendable {
     func unwrap(_ wrapped: Data) throws -> SecretBytes { try keys[0].unwrap(wrapped) }
 }
 
-/// Hands out its own memory instead of a copy, so that a test can see what became of it.
-private struct LendingStore: TEESecretStore {
-    let item: SecretBytes
-    func load(account: String) throws -> Data? {
-        Data(bytesNoCopy: item.buffer.baseAddress!, count: item.count, deallocator: .none)
+/// Remembers what it handed out, and what it was given, without keeping either alive.
+private final class WatchingStore: TEESecretStore, @unchecked Sendable {
+    private let inner = MemoryStore()
+    private(set) weak var given: SecretBytes?
+    private(set) weak var handedOut: SecretBytes?
+    private(set) var calls = 0
+
+    func load(account: String) throws -> SecretBytes? {
+        let item = try inner.load(account: account)
+        if item != nil { (handedOut, calls) = (item, calls + 1) }
+        return item
     }
-    func create(account: String, data: Data) throws -> Data { data }
+    func create(account: String, item: SecretBytes) throws -> SecretBytes {
+        let stored = try inner.create(account: account, item: item)
+        (given, handedOut, calls) = (item, stored, calls + 1)
+        return stored
+    }
     func save(account: String, data: Data) throws {}
 }
 
@@ -198,18 +208,51 @@ extension TCBClientTests { @Suite struct TEEKeyStoreV3Tests {
     }
 
     @Test func anAnswerThatIsNotBytesIsNotTakenForAMissingItem() throws {
-        #expect(try DataProtectionKeychain.bytes(Data([1, 2]) as CFData) == Data([1, 2]))
+        for bytes in [Data([1, 2]), Data(), Data(repeating: 7, count: 100_000)] {
+            let item = try DataProtectionKeychain.bytes(bytes as CFData)
+            #expect(item.count == bytes.count && item.withUnsafeBytes { Data($0) } == bytes)
+        }
         for answer in [nil, "text" as CFString, [Data()] as CFArray] as [CFTypeRef?] {
             #expect(throws: TEEKeyStoreV3Error.unexpectedItem) { try DataProtectionKeychain.bytes(answer) }
         }
     }
 
-    /// S20: the item as it came from the store is overwritten once it was read.
-    @Test func theLoadedItemIsWiped() throws {
-        let item = SecretBytes(copying: Data([1]) + Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
-        let keys = TEEKeyStoreV3(store: LendingStore(item: item), wrapper: nil)
-        #expect(try keys.clientKey() != nil)
-        #expect(item.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+    /// S20: the item as it came from the store is gone once it was read, and `SecretBytes` wipes what it frees.
+    @Test func noItemOutlivesTheCallThatReadIt() throws {
+        let store = WatchingStore()
+        let keys = TEEKeyStoreV3(store: store, wrapper: nil)
+        let key = try keys.loadOrCreateClientKey()
+        #expect(store.calls == 1 && store.given == nil && store.handedOut == nil)
+        #expect(try keys.clientKey()?.publicKey == key.publicKey)
+        #expect(store.calls == 2 && store.handedOut == nil)
+
+        let secret = SecretBytes(copying: Data(repeating: 7, count: 33))
+        secret.wipe()  // all that `deinit` does before it frees the memory
+        #expect(secret.count == 33 && secret.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+        SecretBytes(zeroed: 0).wipe()
+    }
+
+    /// The copy is the program's own: the immutable original is neither shared nor touched.
+    @Test func bytesFromCoreFoundationAreCopiedOnce() throws {
+        let raw = Data(0..<32)
+        let original = try #require(raw.withUnsafeBytes { CFDataCreate(nil, $0.bindMemory(to: UInt8.self).baseAddress, 32) })
+        let secret = SecretBytes(copyingCFData: original)
+        #expect(secret.withUnsafeBytes { $0.baseAddress } != UnsafeRawPointer(CFDataGetBytePtr(original)))
+        #expect(secret.withUnsafeBytes { Data($0) } == raw)
+        secret.wipe()
+        #expect(original as Data == raw)
+        #expect(SecretBytes(copyingCFData: Data() as CFData).count == 0)
+    }
+
+    /// `rawRepresentation` is a view of the live key, so only copies of it are wiped. The key has to survive that.
+    @Test func wipingACopyOfAKeyLeavesTheKeyWhole() throws {
+        let key = try TEEKeyStoreV3(store: MemoryStore(), wrapper: nil).loadOrCreateClientKey()
+        let copy = key.secret()
+        let before = copy.withUnsafeBytes { Data($0) }
+        copy.wipe()
+        #expect(before != Data(count: 32) && key.secret().withUnsafeBytes { Data($0) } == before)
+        let same = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: key.secret())
+        #expect(same.publicKey.rawRepresentation == key.publicKey)
     }
 
     @Test func readsTheAppsStoredFormat() throws {
@@ -332,6 +375,31 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         #expect(throws: TLCoreError.trust) {
             try world.bridge(world.documents()).verifyTrustBundle(floor: state.floor, now: now)
         }
+    }
+
+    /// S10: what a tenant had revoked is not known any more, so nothing new may start until the app has said it.
+    @Test func noNextJobWithoutAFloor() throws {
+        let store = try open()
+        #expect(try store.stateForNextJob(tenantID: tenant) == TEETenantState())  // a new tenant has lost nothing
+        secrets["threadline.tee.seq." + tenant] = Data(#"{"last_manifest_hash":"\#(a)","last_seq":41}"#.utf8)
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
+        try store.advance(tenantID: tenant, seq: 42, prevManifestHash: a, manifestHash: b)
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try open().stateForNextJob(tenantID: tenant) }
+
+        // Said once, it is known, even if there is nothing to revoke and no version to ask for.
+        let state = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
+        #expect(state.floor == TLTrustFloor() && !state.isMissingFloor && state.revision == 2)
+        #expect(try store.raiseFloor(tenantID: tenant, to: TLTrustFloor()) == state)
+        #expect(try open().stateForNextJob(tenantID: tenant) == state)
+
+        // An item from before this was recorded: its own floor is enough, the lowest one is not.
+        // The key is renamed, not cut out: JSON keys come in any order, so a comma may not follow it.
+        try self.store(state, replacing: "\"hasFloor\"", with: "\"unknown\"")
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
+        let raised = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor(minPolicyVersion: 2))
+        try self.store(raised, replacing: "\"hasFloor\"", with: "\"unknown\"")
+        #expect(try store.stateForNextJob(tenantID: tenant).floor == raised.floor)
+        #expect(throws: MonotonicSeqV3Error.invalidTenantID) { try store.stateForNextJob(tenantID: "t") }
     }
 
     @Test func aLowerVersionIsReportedButItsRevocationsAreKept() throws {

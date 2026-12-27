@@ -4,17 +4,19 @@
 //! - Requests and answers are v4 binary messages. The caller owns every buffer, and no pointer
 //!   outlives its call. An answer buffer that is too small is refused before anything changes.
 //! - Rust makes every stream key and counts every chunk, so no AEAD nonce repeats.
-//! - Cryptography runs outside the one lock. A panic under the lock drops all nonces and streams,
-//!   but their ids keep counting, so a stale one never means something new.
+//! - Cryptography runs outside the one lock. A stream that is out for a chunk leaves its slot marked
+//!   busy, so nothing else can use, finish or bring back what was dropped meanwhile. A panic under
+//!   the lock drops all nonces and streams, but their ids keep counting, so a stale one never means
+//!   something new.
 
 pub mod client_ops;
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
-use std::{ptr, slice};
+use std::{mem, ptr, slice};
 
-use tl_tee_core::attest::BrokerEvidence;
+use tl_tee_core::attest::{BrokerEvidence, MAX_CLOCK_SKEW_SECS};
 use tl_tee_core::crypto::{ed25519_from_seed, random_bytes, sha256_hex, AEAD_TAG_LEN};
 use tl_tee_core::stream::{ChunkScope, MemberOpener, MemberSealer, MEMBER_CHUNK_BYTES};
 use tl_tee_core::trust::TrustDocs;
@@ -47,6 +49,8 @@ pub const TL_OP_ADVANCE_CHAIN: u32 = 5;
 pub const TL_OP_INPUT_MANIFEST: u32 = 6;
 pub const TL_OP_SEALER_NEW: u32 = 7;
 pub const TL_OP_OPENER_NEW: u32 = 8;
+pub const TL_OP_SIGN_CANCEL: u32 = 9;
+pub const TL_OP_VERIFY_ACK: u32 = 10;
 
 pub const TL_CHUNK_SEAL: u32 = 0;
 pub const TL_CHUNK_SEAL_LAST: u32 = 1;
@@ -72,12 +76,19 @@ enum Stream {
     Opener(MemberOpener),
 }
 
+/// Where a stream lives. While a chunk runs outside the lock its slot stays, marked busy. The box
+/// keeps the stream's key in one place while the stream moves in and out.
+enum Slot {
+    Idle(Box<Stream>),
+    Busy,
+}
+
 #[derive(Default)]
 struct FfiState {
     /// The last id given to a nonce or a stream.
     last_id: u64,
     nonces: BTreeMap<u64, ([u8; 32], i64)>,
-    streams: BTreeMap<u64, Stream>,
+    streams: BTreeMap<u64, Slot>,
 }
 
 impl FfiState {
@@ -195,12 +206,14 @@ pub unsafe extern "C" fn tl_call(
         match op {
             TL_OP_NONCE_BEGIN => begin_nonce(decode_message(req)?),
             TL_OP_VERIFY_TRUST => verify_trust(req),
-            TL_OP_SEAL_GRANT => seal_grant(decode_message(req)?),
+            TL_OP_SEAL_GRANT => seal_grant(decode_message(req)?, cap, written),
             TL_OP_VERIFY_RESULT => verify_result(decode_message(req)?),
             TL_OP_ADVANCE_CHAIN => advance_chain(req),
             TL_OP_INPUT_MANIFEST => input_manifest(decode_message(req)?),
             TL_OP_SEALER_NEW => new_sealer(req),
             TL_OP_OPENER_NEW => new_opener(req),
+            TL_OP_SIGN_CANCEL => sign_cancel(req),
+            TL_OP_VERIFY_ACK => verify_ack(req),
             _ => Err(ARGUMENT.err("operation")),
         }
     };
@@ -208,12 +221,18 @@ pub unsafe extern "C" fn tl_call(
     unsafe { respond((req, len), (out, cap), written, run) }
 }
 
+/// Makes a nonce. In a full table, those that expire later than this one go first: they were made by
+/// a clock that ran ahead, [`peek_nonce`] takes none of them, and they would fill the table until
+/// that far time comes.
 fn begin_nonce(now: i64) -> CoreResult<Answer> {
     let expires = now.checked_add(NONCE_TTL_SECS);
     let expires = expires.ok_or(NONCE.err("overflow"))?;
     let nonce = random_bytes::<32>()?;
     let id = with_state(|st| {
         st.nonces.retain(|_, (_, e)| *e > now);
+        if st.nonces.len() >= MAX_PENDING_NONCES {
+            st.nonces.retain(|_, (_, e)| *e <= expires);
+        }
         let room = st.nonces.len() < MAX_PENDING_NONCES;
         CAPACITY.check(room, "nonces full")?;
         let id = st.next_id()?;
@@ -276,10 +295,13 @@ impl Fields for SealRequest {
     }
 }
 
-/// Looks a live nonce up. It stays until [`spend_nonce`], which only one call can do.
+/// Looks a live nonce up. It stays until [`spend_nonce`], which only one call can do. One that has
+/// longer to live than any nonce gets came from a clock far ahead of `now`, and is not live. The
+/// skew lets a clock that was just set back a little go on.
 fn peek_nonce(id: u64, now: i64) -> CoreResult<[u8; 32]> {
     let nonce = with_state(|st| st.nonces.get(&id).copied());
-    let nonce = nonce.filter(|(_, expires)| *expires > now);
+    let latest = now.saturating_add(NONCE_TTL_SECS + MAX_CLOCK_SKEW_SECS);
+    let nonce = nonce.filter(|(_, expires)| *expires > now && *expires <= latest);
     nonce.map(|(nonce, _)| nonce).ok_or(NONCE.err("bad nonce"))
 }
 
@@ -289,27 +311,35 @@ fn spend_nonce(id: u64) -> CoreResult<()> {
 }
 
 /// Nothing that is revoked today gets a grant: not the images and weights it would allow, and not
-/// a broker that runs a revoked image. Neither spends the nonce.
-fn seal_grant(mut req: SealRequest) -> CoreResult<Answer> {
+/// a broker that runs a revoked image.
+///
+/// The nonce is spent by a broker that does not prove itself, and by a grant that is sealed and fits
+/// the caller's buffer. Every other failure leaves it, so the same evidence can be tried again.
+fn seal_grant(mut req: SealRequest, cap: usize, written: &mut usize) -> CoreResult<Answer> {
     let (tenant_kp, tenant_pub) = ed25519_from_seed(&req.tenant_seed)?;
     let trust = req.trust.1.verify(&req.trust.0, req.now)?;
     let images = &req.grant.allowed_worker_image_digests;
     let weights = &req.grant.allowed_worker_weights_hashes;
     req.revocations.check(images, weights)?;
     let nonce = peek_nonce(req.nonce_id, req.now)?;
-    let broker = req.evidence.verify(&trust, &nonce, req.now);
-    if let Ok((_, broker)) = &broker {
-        let image = slice::from_ref(&broker.image_digest);
-        req.revocations.check(image, &[])?;
-    }
-    // From here on the nonce is spent, whether or not the broker proved itself.
-    spend_nonce(req.nonce_id)?;
-    let (challenge, _) = broker?;
+    let (challenge, broker) = match req.evidence.verify(&trust, &nonce, req.now) {
+        Ok(proved) => proved,
+        Err(unproved) => {
+            spend_nonce(req.nonce_id)?;
+            return Err(unproved);
+        }
+    };
+    let image = broker.image_digest;
+    req.revocations.check(slice::from_ref(&image), &[])?;
     let signer = (challenge.broker_boot_id.clone(), challenge.sign_pub);
     req.grant.tenant_pub = tenant_pub;
     let (park, digest) = client_ops::seal_grant(&trust, challenge, req.grant, &tenant_kp, req.now)?;
     let body = encode_message(&park)?.to_vec();
-    encode_message(&((body, digest), signer))
+    let answer = encode_message(&((body, digest), (signer, image)))?;
+    fits(answer.len(), cap, written)?;
+    // Last, and only one call can do it: of two that race with one nonce, one gets no answer.
+    spend_nonce(req.nonce_id)?;
+    Ok(answer)
 }
 
 #[derive(Default)]
@@ -351,6 +381,24 @@ fn verify_result(req: VerifyRequest) -> CoreResult<Answer> {
     encode_message(&(texts, members.collect::<BTreeMap<_, _>>()))
 }
 
+fn sign_cancel(raw: &[u8]) -> CoreResult<Answer> {
+    type Grant = (String, (String, (String, String)));
+    let (seed, grant): (Zeroizing<[u8; 32]>, Grant) = decode_message(raw)?;
+    let (job, (tenant, (boot, digest))) = grant;
+    encode_message(&client_ops::sign_cancel(
+        &seed, &job, &tenant, &boot, &digest,
+    )?)
+}
+
+fn verify_ack(raw: &[u8]) -> CoreResult<Answer> {
+    type Expected = (JobBinding, (String, i64));
+    let (signer, (expected, ack)): (([u8; 32], String), (Expected, Vec<u8>)) = decode_message(raw)?;
+    let ((sign_pub, schema), (job, (digest, not_after))) = (signer, expected);
+    let ack = client_ops::verify_ack(&sign_pub, &schema, &job, &digest, not_after, &ack)?;
+    let counts = (ack.instances_served, ack.max_instances);
+    encode_message(&(ack.status.to_string(), counts))
+}
+
 fn advance_chain(raw: &[u8]) -> CoreResult<Answer> {
     type Link = (u64, Option<String>);
     let (last, (new, hash)): (Link, (Link, String)) = decode_message(raw)?;
@@ -377,7 +425,7 @@ fn add_stream(stream: Stream) -> CoreResult<Answer> {
     let id = with_state(|st| {
         CAPACITY.check(st.streams.len() < MAX_STREAMS, "streams full")?;
         let id = st.next_id()?;
-        st.streams.insert(id, stream);
+        st.streams.insert(id, Slot::Idle(Box::new(stream)));
         Ok::<_, CoreError>(id)
     })?;
     encode_message(&id)
@@ -397,9 +445,63 @@ fn new_opener(raw: &[u8]) -> CoreResult<Answer> {
     add_stream(Stream::Opener(MemberOpener::new(scope, key, meta)?))
 }
 
-fn take_stream(id: u64) -> CoreResult<Stream> {
-    let stream = with_state(|st| st.streams.remove(&id));
-    stream.ok_or(HANDLE.err("missing"))
+/// A stream that is out for one chunk. Unless it is put back, as after a panic that may have left it
+/// half-updated, its slot goes with it: sealing on with an uncertain chunk index could repeat an
+/// AEAD nonce.
+struct Held {
+    id: u64,
+    stream: Option<Box<Stream>>,
+}
+
+impl Held {
+    fn take(id: u64) -> CoreResult<Self> {
+        let slot = with_state(|st| {
+            let slot = st.streams.get_mut(&id)?;
+            Some(mem::replace(slot, Slot::Busy))
+        });
+        match slot {
+            Some(Slot::Idle(stream)) => Ok(Self {
+                id,
+                stream: Some(stream),
+            }),
+            Some(Slot::Busy) => Err(HANDLE.err("busy")),
+            None => Err(HANDLE.err("missing")),
+        }
+    }
+
+    /// Makes the stream usable again, unless it was dropped meanwhile. Ids are never reused, so a
+    /// slot that is still there is this stream's own.
+    fn put_back(mut self) {
+        let stream = self.stream.take();
+        let dropped = with_state(|st| match (st.streams.get_mut(&self.id), stream) {
+            (Some(slot), Some(stream)) => {
+                *slot = Slot::Idle(stream);
+                None
+            }
+            (_, stream) => stream,
+        });
+        drop(dropped);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.stream.is_some() {
+            with_state(|st| st.streams.remove(&self.id));
+        }
+    }
+}
+
+/// Ends an idle stream's id. One that is out for a chunk stays as it is.
+fn end_stream(id: u64) -> CoreResult<Box<Stream>> {
+    with_state(|st| match st.streams.remove(&id) {
+        Some(Slot::Idle(stream)) => Ok(stream),
+        Some(Slot::Busy) => {
+            st.streams.insert(id, Slot::Busy);
+            Err(HANDLE.err("busy"))
+        }
+        None => Err(HANDLE.err("missing")),
+    })
 }
 
 impl Stream {
@@ -449,12 +551,13 @@ pub unsafe extern "C" fn tl_stream_chunk(
     written: *mut usize,
 ) -> i32 {
     let run = |input: &[u8], written: &mut usize| {
-        let mut held = take_stream(stream)?;
-        let room = held.output_len(mode, input.len());
-        let room = room.and_then(|need| fits(need, cap, written));
-        let answer = room.and_then(|()| held.process(mode, input));
-        with_state(|st| st.streams.insert(stream, held));
-        answer
+        let mut held = Held::take(stream)?;
+        let answer = held.stream.as_mut().map(|s| {
+            fits(s.output_len(mode, input.len())?, cap, written)?;
+            s.process(mode, input)
+        });
+        held.put_back();
+        answer.unwrap_or(Err(HANDLE.err("missing")))
     };
     // SAFETY: Forwarded from this function's contract.
     unsafe { respond((input, len), (out, cap), written, run) }
@@ -474,7 +577,7 @@ pub unsafe extern "C" fn tl_stream_finish(
 ) -> i32 {
     let run = |_: &[u8], written: &mut usize| {
         fits(TL_MAX_ANSWER_BYTES, cap, written)?;
-        match take_stream(stream)? {
+        match *end_stream(stream)? {
             Stream::Sealer(s) => encode_message(&s.finish()?),
             Stream::Opener(s) => s.finish().map(|()| Answer::default()),
         }
@@ -483,9 +586,13 @@ pub unsafe extern "C" fn tl_stream_finish(
     unsafe { respond((ptr::null(), 0), (out, cap), written, run) }
 }
 
+/// Drops a stream. One that is out for a chunk ends when that chunk does.
 #[unsafe(no_mangle)]
 pub extern "C" fn tl_stream_drop(stream: u64) -> i32 {
-    guard(|| take_stream(stream).map(drop))
+    guard(|| {
+        let slot = with_state(|st| st.streams.remove(&stream));
+        slot.map(drop).ok_or(HANDLE.err("missing"))
+    })
 }
 
 #[cfg(test)]
@@ -503,12 +610,12 @@ mod tests {
     use ring::signature::Ed25519KeyPair;
     use std::sync::{MutexGuard, PoisonError};
     use tl_tee_core::attest::AttestationRole;
-    use tl_tee_core::crypto::{hpke_seal, HpkeKey};
+    use tl_tee_core::crypto::{ed25519_sign, hpke_seal, HpkeKey};
     use tl_tee_core::json::JsonValue;
     use tl_tee_core::wire::{
-        broker_boot_eat_nonces, BrokerChallengeV4, Document, KeyBundle, ParkRequest,
-        ReleaseReceiptV4, ResultManifestV4, WorkerClaim, HPKE_INFO_PARK_V4, HPKE_INFO_RESULT_V4,
-        MAX_BUNDLES,
+        broker_boot_eat_nonces, cancel_signing_input, encode_aad, signing_input, BrokerChallengeV4,
+        Document, KeyBundle, ParkRequest, ReleaseReceiptV4, ResultManifestV4, WorkerClaim,
+        CANCEL_ACK_V4, HPKE_INFO_PARK_V4, HPKE_INFO_RESULT_V4, MAX_BUNDLES, PARK_ACK_V4,
     };
 
     /// The FFI state is process-wide: tests that fill, poison or count it must not overlap.
@@ -619,6 +726,66 @@ mod tests {
         open_sealer().unwrap();
     }
 
+    /// Found by fuzzing: a clock that once ran far ahead left 256 nonces that no later call could use
+    /// or clear, and no grant could be sealed until the process ended.
+    #[test]
+    fn nonces_from_a_clock_far_ahead_do_not_block_the_table() {
+        let _serial = exclusive_state();
+        let ahead = NOW + 10_000_000;
+        let far = [(); MAX_PENDING_NONCES].map(|()| begin(ahead).unwrap().0);
+        assert_eq!(begin(ahead), Err(TL_ERR_CAPACITY));
+        // They are of no use now, though they are not expired either.
+        assert!(far.iter().all(|id| peek_nonce(*id, NOW).is_err()));
+        assert!(peek_nonce(far[0], ahead).is_ok());
+
+        let (id, nonce) = begin(NOW).unwrap();
+        assert_eq!(peek_nonce(id, NOW), Ok(nonce));
+        assert_eq!(with_state(|st| st.nonces.len()), 1);
+        // The limit itself still holds: 256 live nonces of one time, and no more.
+        for _ in 1..MAX_PENDING_NONCES {
+            begin(NOW).unwrap();
+        }
+        assert_eq!(begin(NOW), Err(TL_ERR_CAPACITY));
+        assert_eq!(peek_nonce(id, NOW), Ok(nonce), "a refusal evicts nothing");
+
+        // A clock set back by no more than the usual skew keeps its nonces.
+        let back = NOW - MAX_CLOCK_SKEW_SECS;
+        assert_eq!(peek_nonce(id, back), Ok(nonce));
+        assert!(peek_nonce(id, back - 1).is_err());
+        assert!(peek_nonce(id, NOW + NONCE_TTL_SECS).is_err());
+    }
+
+    /// The answer's real size is checked too, before the nonce goes. `tl_call` asks for so much room
+    /// that only a direct call gets there.
+    #[test]
+    fn a_grant_that_does_not_fit_or_is_refused_spends_no_nonce() {
+        let _serial = exclusive_state();
+        let (id, nonce) = begin(NOW).unwrap();
+        let job = Job::new(nonce);
+        let request = || decode_message(&encode_message(&job.seal(id, |_| ())).unwrap()).unwrap();
+        let mut need = 0;
+        let refused = seal_grant(request(), 100, &mut need);
+        assert_eq!(refused.err(), Some(BUFFER.err("too small")));
+        assert!(need > 100 && peek_nonce(id, NOW).is_ok());
+
+        // Within the signed policy, but longer than any grant may be.
+        for change in [
+            (|t| t.images = vec![worker_image(); 65]) as fn(&mut Terms),
+            |t| t.weights = vec![weights(); 65],
+            |t| t.not_after = NOW + 3601,
+            |t| t.job.tenant_id = "0c".repeat(32),
+        ] {
+            let refused = job.sealed(&job.seal(id, change));
+            assert_eq!(refused.err(), Some(TL_ERR_CRYPTO));
+            assert!(peek_nonce(id, NOW).is_ok());
+        }
+
+        let mut written = 0;
+        let answer = seal_grant(request(), need, &mut written).unwrap();
+        assert_eq!((answer.len(), written), (need, 0));
+        assert_eq!(job.sealed(&job.seal(id, |_| ())).err(), Some(TL_ERR_NONCE));
+    }
+
     /// Cut D: with no answer kept behind a handle, a buffer that cannot take the answer must be
     /// refused before the operation has any effect.
     #[test]
@@ -670,7 +837,7 @@ mod tests {
             assert_eq!(tl_call(op, ptr::null(), 0, dst, cap, &mut n), TL_ERR_CRYPTO);
         }
         assert_eq!(call::<u64>(0, &NOW), Err(bad));
-        assert_eq!(call::<u64>(9, &NOW), Err(bad));
+        assert_eq!(call::<u64>(11, &NOW), Err(bad));
         assert_eq!(begin(i64::MAX), Err(TL_ERR_NONCE));
         let mut old = encode_message(&NOW).unwrap();
         old[0] = 3;
@@ -697,6 +864,82 @@ mod tests {
         assert_eq!(finish(h).0, TL_OK);
         assert_eq!(finish(h).0, TL_ERR_HANDLE_NOT_FOUND);
         assert_eq!(tl_stream_drop(h), TL_ERR_HANDLE_NOT_FOUND);
+    }
+
+    /// The slot of a stream that is out for a chunk. Before it was marked, a drop in that moment
+    /// found nothing to drop, and the chunk then brought the stream back with its key.
+    #[test]
+    fn a_stream_dropped_during_a_chunk_does_not_come_back() {
+        let _serial = exclusive_state();
+        let missing = (TL_ERR_HANDLE_NOT_FOUND, 0);
+        let mut ct = [0; 1 + AEAD_TAG_LEN];
+        let mut last = |h| chunk(h, TL_CHUNK_SEAL_LAST, b"x", &mut ct);
+
+        // Another chunk and a finish are refused and change nothing.
+        let h = open_sealer().unwrap();
+        let held = Held::take(h).unwrap();
+        assert_eq!(last(h), missing);
+        assert_eq!(finish(h), (TL_ERR_HANDLE_NOT_FOUND, vec![]));
+        held.put_back();
+        assert_eq!(last(h), (TL_OK, 17));
+        assert_eq!(finish(h).0, TL_OK);
+
+        // A drop counts at once, and for good.
+        let h = open_sealer().unwrap();
+        let held = Held::take(h).unwrap();
+        assert_eq!(tl_stream_drop(h), TL_OK);
+        assert_eq!(tl_stream_drop(h), TL_ERR_HANDLE_NOT_FOUND);
+        held.put_back();
+        assert_eq!(last(h), missing);
+        assert_eq!(finish(h).0, TL_ERR_HANDLE_NOT_FOUND);
+
+        // So does a panic elsewhere that clears the state meanwhile.
+        let h = open_sealer().unwrap();
+        let held = Held::take(h).unwrap();
+        poison_state();
+        held.put_back();
+        assert_eq!(last(h), missing);
+
+        // A chunk that panics takes its stream along: how far it got is not known.
+        let h = open_sealer().unwrap();
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let rc = guard(|| {
+            let _held = Held::take(h)?;
+            panic!("in the middle of a chunk")
+        });
+        std::panic::set_hook(hook);
+        assert_eq!(rc, TL_ERR_PANIC);
+        assert_eq!(last(h), missing);
+        assert!(with_state(|st| st.streams.is_empty()));
+    }
+
+    #[test]
+    fn a_drop_or_finish_that_races_with_chunks_ends_the_stream() {
+        let _serial = exclusive_state();
+        let data = vec![b'm'; MEMBER_CHUNK_BYTES];
+        for round in 0..20 {
+            let h = open_sealer().unwrap();
+            let started = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut out = vec![0; MEMBER_CHUNK_BYTES + AEAD_TAG_LEN];
+                    started.wait();
+                    while chunk(h, TL_CHUNK_SEAL, &data, &mut out).0 == TL_OK {}
+                });
+                started.wait();
+                if round % 2 == 0 {
+                    assert_eq!(tl_stream_drop(h), TL_OK);
+                } else {
+                    // Refused while a chunk runs; between two chunks it ends the stream, which is
+                    // not whole. Were it never idle for this thread, the drop would end it.
+                    let ended = (0..1000).any(|_| finish(h).0 == TL_ERR_CRYPTO);
+                    assert!(ended || tl_stream_drop(h) == TL_OK);
+                }
+            });
+            assert_eq!(tl_stream_drop(h), TL_ERR_HANDLE_NOT_FOUND);
+            assert!(with_state(|st| st.streams.is_empty()));
+        }
     }
 
     #[test]
@@ -758,11 +1001,12 @@ mod tests {
     type JobTerms = ((String, (String, String)), ((u64, Option<String>), String));
     type Limits = (Revoked, (i64, u64));
     type Lists = (Vec<String>, Vec<String>);
-    type ParkedFields = (([u8; 32], JobBinding), ((String, i64), (Lists, (i64, i64))));
+    type Broker = ([u8; 32], String);
+    type ParkedFields = ((Broker, JobBinding), ((String, i64), (Lists, (i64, i64))));
     type DocFields = ((Vec<u8>, String), (Vec<u8>, Vec<u8>));
     type VerifyFields = ((Trust, Revoked), (ParkedFields, (DocFields, [u8; 32])));
 
-    type Sealed = ((Vec<u8>, String), (String, [u8; 32]));
+    type Sealed = ((Vec<u8>, String), (String, Broker));
     type Collected = (Vec<String>, BTreeMap<String, (MemberCipherMeta, [u8; 32])>);
 
     impl Job {
@@ -899,7 +1143,10 @@ mod tests {
             let allowed = (vec![worker_image()], vec![weights()]);
             let times = (NOW, NOW + 86_400 * 10);
             let job = (
-                (self.challenge.sign_pub, self.binding.clone()),
+                (
+                    (self.challenge.sign_pub, broker_image()),
+                    self.binding.clone(),
+                ),
                 ((grant_digest.into(), NOW + 3600), (allowed, times)),
             );
             let docs = ((receipt, jwt), (raw, wrapped.unwrap()));
@@ -933,7 +1180,7 @@ mod tests {
         let wrong_pin = ("00".repeat(32), job.world.docs.clone());
         assert_eq!(verify(wrong_pin).err(), Some(TL_ERR_TRUST));
 
-        // A request that does not parse leaves the nonce unspent; any attempt to use it spends it.
+        // A request that does not parse leaves the nonce unspent; a sealed grant spends it.
         let seal = job.seal(id, |_| ());
         let raw = encode_message(&seal).unwrap();
         let longer = [&raw[..], b"\0"].concat();
@@ -941,7 +1188,7 @@ mod tests {
             let (rc, n, _) = call_raw(TL_OP_SEAL_GRANT, raw, TL_MAX_ANSWER_BYTES);
             assert_eq!((rc, n), (TL_ERR_CRYPTO, 0));
         }
-        let ((park, digest), (boot, sign_pub)) = job.sealed(&seal).unwrap();
+        let ((park, digest), (boot, (sign_pub, image))) = job.sealed(&seal).unwrap();
         assert_eq!(job.sealed(&seal).err(), Some(TL_ERR_NONCE));
 
         // What Swift posts to the broker opens there, and names the broker that was verified (S12).
@@ -958,6 +1205,7 @@ mod tests {
         assert_eq!(grant.challenge_id, "chal-1");
         let broker = (&job.binding.broker_boot_id, &job.challenge.sign_pub);
         assert_eq!((&boot, &sign_pub), broker);
+        assert_eq!(image, broker_image(), "as its token says");
 
         // A challenge answered for another nonce is refused, and that spends this one.
         let (other, _) = begin(NOW).unwrap();
@@ -1090,6 +1338,132 @@ mod tests {
             let mut req = req.clone();
             change(&mut req);
             assert_eq!(verify(&req).err(), Some(want));
+        }
+    }
+
+    /// The broker held this job's keys. Its image can be revoked after the park, as the worker's can.
+    #[test]
+    fn a_broker_image_revoked_after_the_park_stops_collection() {
+        let _serial = exclusive_state();
+        let job = Job::new([0x44; 32]);
+        let grant = "55".repeat(32);
+        let verify = |req: &VerifyFields| call::<Collected>(TL_OP_VERIFY_RESULT, req).err();
+        let mut req = job.collect(&grant, &MEMBER_KEYS);
+        assert_eq!(verify(&req), None);
+        req.0 .1 = (vec![digest("ee"), broker_image()], vec![]);
+        assert_eq!(verify(&req), Some(TL_ERR_REVOKED));
+        // Only ever about this job: a receipt for another one is a mismatch first.
+        let mut other = req.clone();
+        other.1 .0 .1 .0 .0 = "56".repeat(32);
+        assert_eq!(verify(&other), Some(TL_ERR_CRYPTO));
+        // A record that does not name the image cannot be checked, so it is refused.
+        for unknown in ["", "sha256:", "latest"] {
+            req.0 .1 = Revoked::default();
+            req.1 .0 .0 .0 .1 = unknown.into();
+            assert_eq!(verify(&req), Some(TL_ERR_CRYPTO), "{unknown}");
+        }
+    }
+
+    type AckFields = (([u8; 32], String), ((JobBinding, (String, i64)), Vec<u8>));
+    type AckAnswer = (String, (u64, u64));
+
+    #[test]
+    fn a_cancel_is_signed_for_one_grant_by_the_tenant_it_belongs_to() {
+        let _serial = exclusive_state();
+        let (tenant, tenant_pub) = ed25519_from_seed(&TENANT_SEED).unwrap();
+        let (id, boot, grant) = (sha256_hex(&tenant_pub), "0b".repeat(32), "55".repeat(32));
+        let sign = |seed: [u8; 32], job: &str, tenant: &str, grant: &str| {
+            let of = (tenant.to_string(), (boot.clone(), grant.to_string()));
+            let req = (seed, (job.to_string(), of));
+            call::<([u8; 32], [u8; 32])>(TL_OP_SIGN_CANCEL, &req)
+        };
+        let sig = sign(TENANT_SEED, "job-1", &id, &grant).unwrap();
+        let message = cancel_signing_input("job-1", &id, &boot, &grant).unwrap();
+        let want = ed25519_sign(&tenant, &message);
+        assert_eq!([sig.0, sig.1].concat(), want);
+
+        let bad = Some(TL_ERR_CRYPTO);
+        assert_eq!(sign([21; 32], "job-1", &id, &grant).err(), bad, "key");
+        assert_eq!(sign(TENANT_SEED, "../job", &id, &grant).err(), bad);
+        assert_eq!(sign(TENANT_SEED, "job-1", &id, "55").err(), bad);
+    }
+
+    #[test]
+    fn an_acknowledgement_counts_only_for_the_grant_and_boot_it_names() {
+        let _serial = exclusive_state();
+        let job = Job::new([0x44; 32]);
+        let (grant, not_after) = ("55".repeat(32), NOW + 3600);
+        let sign_as = |kp: &Ed25519KeyPair, texts: &[&str]| {
+            let body = encode_aad(texts[0], &texts[1..]).unwrap();
+            let sig = ed25519_sign(kp, &signing_input(texts[0], &body));
+            [&body[..], &sig[..]].concat()
+        };
+        let sign = |texts: &[&str]| sign_as(&job.broker, texts);
+        let request = |schema: &str, ack: Vec<u8>| -> AckFields {
+            let of = (job.binding.clone(), (grant.clone(), not_after));
+            ((job.challenge.sign_pub, schema.into()), (of, ack))
+        };
+        let verify = |req: &AckFields| call::<AckAnswer>(TL_OP_VERIFY_ACK, req);
+        let (boot, until) = (&job.binding.broker_boot_id, not_after.to_string());
+        let parked = [PARK_ACK_V4, boot, "grant-1", "job-1", &grant, &until];
+        let cancelled = [CANCEL_ACK_V4, boot, "grant-1", "job-1", &grant, "1", "2"];
+        let bad = Err(TL_ERR_CRYPTO);
+
+        let answer = verify(&request(PARK_ACK_V4, sign(&parked)));
+        assert_eq!(answer, Ok(("parked".into(), (0, 0))));
+        let answer = verify(&request(CANCEL_ACK_V4, sign(&cancelled)));
+        assert_eq!(answer, Ok(("cancelled".into(), (1, 2))));
+
+        // Every text counts, even in an answer that this very broker signed.
+        for (schema, texts) in [(PARK_ACK_V4, &parked[..]), (CANCEL_ACK_V4, &cancelled)] {
+            for i in 0..texts.len() {
+                let mut changed = texts.to_vec();
+                changed[i] = "9";
+                assert_eq!(
+                    verify(&request(schema, sign(&changed))),
+                    bad,
+                    "{schema} {i}"
+                );
+            }
+            let longer = [texts, &["1"]].concat();
+            for texts in [&texts[..texts.len() - 1], &longer] {
+                assert_eq!(verify(&request(schema, sign(texts))), bad);
+            }
+            // No other key, no changed byte, no cut.
+            let (stranger, _) = ed25519_from_seed(&[9; 32]).unwrap();
+            let forged = request(schema, sign_as(&stranger, texts));
+            assert_eq!(verify(&forged), bad);
+            let raw = sign(texts);
+            for i in 0..raw.len() {
+                let mut raw = raw.clone();
+                raw[i] ^= 1;
+                assert_eq!(verify(&request(schema, raw)), bad, "{schema} byte {i}");
+            }
+            for len in [0, 63, 64, raw.len() - 1] {
+                assert_eq!(verify(&request(schema, raw[..len].to_vec())), bad);
+            }
+        }
+        // One kind of answer is not the other, and there is no third.
+        assert_eq!(verify(&request(CANCEL_ACK_V4, sign(&parked))), bad);
+        assert_eq!(verify(&request(PARK_ACK_V4, sign(&cancelled))), bad);
+        let other = request("tl.other-ack/v4", sign(&parked));
+        assert_eq!(verify(&other), Err(TL_ERR_INVALID_ARG));
+
+        // The counts must make sense, and be written in one way only.
+        for (served, max, ok) in [
+            ("0", "1", true),
+            ("2", "2", true),
+            ("3", "2", false),
+            ("0", "0", false),
+            ("01", "2", false),
+            ("+1", "2", false),
+            ("", "2", false),
+            ("1", "18446744073709551616", false),
+        ] {
+            let mut texts = cancelled;
+            (texts[5], texts[6]) = (served, max);
+            let answer = verify(&request(CANCEL_ACK_V4, sign(&texts)));
+            assert_eq!(answer.is_ok(), ok, "{served} of {max}");
         }
     }
 

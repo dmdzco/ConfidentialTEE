@@ -33,6 +33,11 @@ jobs:
       - name: The C header stands alone
         run: clang -fsyntax-only -std=c11 -Wall -Wextra -Werror -pedantic -x c crates/tl-ffi/include/tl_ffi.h
       - run: python3 -m unittest stub/test_box_stub.py orchestrator/test_orchestrator.py
+      - name: Adversarial fuzz and property tests
+        run: |
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo clippy --manifest-path fuzz/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path fuzz/Cargo.toml --locked --release
       - name: The example runs, and every attack on it is refused
         run: |
           cargo fmt --manifest-path examples/hello_glassbox/Cargo.toml -- --check

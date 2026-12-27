@@ -235,6 +235,29 @@ extension TCBClientTests { @Suite struct CLITests {
         #expect(!FileManager.default.fileExists(atPath: rig.path("f")))
     }
 
+    /// A tenant whose state was lost still has the older app's chain, but nobody knows what it had revoked.
+    @Test func noJobIsParkedForATenantThatLostItsFloor() throws {
+        let rig = try Rig()
+        let tenant = try rig.tenant()
+        let old = #"{"last_manifest_hash":"\#(String(repeating: "aa", count: 32))","last_seq":41}"#
+        try Data(old.utf8).write(to: rig.file("keys/threadline.tee.seq.\(tenant)"))
+        for out in ["a", "b"] {  // trying again does not store a floor either
+            #expect(throws: MonotonicSeqV3Error.missingFloor) { try rig.park([Data("in".utf8)], out: out) }
+            #expect(!FileManager.default.fileExists(atPath: rig.path(out)), "it stops before it reads an input")
+        }
+        #expect(CLI.code(of: MonotonicSeqV3Error.missingFloor) == "MonotonicSeqV3Error.missingFloor")
+        let parked = try rig.park([Data("in".utf8)], out: "c", more: ["--revoked-image", digest("ee")])
+        #expect(parked["seq"] as? Int == 42)
+    }
+
+    @Test func aBrokerImageRevokedAfterTheParkStopsCollection() throws {
+        let rig = try Rig()
+        _ = try rig.park([Data("in".utf8)])
+        _ = try rig.work(members: ["graph.db": [Data("graph".utf8)]])
+        #expect(throws: TLCoreError.revoked) { try rig.collect(more: ["--revoked-image", brokerImage]) }
+        #expect(!FileManager.default.fileExists(atPath: rig.path("plain")))
+    }
+
     @Test func argumentsFilesAndFoldersMustBeExactlyRight() throws {
         let rig = try Rig()
         let usage = CLIError("usage")

@@ -1,9 +1,11 @@
 // TLCoreBridge.swift — Swift over the C ABI in crates/tl-ffi/include/tl_ffi.h.
 //
-// Every check happens in Rust. This file only moves bytes: it writes the v4 binary requests, reads the
-// answers, owns the streams, and wipes the copies of keys that pass through. The header lists every
-// message field by field.
+// Rust checks everything that comes from outside. This file moves bytes: it writes the v4 binary requests,
+// reads the answers, owns the streams, and wipes the copies of keys that pass through. The one check it adds
+// is on its own caller: `sealGrant` compares the keys with the input manifest, which Rust is not given there.
+// The header lists every message field by field.
 import CThreadlineFFI
+import CryptoKit
 import Foundation
 
 // MARK: - Errors
@@ -19,7 +21,8 @@ public enum TLCoreError: Error, Equatable, Sendable {
     case attestation
     case capacity
     case nonce
-    /// This job's own image or weights are on the revocation lists.
+    /// An image or weights of this very job are on the revocation lists: the worker's, or the image of the
+    /// broker that held its keys.
     case revoked
     /// A status this version of the header does not define. Never treated as success.
     case unknownStatus(Int32)
@@ -83,7 +86,7 @@ public struct TLVerifiedTrust: Equatable, Sendable {
     public let policySha256, brokerReleaseSha256: String
 }
 
-/// A single-use nonce. Rust keeps the original for 15 minutes and spends it in `sealGrant`.
+/// A single-use nonce. Rust keeps the original for 15 minutes. `sealGrant` says what spends it.
 public struct TLNonce: Sendable {
     let id: UInt64
     public let nonceHex: String
@@ -118,11 +121,13 @@ public struct TLJobTerms: Codable, Equatable, Sendable {
 
 /// What to remember about a parked job until its result is collected. It holds no secret, but collection
 /// trusts it, so keep it where only the app can write. `minPolicyVersion` and `minBrokerReleaseVersion` are
-/// the floor the job was parked under. `brokerBootID` is the one that the broker proved.
+/// the floor the job was parked under. `brokerBootID` and `brokerImageDigest` are those that the broker proved.
 public struct TLParkedJob: Codable, Equatable, Sendable {
     public var terms: TLJobTerms
     public var brokerBootID, grantDigest: String
     public var brokerSignPublicKey: Data
+    /// Collection fails with `.revoked` once this image is revoked, as with the worker's.
+    public var brokerImageDigest: String
     public var parkedAt: Int64
     public var minPolicyVersion, minBrokerReleaseVersion: UInt64
 }
@@ -131,6 +136,15 @@ public struct TLParkedJob: Codable, Equatable, Sendable {
 public struct TLSealedGrant: Sendable {
     public let parkRequest: Data
     public let job: TLParkedJob
+}
+
+/// What the broker said about one grant, under its signature.
+public struct TLBrokerAck: Equatable, Sendable {
+    /// "parked" or "cancelled".
+    public let status: String
+    /// How many worker VMs already had the keys when the job was cancelled, and how many could have got them.
+    /// The answer to `/park` states neither, and both are 0.
+    public let instancesServed, maxInstances: UInt64
 }
 
 /// What a finished chunk stream commits to.
@@ -190,14 +204,25 @@ public struct TLCoreBridge: Sendable {
     }
 
     /// Checks the broker's evidence and seals the job's keys to it. `attestAnswer` is the body of the broker's
-    /// answer to `/attest`, untrusted. `.revoked` means that `floor` lists an image or weights that `terms`
-    /// allow, or the image the broker runs; no key was sealed and `nonce` is still unspent. Any other attempt
-    /// that Rust could read spends it.
+    /// answer to `/attest`, untrusted. `inputManifest` is what the worker will get: its hash must be the one in
+    /// `terms`, and it must name exactly the bundles and keys of `bundleKeys`, or this is `.invalidArgument`.
+    ///
+    /// Two things spend `nonce`: a sealed grant, and a broker whose evidence does not verify (usually
+    /// `.attestation`; `.crypto` for a malformed or wrongly signed challenge). All else leaves it unspent, and
+    /// the same evidence can be used again:
+    /// - arguments or an answer that do not parse or do not fit together
+    /// - trust documents that do not verify
+    /// - `.revoked`: `floor` lists an image or weights that `terms` allow, or the image the broker runs
+    /// - `.nonce`: unknown, spent, expired, or from a clock far ahead of `now`
+    /// - `.bufferTooSmall`
+    /// - a grant that may not be sealed (`.crypto`): outside the signed policy or lifetime, for another tenant
+    ///   than the seed's, or with more than 64 allowed images or weights
     public func sealGrant(
-        _ terms: TLJobTerms, to attestAnswer: Data, nonce: TLNonce, tenantSeed: SecretBytes,
+        _ terms: TLJobTerms, inputManifest: Data, to attestAnswer: Data, nonce: TLNonce, tenantSeed: SecretBytes,
         bundleKeys: [String: SecretBytes], clientExportPublicKey: Data, maxInstances: UInt64 = 1,
         floor: TLTrustFloor, now: Int64
     ) throws -> TLSealedGrant {
+        guard Self.manifest(inputManifest, isOf: terms, with: bundleKeys) else { throw TLCoreError.invalidArgument }
         // Taken apart and written again: bytes from the relay must not reach into the fields that follow them.
         let (brokerJWT, challenge) = try read(SecretBytes(copying: attestAnswer), attestAnswer.count) {
             (try $0.text(), try $0.bytes())
@@ -221,14 +246,77 @@ public struct TLCoreBridge: Sendable {
             let (parkRequest, grantDigest, bootID) = (try $0.bytes(), try $0.text(), try $0.text())
             let job = TLParkedJob(
                 terms: terms, brokerBootID: bootID, grantDigest: grantDigest,
-                brokerSignPublicKey: try $0.data32(), parkedAt: now,
+                brokerSignPublicKey: try $0.data32(), brokerImageDigest: try $0.text(), parkedAt: now,
                 minPolicyVersion: floor.minPolicyVersion,
                 minBrokerReleaseVersion: floor.minBrokerReleaseVersion)
             return TLSealedGrant(parkRequest: parkRequest, job: job)
         }
     }
 
-    /// Checks a finished job against what was parked and against today's revocations. The releases must meet
+    /// Whether the worker could open its input: with another manifest or key it would only find out after the
+    /// job was parked, released and paid for.
+    private static func manifest(
+        _ manifest: Data, isOf terms: TLJobTerms, with bundleKeys: [String: SecretBytes]
+    ) -> Bool {
+        func sha256(_ bytes: some ContiguousBytes) -> String {
+            bytes.withUnsafeBytes { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+        }
+        guard sha256(manifest) == terms.inputManifestSha256 else { return false }
+        let named = try? read(SecretBytes(copying: manifest), manifest.count) { reader in
+            var named: [(name: String, key: String)] = []
+            for _ in 0..<(try reader.count()) { named.append((try reader.text(), try reader.meta().keySha256)) }
+            return named
+        }
+        guard let named, named.count == bundleKeys.count else { return false }
+        return Dictionary(named, uniquingKeysWith: { first, _ in first }) == bundleKeys.mapValues(sha256)
+    }
+
+    /// The tenant's signature that cancels this one grant at the broker that holds it. It does nothing to a
+    /// later grant, even for the same job id.
+    public static func signCancel(for job: TLParkedJob, tenantSeed: SecretBytes) throws -> Data {
+        try call(TL_OP_SIGN_CANCEL) {
+            try $0.key(tenantSeed)
+            for text in [job.terms.jobID, job.terms.tenantID, job.brokerBootID, job.grantDigest] { try $0.text(text) }
+        } reading: {
+            try $0.signature()
+        }
+    }
+
+    /// The whole body of the broker's `/cancel`. Check the answer with `verifyCancelAck`.
+    public static func cancelRequest(for job: TLParkedJob, tenantSeed: SecretBytes) throws -> Data {
+        var request = RequestWriter()
+        try request.text(job.terms.jobID)
+        try request.bytes(signCancel(for: job, tenantSeed: tenantSeed))
+        return request.buffer.withUnsafeBytes { Data($0.prefix(request.count)) }
+    }
+
+    /// Checks the broker's answer to `/park`: the broker that proved itself holds exactly this grant. Any other
+    /// answer is `.crypto`.
+    @discardableResult
+    public static func verifyParkAck(_ ack: Data, for job: TLParkedJob) throws -> TLBrokerAck {
+        try verify(ack, "tl.park-ack/v4", for: job)
+    }
+
+    /// Checks the broker's answer to `/cancel`. With `instancesServed` 0 no worker ever got the keys.
+    public static func verifyCancelAck(_ ack: Data, for job: TLParkedJob) throws -> TLBrokerAck {
+        try verify(ack, "tl.cancel-ack/v4", for: job)
+    }
+
+    private static func verify(_ ack: Data, _ schema: String, for job: TLParkedJob) throws -> TLBrokerAck {
+        try call(TL_OP_VERIFY_ACK) {
+            try $0.key(job.brokerSignPublicKey)
+            try $0.text(schema)
+            try $0.job(job)
+            try $0.text(job.grantDigest)
+            $0.time(job.terms.notAfter)
+            try $0.bytes(ack)
+        } reading: {
+            TLBrokerAck(status: try $0.text(), instancesServed: try $0.int(), maxInstances: try $0.int())
+        }
+    }
+
+    /// Checks a finished job against what was parked and against today's revocations: of the worker's image and
+    /// weights, and of the image of the broker that held the keys. The releases must meet
     /// the versions of the job's own time: those in `floor` are not used, so raising them strands no job.
     /// This bridge needs the documents the job was parked under, since Rust checks them as of that time.
     public func verifyReceiptAndManifest(
@@ -241,6 +329,7 @@ public struct TLCoreBridge: Sendable {
             try write(trustUnder: parkedFloor, to: &$0)
             try $0.revocations(floor)
             try $0.key(job.brokerSignPublicKey)
+            try $0.text(job.brokerImageDigest)
             try $0.job(job)
             try $0.text(job.grantDigest)
             $0.time(job.terms.notAfter)
@@ -578,6 +667,7 @@ struct AnswerReader {
     mutating func bytes() throws -> Data { Data(try take(count())) }
     mutating func data32() throws -> Data { Data(try take(keyBytes)) }
     mutating func key() throws -> SecretBytes { SecretBytes(copying: try take(keyBytes)) }
+    mutating func signature() throws -> Data { Data(try take(64)) }
     mutating func hex32() throws -> String { try take(keyBytes).map { String(format: "%02x", $0) }.joined() }
 
     mutating func text() throws -> String {

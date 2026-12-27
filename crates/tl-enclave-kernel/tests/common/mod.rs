@@ -29,7 +29,7 @@ use tl_tee_core::stream::MEMBER_CHUNK_BYTES;
 use tl_tee_core::trust::TrustDocs;
 use tl_tee_core::wire::{
     decode_message, encode_message, Fields, JobBinding, KeyBundle, MemberCipherMeta, Release,
-    ReleaseRequest, BROKER_AUDIENCE_V4, WORKER_AUDIENCE_V4,
+    ReleaseRequest, BROKER_AUDIENCE_V4, PARK_ACK_V4, WORKER_AUDIENCE_V4,
 };
 use zeroize::Zeroizing;
 
@@ -93,12 +93,14 @@ fn finish(stream: u64) -> Result<Vec<u8>, i32> {
 type Trust = (String, TrustDocs);
 /// Images, then weights.
 type Lists = (Vec<String>, Vec<String>);
-/// `sealed`: the body of `/park`, the grant's digest, the broker's boot id and its public key.
-type Sealed = ((Vec<u8>, String), (String, [u8; 32]));
+/// A broker's public key, and the image that its token names.
+type Broker = ([u8; 32], String);
+/// `sealed`: the body of `/park`, the grant's digest, the broker's boot id and the broker.
+type Sealed = ((Vec<u8>, String), (String, Broker));
 /// `collected`: five texts, then every member's metadata and key.
 pub type Collected = (Vec<String>, BTreeMap<String, Member>);
 pub type Member = (MemberCipherMeta, Zeroizing<[u8; 32]>);
-type ParkedFields = (([u8; 32], JobBinding), ((String, i64), (Lists, (i64, i64))));
+type ParkedFields = ((Broker, JobBinding), ((String, i64), (Lists, (i64, i64))));
 pub type DocFields = ((Vec<u8>, String), (Vec<u8>, Vec<u8>));
 pub type CollectRequest = ((Trust, Lists), (ParkedFields, (DocFields, [u8; 32])));
 
@@ -107,6 +109,7 @@ pub struct Parked {
     binding: JobBinding,
     grant_digest: String,
     pub broker_pub: [u8; 32],
+    broker_image: String,
     weights: String,
     input_manifest: Vec<u8>,
     /// Encrypted.
@@ -130,6 +133,15 @@ fn sealed_bundle(
     let mut bundle: Vec<u8> = full.flatten().collect();
     bundle.extend(chunk(sealer, TL_CHUNK_SEAL_LAST, last).unwrap());
     (bundle, decode_message(&finish(sealer).unwrap()).unwrap())
+}
+
+/// Checks a broker's signed answer to `/park` or `/cancel`: its status, and how many VMs of how many
+/// had the keys.
+pub fn verify_ack(parked: &Parked, schema: &str, ack: &[u8]) -> Result<(String, (u64, u64)), i32> {
+    let grant = (parked.grant_digest.clone(), NOW + 3600);
+    let expected = (parked.binding.clone(), grant);
+    let signer = (parked.broker_pub, schema.to_string());
+    call(TL_OP_VERIFY_ACK, &(signer, (expected, ack.to_vec())))
 }
 
 impl Rig {
@@ -170,12 +182,10 @@ impl Rig {
             (trust, (Lists::default(), nonce_id)),
             ((evidence, TENANT_SEED), (terms, (keys, limits))),
         );
-        let ((park, grant_digest), (broker_boot_id, broker_pub)): Sealed =
+        let ((park, grant_digest), (broker_boot_id, (broker_pub, broker_image))): Sealed =
             call(TL_OP_SEAL_GRANT, &request).unwrap();
 
         let ack = self.http("POST", "/park", park).unwrap();
-        let ack: Vec<String> = decode_message(&ack[..ack.len() - 64]).unwrap();
-        assert_eq!(ack[4], grant_digest);
         let binding = JobBinding {
             job_id: job.into(),
             grant_id,
@@ -185,14 +195,18 @@ impl Rig {
             input_manifest_sha256: input_sha256,
             broker_boot_id,
         };
-        Parked {
+        let parked = Parked {
             binding,
             grant_digest,
             broker_pub,
+            broker_image,
             weights: self.weights.clone(),
             input_manifest,
             bundles,
-        }
+        };
+        let answer = verify_ack(&parked, PARK_ACK_V4, &ack);
+        assert_eq!(answer, Ok(("parked".into(), (0, 0))));
+        parked
     }
 
     fn trust(&self) -> Trust {
@@ -206,7 +220,10 @@ impl Rig {
     /// The client's check of a collected result.
     pub fn collect_request(&self, parked: &Parked, vm: &Finished) -> CollectRequest {
         let job = (
-            (parked.broker_pub, parked.binding.clone()),
+            (
+                (parked.broker_pub, parked.broker_image.clone()),
+                parked.binding.clone(),
+            ),
             (
                 (parked.grant_digest.clone(), NOW + 3600),
                 (self.allowed(), (NOW, NOW + 86_400)),

@@ -32,11 +32,19 @@ const EAT_BROKER_BOOT: &[u8] = b"threadline/eat-broker-boot/v4\x00";
 const EAT_BROKER_POLICY: &[u8] = b"threadline/eat-broker-policy/v4\x00";
 const EAT_WORKER_KEYS: &[u8] = b"threadline/eat-worker-keys/v4\x00";
 
+/// The broker's signed answers to `/park` and `/cancel`.
+pub const PARK_ACK_V4: &str = "tl.park-ack/v4";
+pub const CANCEL_ACK_V4: &str = "tl.cancel-ack/v4";
+const CANCEL_V4: &str = "tl.cancel/v4";
+
 /// The most worker VMs one grant may give its keys to: the first and two replacements.
 pub const MAX_GRANT_INSTANCES: u64 = 3;
 /// The most input bundles one job may have. The kernel gets each one as an open descriptor on a
 /// single message, so a larger job must be refused before its keys are parked.
 pub const MAX_BUNDLES: usize = 128;
+/// The most images, and the most weights hashes, one grant may allow. With [`MAX_BUNDLES`] it bounds
+/// the size of every grant.
+pub const MAX_ALLOWED_ITEMS: usize = 64;
 pub const MAX_CHALLENGE_TTL_SECS: i64 = 900;
 pub const GRANT_TTL_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
 
@@ -135,8 +143,10 @@ impl Codec<'_> {
         rule(v)
     }
 
-    fn list(&mut self, v: &mut Vec<String>, rule: Rule) -> CoreResult<()> {
+    /// One of a grant's two allowlists.
+    fn allowlist(&mut self, v: &mut Vec<String>, rule: Rule) -> CoreResult<()> {
         v.fields(self)?;
+        WIRE.check(v.len() <= MAX_ALLOWED_ITEMS, "allowlist too long")?;
         validate_list(v, rule)
     }
 
@@ -286,6 +296,25 @@ pub fn encode_aad(purpose: &str, parts: &[&str]) -> CoreResult<Vec<u8>> {
     let texts = [&[purpose], parts].concat();
     let texts: Vec<String> = texts.into_iter().map(String::from).collect();
     encode_message(&texts).map(|raw| raw.to_vec())
+}
+
+/// The bytes a tenant signs to cancel one grant at one broker boot. They name the grant itself: a job
+/// id can be parked again, and an old signature must not cancel the new grant.
+pub fn cancel_signing_input(
+    job_id: &str,
+    tenant_id: &str,
+    broker_boot_id: &str,
+    grant_sha256: &str,
+) -> CoreResult<Zeroizing<Vec<u8>>> {
+    validate_id(job_id)?;
+    [tenant_id, broker_boot_id, grant_sha256]
+        .into_iter()
+        .try_for_each(validate_hex64)?;
+    let body = encode_aad(
+        CANCEL_V4,
+        &[job_id, tenant_id, broker_boot_id, grant_sha256],
+    )?;
+    Ok(signing_input(CANCEL_V4, &body))
 }
 
 /// A message that ends in an Ed25519 signature over all the rest. The signature also covers the
@@ -472,8 +501,8 @@ impl Fields for ParkGrantV4 {
         self.keys.fields(c)?;
         c.text(&mut self.challenge_id, validate_id)?;
         c.text(&mut self.approved_worker_policy_sha256, validate_hex64)?;
-        c.list(images, validate_sha256_digest)?;
-        c.list(weights, validate_weights_hash)?;
+        c.allowlist(images, validate_sha256_digest)?;
+        c.allowlist(weights, validate_weights_hash)?;
         self.not_after.fields(c)?;
         self.max_instances.fields(c)?;
         self.tenant_pub.fields(c)?;
@@ -618,8 +647,9 @@ impl Fields for MemberCipherMeta {
         c.text(&mut self.key_sha256, validate_hex64)?;
         self.chunk_count.fields(c)?;
         self.total_ciphertext_bytes.fields(c)?;
-        let min_bytes = self.chunk_count.saturating_mul(AEAD_TAG_LEN as u64);
-        let size_ok = self.total_ciphertext_bytes >= min_bytes;
+        // A count whose tags alone overflow is no count at all, whatever total stands beside it.
+        let min_bytes = self.chunk_count.checked_mul(AEAD_TAG_LEN as u64);
+        let size_ok = min_bytes.is_some_and(|min| self.total_ciphertext_bytes >= min);
         WIRE.check(self.chunk_count > 0 && size_ok, "member meta")
     }
 }
@@ -1000,6 +1030,73 @@ mod tests {
         let mut g = grant();
         g.keys = keys(129);
         assert_eq!(g.sign_and_encode(&key(1).0).err(), refused);
+    }
+
+    /// Found by fuzzing: the smallest size saturated at `u64::MAX`, which a total of `u64::MAX` met.
+    #[test]
+    fn a_chunk_count_whose_tags_overflow_is_refused_in_both_directions() {
+        /// The same fields, written without the check, as an attacker would.
+        #[derive(Clone)]
+        struct Unchecked(MemberCipherMeta);
+        impl Fields for Unchecked {
+            fn fields(&mut self, c: &mut Codec<'_>) -> CoreResult<()> {
+                self.0.ciphertext_sha256.fields(c)?;
+                self.0.key_sha256.fields(c)?;
+                self.0.chunk_count.fields(c)?;
+                self.0.total_ciphertext_bytes.fields(c)
+            }
+        }
+        let refused = Some(WIRE.err("member meta"));
+        for chunks in [1 << 60, (1 << 60) + 1, u64::MAX] {
+            let meta = meta(chunks, u64::MAX);
+            assert_eq!(encode_message(&meta).err(), refused, "{chunks}");
+            let raw = encode_message(&Unchecked(meta)).unwrap();
+            assert_eq!(decode_message::<MemberCipherMeta>(&raw).err(), refused);
+        }
+        // The largest count whose tags still fit.
+        let most = meta((1 << 60) - 1, u64::MAX);
+        let raw = encode_message(&most).unwrap();
+        assert_eq!(decode_message(&raw), Ok(most));
+        assert!(encode_message(&meta((1 << 60) - 1, u64::MAX - 16)).is_err());
+    }
+
+    #[test]
+    fn a_grant_allows_at_most_64_images_and_64_weights() {
+        let list = |n: usize| vec![digest("aa"); n];
+        let sign = |images, weights| {
+            let mut g = grant();
+            g.allowed_worker_image_digests = list(images);
+            g.allowed_worker_weights_hashes = list(weights);
+            g.sign_and_encode(&key(1).0)
+        };
+        assert_eq!(MAX_ALLOWED_ITEMS, 64);
+        let raw = sign(64, 64).unwrap();
+        assert!(ParkGrantV4::decode_and_verify(&raw, &key(1).1).is_ok());
+        let refused = Some(WIRE.err("allowlist too long"));
+        assert_eq!(sign(65, 1).err(), refused);
+        assert_eq!(sign(1, 65).err(), refused);
+    }
+
+    #[test]
+    fn a_cancel_names_its_job_tenant_boot_and_grant() {
+        let hex = |byte: &str| byte.repeat(32);
+        let (tenant, boot, grant) = (hex("01"), hex("02"), hex("03"));
+        let input = cancel_signing_input("job-1", &tenant, &boot, &grant).unwrap();
+        // Written out from the format's description: a list of five texts under its own domain.
+        let mut want = b"threadline/cancel/v4\0\x04\0\0\0\x05".to_vec();
+        for text in ["tl.cancel/v4", "job-1", &tenant, &boot, &grant] {
+            want.extend(u32::try_from(text.len()).unwrap().to_be_bytes());
+            want.extend(text.as_bytes());
+        }
+        assert_eq!(*input, want);
+        for (job, tenant, boot, grant) in [
+            ("job/1", &tenant, &boot, &grant),
+            ("job-1", &String::new(), &boot, &grant),
+            ("job-1", &tenant, &hex("0A"), &grant),
+            ("job-1", &tenant, &boot, &"03".repeat(31)),
+        ] {
+            assert!(cancel_signing_input(job, tenant, boot, grant).is_err());
+        }
     }
 
     #[test]

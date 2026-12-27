@@ -1,15 +1,15 @@
 # `swift/`: the Mac's side of a sealed job
 
 A SwiftPM package, `ThreadlineTCBClient`, over the C ABI of [`tl-ffi`](../crates/tl-ffi/include/tl_ffi.h).
-Rust does every check. Swift writes the requests in the v4 binary format, owns the streams, and keeps the
-client's key and its anti-rollback state.
+Rust checks everything that comes from outside. Swift writes the requests in the v4 binary format, owns the
+streams, and keeps the client's key and its anti-rollback state.
 
 ## What is here
 
 | File | What it does |
 | --- | --- |
 | `Sources/CThreadlineFFI` | Includes the header by path and links `../target/release/libtl_ffi.a`. Declares nothing |
-| `TLCoreBridge.swift` | `TLCoreBridge` (trust, nonce, grant, receipt, chain), `TLSealer`, `TLOpener`, `TLCoreError`, and the writer and reader for v4 messages |
+| `TLCoreBridge.swift` | `TLCoreBridge` (trust, nonce, grant, cancel, the broker's answers, receipt, chain), `TLSealer`, `TLOpener`, `TLCoreError`, and the writer and reader for v4 messages |
 | `SecretBytes.swift` | Memory for keys, overwritten before it is freed |
 | `TEEKeyStoreV3.swift` | The client export key: Data Protection Keychain, wrapped by the Secure Enclave when there is one |
 | `MonotonicSeqStoreV3.swift` | Per tenant, in one Keychain item: the last accepted result, the oldest acceptable releases, all known revocations |
@@ -58,16 +58,24 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
   as it is. The bridge takes the answer apart and writes both parts again, so nothing in it can pose as
   another field of the request. The broker's boot id comes back in `TLParkedJob`; there is no way to pass one.
 - **`TLSealedBundle.inputManifest` gives the manifest and its hash.** Never build either by hand: the grant
-  commits to those exact bytes.
-- **`sealGrant` refuses what the floor lists as revoked**, also the broker's own image, and the nonce stays good.
+  commits to those exact bytes. Give `sealGrant` the manifest as well: it compares the hash with the terms, and
+  the bundle names and keys with `bundleKeys`. A mix-up is `invalidArgument`, before anything is sealed.
+- **`sealGrant` refuses what the floor lists as revoked**, also the broker's own image. Its comment lists what
+  leaves the nonce unspent. Only a sealed grant or a broker that does not prove itself spends it.
+- **Check the broker's answers**: `verifyParkAck` before the job counts as parked, `verifyCancelAck` after a
+  cancel. `cancelRequest` makes the whole body of `/cancel`. It cancels that one grant, not a later one of the
+  same job.
+- **`TLParkedJob.brokerImageDigest` is needed to collect.** Once that image is revoked, collection is `revoked`.
+  A job stored before the field existed does not decode, so it cannot be collected.
 - **Only `verifyReceiptAndManifest` makes a `TLVerifiedResult`.** It cannot be decoded or constructed by the app,
   and it carries the job it was verified for, so `TLOpener` needs no other.
 - **A sealer's output does not open in an opener.** `TLSealer` writes input bundles for the worker and
   `TLOpener` reads the worker's results, under different associated data.
 - **Never wipe CryptoKit's `rawRepresentation`.** It is a view of the key's own memory, so wiping it
   destroys the live key. Copy it into `SecretBytes`.
-- **What is wiped:** requests, answers, `SecretBytes`, and the client key's item after it was read. What is not:
-  copies inside `CFData`, the Keychain and the Secure Enclave calls. No key passes through a JSON coder.
+- **What is wiped:** requests, answers, and `SecretBytes`, which is all that a `TEESecretStore` hands out. What is
+  not: the immutable `CFData` that the Keychain and the Secure Enclave calls answer with. It is copied from
+  where it is, without a `Data` in between, and let go at once. No key passes through a JSON coder.
 - **Keychain names and the stored key format are those of the app**. A chain the app already
   has, under `threadline.tee.seq.<tenant>`, is continued and not restarted.
 - **The anti-rollback state is only in the Keychain**, whole, under `threadline.tee.state-v3.<tenant>`. One
@@ -79,7 +87,8 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
   every launch with what the app knows.
 - **`TEETenantState.isMissingFloor`** is true for a tenant with results but no floor. That is so after an update
   from the older app, and when the item was lost and the older app's chain took its place. It stays true until
-  a floor is stored. Raise the floor before the next job.
+  `raiseFloor` is called, if only with the lowest floor. **Start every job from `stateForNextJob`**, which throws
+  `missingFloor` until then. `tl-tcb-cli park` does; there a revocation flag starts a new floor.
 - **`raiseFloor` stores revocations even when it throws `floorLowered`.** It keeps the higher of each version
   and all revocations, then reports the lower version. Only `invalidFloor` stores nothing: a version outside
   `1...Int64.max`, or a revocation that is not 64 lowercase hex digits with or without `sha256:`.
@@ -101,12 +110,12 @@ Lines that are neither blank nor comments, and all lines:
 
 | Production file | SLOC | `wc -l` |
 | --- | ---: | ---: |
-| `TLCoreBridge.swift` | 502 | 645 |
-| `TEEKeyStoreV3.swift` | 210 | 276 |
-| `MonotonicSeqStoreV3.swift` | 115 | 151 |
-| `SecretBytes.swift` | 35 | 53 |
+| `TLCoreBridge.swift` | 559 | 735 |
+| `TEEKeyStoreV3.swift` | 214 | 287 |
+| `MonotonicSeqStoreV3.swift` | 124 | 165 |
+| `SecretBytes.swift` | 42 | 67 |
 | `LockDirectory.swift` | 34 | 47 |
-| **Total** | **896** | **1172** |
+| **Total** | **973** | **1301** |
 
-The count covers `Sources/ThreadlineTCBClient/*.swift`. The C shim is 2 lines, `tl-tcb-cli` is 329 (413) and the tests
-are 1710 (2013).
+The count covers `Sources/ThreadlineTCBClient/*.swift`. The C shim is 2 lines, `tl-tcb-cli` is 324 (405) and the tests
+are 1922 (2258).
