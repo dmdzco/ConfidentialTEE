@@ -1,5 +1,6 @@
-//! What each program's sandbox allows: its system calls, compiled to the exact bytes that `jail.py`
-//! and `server_jail.py` produce, and the folders it sees. `sandbox` applies it on Linux.
+//! What each program's sandbox allows: its system calls and the folders it sees. The box's filter is
+//! the exact bytes that `jail.py` produces. The servers' filter began as that of `server_jail.py` and
+//! is stricter: it also refuses `statfs` and every netlink protocol but the one for routes. `sandbox` applies it on Linux.
 #![forbid(unsafe_code)]
 
 use std::io::ErrorKind;
@@ -57,10 +58,12 @@ pub const BOX_ALLOWED_SYSCALLS: &[u32] = &[
     219, 60, 231, 90, 268,
 ];
 
-/// Exact 27 refused x86-64 syscalls matching `server_jail.py:_REFUSED`.
+/// What `server_jail.py:_REFUSED` holds, then `ustat`, `statfs` and `fstatfs`. Those three tell how
+/// full a file system is, and the programs share the one under `/tmp`: one could write in a pattern
+/// that another reads off the free space. The box may not call them either.
 pub const SERVER_REFUSED_SYSCALLS: &[u32] = &[
     272, 308, 165, 166, 155, 161, 442, 428, 429, 430, 431, 432, 433, 101, 310, 311, 438, 321, 298,
-    304, 248, 249, 250, 175, 313, 246, 320,
+    304, 248, 249, 250, 175, 313, 246, 320, 136, 137, 138,
 ];
 pub const SERVER_ABSENT_SYSCALLS: &[u32] = &[425, 426, 427, 435];
 pub const ORCHESTRATOR_EXTRA_REFUSED: &[u32] = &[323];
@@ -68,7 +71,11 @@ pub const ORCHESTRATOR_EXTRA_REFUSED: &[u32] = &[323];
 const FCNTL_ALLOWED: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 1030, 1032];
 const IOCTL_ALLOWED: &[u32] = &[0x5401, 0x5413, 0x5421, 0x541B, 0x5450, 0x5451];
 const PRCTL_ALLOWED: &[u32] = &[3, 15, 16, 21, 23, 39, 0x5356_4D41];
-const SOCKET_FAMILIES: &[u32] = &[1, 2, 10, 16];
+/// Unix, IPv4 and IPv6. Netlink is allowed for routes only, which `getaddrinfo` asks about; its other
+/// protocols list every process's sockets, or talk to parts of the kernel that no program here needs.
+const SOCKET_FAMILIES: &[u32] = &[1, 2, 10];
+const AF_NETLINK: u32 = 16;
+const NETLINK_ROUTE: u32 = 0;
 
 fn ins(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     SockFilter { code, jt, jf, k }
@@ -160,7 +167,7 @@ fn finish_filter<const N: usize>(
     ensure(prog.len() <= 4096, "bpf_too_large").map(|()| prog)
 }
 
-/// Compile the vLLM/orchestrator denylist matching `server_jail.py:build_server_filter()` byte-for-byte.
+/// Compiles the denylist for vLLM and, with [`ORCHESTRATOR_EXTRA_REFUSED`], for the orchestrator.
 pub fn build_server_filter(extra_refused: &[u32]) -> Result<Vec<SockFilter>, &'static str> {
     let eperm = ret_errno(LINUX_EPERM);
     let mut prog = preamble();
@@ -178,7 +185,11 @@ pub fn build_server_filter(extra_refused: &[u32]) -> Result<Vec<SockFilter>, &'s
         eperm,
         ret_allow(),
     ];
-    let ruled = [(56, clone_blk), (41, one_of(0, SOCKET_FAMILIES, eperm))];
+    // For netlink the refusal is skipped, and the protocol decides.
+    let mut socket = one_of(0, SOCKET_FAMILIES, ins(JEQ, 1, 0, AF_NETLINK));
+    socket.push(eperm);
+    socket.extend(one_of(2, &[NETLINK_ROUTE], eperm));
+    let ruled = [(56, clone_blk), (41, socket)];
     finish_filter(prog, ruled, ret_allow())
 }
 
@@ -316,7 +327,7 @@ mod tests {
     use tl_tee_core::crypto::sha256_hex;
 
     #[test]
-    fn box_and_server_filters_match_python_bpf_byte_for_byte() {
+    fn the_filters_are_the_reviewed_bytes() {
         let box_prog = build_box_filter(4242).unwrap();
         assert_eq!(box_prog.len(), 327);
         assert_eq!(
@@ -324,13 +335,88 @@ mod tests {
             "bf4cc17edfa4b740960dc883da969638d07c9c0fd2b7e053d5d34202be1d8a4e"
         );
         let srv_prog = build_server_filter(&[]).unwrap();
-        assert_eq!(srv_prog.len(), 85);
+        assert_eq!(srv_prog.len(), 94);
         assert_eq!(
             sha256_hex(&encode_bpf_bytes(&srv_prog)),
-            "94509fdf7fe28436627ac840291a341532a2c208c72171f56220103680eb5f36"
+            "0a4acf9e20eb93bbc657627bec15aec0df4ad9ea8f2ebc8e7cd0baa8db49b235"
         );
         let orch_prog = build_server_filter(ORCHESTRATOR_EXTRA_REFUSED).unwrap();
-        assert_eq!(orch_prog.len(), 87);
+        assert_eq!(orch_prog.len(), 96);
+    }
+
+    /// What a filter decides for one call, worked out as the kernel does.
+    fn decide(prog: &[SockFilter], nr: u32, args: [u64; 6]) -> u32 {
+        let mut data = [
+            &nr.to_le_bytes()[..],
+            &AUDIT_ARCH_X86_64.to_le_bytes(),
+            &[0; 8],
+        ]
+        .concat();
+        data.extend(args.iter().flat_map(|arg| arg.to_le_bytes()));
+        let (mut at, mut loaded) = (0, 0);
+        loop {
+            let SockFilter { code, jt, jf, k } = prog[at];
+            let holds = match code {
+                LD => {
+                    let word = &data[k as usize..][..4];
+                    loaded = u32::from_le_bytes(word.try_into().unwrap());
+                    at += 1;
+                    continue;
+                }
+                RET => return k,
+                JEQ => loaded == k,
+                JSET => loaded & k != 0,
+                _ => panic!("instruction {code:#x}"),
+            };
+            at += 1 + usize::from(if holds { jt } else { jf });
+        }
+    }
+
+    const EPERM: u32 = RET_ERRNO | LINUX_EPERM;
+
+    /// B-L1: with `NETLINK_SOCK_DIAG` a program could list the sockets of all the others.
+    #[test]
+    fn netlink_is_open_for_routes_only() {
+        const SOCKET: u32 = 41;
+        for extra in [&[][..], ORCHESTRATOR_EXTRA_REFUSED] {
+            let prog = build_server_filter(extra).unwrap();
+            for kind in [2, 3, 3 | 0x8_0000] {
+                let ask = |family, protocol| {
+                    decide(&prog, SOCKET, [family, kind, protocol, u64::MAX, 0, 0])
+                };
+                assert_eq!(ask(16, 0), RET_ALLOW);
+                for protocol in (1..=22).chain([u64::from(u32::MAX)]) {
+                    assert_eq!(ask(16, protocol), EPERM, "netlink {protocol}");
+                }
+                for family in [1, 2, 10] {
+                    for protocol in [0, 6, 17] {
+                        assert_eq!(ask(family, protocol), RET_ALLOW, "family {family}");
+                    }
+                }
+                for family in [0, 3, 4, 9, 11, 15, 17, 38, 40, 44] {
+                    assert_eq!(ask(family, 0), EPERM, "family {family}");
+                }
+            }
+        }
+        let boxed = build_box_filter(1).unwrap();
+        assert_eq!(decide(&boxed, SOCKET, [16, 3, 0, 0, 0, 0]), EPERM);
+    }
+
+    /// B-L2: the free space of a file system that programs share is a channel between them.
+    #[test]
+    fn no_program_can_ask_how_full_a_file_system_is() {
+        let filters = [
+            build_box_filter(1),
+            build_server_filter(&[]),
+            build_server_filter(ORCHESTRATOR_EXTRA_REFUSED),
+        ];
+        for prog in filters.map(Result::unwrap) {
+            for (nr, name) in [(136, "ustat"), (137, "statfs"), (138, "fstatfs")] {
+                assert_eq!(decide(&prog, nr, [0; 6]), EPERM, "{name}");
+            }
+            // Its neighbour is untouched: `fstat` is what every program needs.
+            assert_eq!(decide(&prog, 5, [0; 6]), RET_ALLOW);
+        }
     }
 
     #[test]

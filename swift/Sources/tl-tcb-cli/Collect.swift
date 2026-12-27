@@ -6,7 +6,8 @@ let collectFlags = ["--park-state", "--outputs-dir", "--decrypt-dir"]
 private let sealedChunkBytes = tlChunkBytes + 16
 
 extension CLI {
-    /// Leaves either every file of the result in the folder, or none.
+    /// Puts every file of the result in the folder in one step, or changes nothing there. After a failure or a crash at
+    /// any point the same command can be given again.
     static func collect(_ options: Options, _ context: Context) throws -> String {
         let keys = try TestKeys(options.file("--key-dir"))
         guard let job = try? JSONDecoder().decode(TLParkedJob.self, from: read(options.file("--park-state"))) else {
@@ -18,25 +19,26 @@ extension CLI {
             receipt: try output("receipt.bin"), workerJWT: String(decoding: try output("worker.jwt"), as: UTF8.self),
             manifest: try output("manifest.bin"), wrappedArtifactKeys: try output("wrapped_keys.bin")
         )
+        let floor = try options.floorForCollect(keys)
+        // A result that neither follows the last one nor is the last one is refused here, before any of it is opened.
         let result = try options.bridge().verifyReceiptAndManifest(
-            documents, for: job, clientExportKey: keys.client.secret(), floor: options.floor(keys), now: context.now())
+            documents, for: job, clientExportKey: keys.client.secret(), floor: floor,
+            chain: keys.state.state(for: keys.tenantID).chain, now: context.now())
 
-        let folder = try privateFolder(options.file("--decrypt-dir"))
-        let names = result.members.keys.sorted()
-        // Names are ids that Rust checked, so none leads out of the folder or is hidden.
-        func opened(_ name: String) -> URL { folder.appendingPathComponent(name) }
-        func partial(_ name: String) -> URL { folder.appendingPathComponent(".\(name).partial") }
-        guard !names.contains(where: { exists(opened($0)) }) else { throw CLIError("file_exists") }
-        var made: [URL] = []
-        defer { for file in made { unlink(file.path) } }  // after a success there is nothing left under these names
-        for name in names {
-            let target = try newFile(partial(name))
-            made.append(partial(name))
-            try open(result, name, from: outputs.appendingPathComponent("members").appendingPathComponent(name), to: target)
+        let folder = try options.file("--decrypt-dir").standardizedFileURL
+        if exists(folder) {
+            guard try tl_tcb_cli.names(in: privateFolder(folder)).isEmpty else { throw CLIError("file_exists") }
         }
-        // Refuses a result that does not directly follow the last one. Accepting the same one again changes nothing.
+        let staging = try StagingFolder(for: folder)
+        // Names are ids that Rust checked, so none leads out of the folder or is hidden.
+        let names = result.members.keys.sorted()
+        for name in names {
+            let source = outputs.appendingPathComponent("members").appendingPathComponent(name)
+            try open(result, name, from: source, to: newFile(staging.url.appendingPathComponent(name)))
+        }
+        // Accepting the same result again changes nothing, so a run that ends between these two lines can be repeated.
         try keys.state.advance(result: result, job: job.terms)
-        for name in names where rename(partial(name).path, opened(name).path) != 0 { throw CLIError("file_not_replaced") }
+        try staging.publish()
 
         let members = names.map { name -> [String: Any] in
             let meta = result.members[name]!
@@ -57,6 +59,7 @@ extension CLI {
             try target.write(contentsOf: opener.openChunk(chunk))
         }
         try opener.finish()
+        try target.synchronize()
         try target.close()
     }
 }

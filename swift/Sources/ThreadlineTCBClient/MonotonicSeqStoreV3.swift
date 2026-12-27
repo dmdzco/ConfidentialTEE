@@ -13,7 +13,7 @@ public enum MonotonicSeqV3Error: Error, Equatable, Sendable {
     case invalidFloor
     /// A version is below the stored one, which stays. The rest of the new floor was stored.
     case floorLowered
-    /// There are results but no floor. Call `raiseFloor` with what the app knows before the next job.
+    /// What was revoked is not known. Call `raiseFloor` with what the app knows, then try again.
     case missingFloor
 }
 
@@ -25,9 +25,13 @@ public struct TEETenantState: Codable, Equatable, Sendable {
     /// `raiseFloor` was called, if only with the lowest floor there is. Absent in items older than this field.
     fileprivate var hasFloor: Bool?
 
-    /// There are results but no floor: this tenant's item was made by an older app, or was lost and the older
+    /// The tenant is known but has no floor: this item was made by an older app, or was lost and the older
     /// app's chain took its place. What was revoked is not known here, so call `raiseFloor` before the next job.
-    public var isMissingFloor: Bool { chain.lastSeq > 0 && hasFloor != true && floor == TLTrustFloor() }
+    /// False for a tenant that this store knows nothing of, which cannot be told from a new one.
+    public var isMissingFloor: Bool { !isUnknown && hasFloor != true && floor == TLTrustFloor() }
+
+    /// Nothing was ever stored for this tenant, or all of it was lost.
+    fileprivate var isUnknown: Bool { revision == 0 && chain.lastSeq == 0 }
 }
 
 public final class MonotonicSeqStoreV3: Sendable {
@@ -50,6 +54,15 @@ public final class MonotonicSeqStoreV3: Sendable {
         let state = try state(for: tenantID)
         guard !state.isMissingFloor else { throw MonotonicSeqV3Error.missingFloor }
         return state
+    }
+
+    /// The floor to collect a parked job under. Throws `missingFloor` rather than let a result pass because nobody
+    /// remembers what was revoked. That includes a tenant that the store knows nothing of: one with a job to
+    /// collect is not new, so either its state was lost or `raiseFloor` was never called.
+    public func floorForCollect(tenantID: String) throws -> TLTrustFloor {
+        let state = try state(for: tenantID)
+        guard !state.isMissingFloor, !state.isUnknown else { throw MonotonicSeqV3Error.missingFloor }
+        return state.floor
     }
 
     /// Records a result under the tenant it was verified for. Rust decides whether it directly follows the

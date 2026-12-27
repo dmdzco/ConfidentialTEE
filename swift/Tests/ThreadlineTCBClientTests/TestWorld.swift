@@ -87,8 +87,9 @@ struct TestWorld {
         ])
     }
 
-    func documents() throws -> TLTrustDocuments {
-        let (policy, policyLog) = try publish(policy(), "policy_sha256_hex")
+    /// Signed and logged like any release, also with another policy than the one the broker runs under.
+    func documents(policy other: J? = nil) throws -> TLTrustDocuments {
+        let (policy, policyLog) = try publish(other ?? policy(), "policy_sha256_hex")
         let (release, releaseLog) = try publish(release, "release_sha256_hex")
         return (roots, policy, policyLog, release, releaseLog)
     }
@@ -353,10 +354,10 @@ struct TestJob {
 
     func collect(
         _ results: TLResultDocuments, _ parked: TLParkedJob, floor: TLTrustFloor = TLTrustFloor(),
-        at time: Int64 = now + 10 * 86_400
+        under trust: TLTrustDocuments? = nil, chain: TLChainState? = nil, at time: Int64 = now + 10 * 86_400
     ) throws -> TLVerifiedResult {
-        try world.bridge(documents).verifyReceiptAndManifest(
-            results, for: parked, clientExportKey: clientKey.secret(), floor: floor, now: time)
+        try world.bridge(trust ?? documents).verifyReceiptAndManifest(
+            results, for: parked, clientExportKey: clientKey.secret(), floor: floor, chain: chain, now: time)
     }
 }
 

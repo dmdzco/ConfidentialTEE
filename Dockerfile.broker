@@ -49,6 +49,7 @@ LABEL "tee.launch_policy.allow_cmd_override"="false" \
       "tee.launch_policy.allow_cgroups"="false" \
       "tee.launch_policy.log_redirect"="never" \
       "tee.launch_policy.monitoring_memory_allow"="never" \
+      "tee.launch_policy.allow_mount_destinations"="" \
       "org.threadline.role"="key-broker"
 # The same user as the Python broker, Dockerfile.key-broker. On Confidential Space 261100 this user was seen to reach the launcher's
 # socket (audits/2026-11-28/gcp-tee-hardware-lab.json). No other user but root is known to, and the broker needs nothing from root.

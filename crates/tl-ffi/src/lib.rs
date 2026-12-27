@@ -221,9 +221,9 @@ pub unsafe extern "C" fn tl_call(
     unsafe { respond((req, len), (out, cap), written, run) }
 }
 
-/// Makes a nonce. In a full table, those that expire later than this one go first: they were made by
-/// a clock that ran ahead, [`peek_nonce`] takes none of them, and they would fill the table until
-/// that far time comes.
+/// Makes a nonce. In a full table, those that [`peek_nonce`] would not take now go first: they were made
+/// by a clock that ran ahead, and they would fill the table until that far time comes. One it would
+/// take stays, though it may expire a little later than this one.
 fn begin_nonce(now: i64) -> CoreResult<Answer> {
     let expires = now.checked_add(NONCE_TTL_SECS);
     let expires = expires.ok_or(NONCE.err("overflow"))?;
@@ -231,7 +231,8 @@ fn begin_nonce(now: i64) -> CoreResult<Answer> {
     let id = with_state(|st| {
         st.nonces.retain(|_, (_, e)| *e > now);
         if st.nonces.len() >= MAX_PENDING_NONCES {
-            st.nonces.retain(|_, (_, e)| *e <= expires);
+            let latest = expires.saturating_add(MAX_CLOCK_SKEW_SECS);
+            st.nonces.retain(|_, (_, e)| *e <= latest);
         }
         let room = st.nonces.len() < MAX_PENDING_NONCES;
         CAPACITY.check(room, "nonces full")?;
@@ -335,7 +336,8 @@ fn seal_grant(mut req: SealRequest, cap: usize, written: &mut usize) -> CoreResu
     req.grant.tenant_pub = tenant_pub;
     let (park, digest) = client_ops::seal_grant(&trust, challenge, req.grant, &tenant_kp, req.now)?;
     let body = encode_message(&park)?.to_vec();
-    let answer = encode_message(&((body, digest), (signer, image)))?;
+    let policy = trust.worker_policy.workload.sha256_hex;
+    let answer = encode_message(&((body, digest), (signer, (image, policy))))?;
     fits(answer.len(), cap, written)?;
     // Last, and only one call can do it: of two that race with one nonce, one gets no answer.
     spend_nonce(req.nonce_id)?;
@@ -606,7 +608,8 @@ mod testkit;
 mod tests {
     use super::*;
     use crate::testkit::{broker_image, bundle_keys, digest, other_worker_image, set};
-    use crate::testkit::{claims, weights, worker_image, World, INSTANCE, NOW};
+    use crate::testkit::{claims, text, weights, worker_image, worker_policy, World};
+    use crate::testkit::{JsonOut, INSTANCE, NOW};
     use ring::signature::Ed25519KeyPair;
     use std::sync::{MutexGuard, PoisonError};
     use tl_tee_core::attest::AttestationRole;
@@ -753,6 +756,31 @@ mod tests {
         assert_eq!(peek_nonce(id, back), Ok(nonce));
         assert!(peek_nonce(id, back - 1).is_err());
         assert!(peek_nonce(id, NOW + NONCE_TTL_SECS).is_err());
+    }
+
+    /// A1-L5: another thread's clock can be a second ahead, or the clock can be set back a little. That
+    /// used to drop every live nonce as soon as the table was full.
+    #[test]
+    fn a_full_table_drops_no_nonce_that_is_still_live() {
+        let exclusive = exclusive_state();
+        let live = [(); MAX_PENDING_NONCES].map(|()| begin(NOW).unwrap());
+        for back in [1, 2, MAX_CLOCK_SKEW_SECS] {
+            assert_eq!(begin(NOW - back), Err(TL_ERR_CAPACITY), "{back} s back");
+        }
+        for (id, nonce) in live {
+            assert_eq!(peek_nonce(id, NOW - 1), Ok(nonce));
+        }
+
+        // Past the skew they are of no use now, and make room.
+        drop(exclusive);
+        let _serial = exclusive_state();
+        let ahead = NOW + MAX_CLOCK_SKEW_SECS + 10;
+        for _ in 0..MAX_PENDING_NONCES {
+            begin(ahead).unwrap();
+        }
+        let (id, nonce) = begin(NOW).unwrap();
+        assert_eq!(peek_nonce(id, NOW), Ok(nonce));
+        assert_eq!(with_state(|st| st.nonces.len()), 1);
     }
 
     /// The answer's real size is checked too, before the nonce goes. `tl_call` asks for so much room
@@ -1001,7 +1029,8 @@ mod tests {
     type JobTerms = ((String, (String, String)), ((u64, Option<String>), String));
     type Limits = (Revoked, (i64, u64));
     type Lists = (Vec<String>, Vec<String>);
-    type Broker = ([u8; 32], String);
+    /// Its key, its image and the worker policy it serves.
+    type Broker = ([u8; 32], (String, String));
     type ParkedFields = ((Broker, JobBinding), ((String, i64), (Lists, (i64, i64))));
     type DocFields = ((Vec<u8>, String), (Vec<u8>, Vec<u8>));
     type VerifyFields = ((Trust, Revoked), (ParkedFields, (DocFields, [u8; 32])));
@@ -1144,7 +1173,10 @@ mod tests {
             let times = (NOW, NOW + 86_400 * 10);
             let job = (
                 (
-                    (self.challenge.sign_pub, broker_image()),
+                    (
+                        self.challenge.sign_pub,
+                        (broker_image(), self.challenge.policy_sha256.clone()),
+                    ),
                     self.binding.clone(),
                 ),
                 ((grant_digest.into(), NOW + 3600), (allowed, times)),
@@ -1175,7 +1207,7 @@ mod tests {
         let verified = job.world.verify();
         let (policy, release) = verify(job.trust()).unwrap();
         let want = verified.worker_policy.workload.sha256_hex;
-        assert_eq!(policy, ((5, want), verified.policy_rekor_index));
+        assert_eq!(policy, ((5, want.clone()), verified.policy_rekor_index));
         assert_eq!(release.0 .0, 2);
         let wrong_pin = ("00".repeat(32), job.world.docs.clone());
         assert_eq!(verify(wrong_pin).err(), Some(TL_ERR_TRUST));
@@ -1188,7 +1220,7 @@ mod tests {
             let (rc, n, _) = call_raw(TL_OP_SEAL_GRANT, raw, TL_MAX_ANSWER_BYTES);
             assert_eq!((rc, n), (TL_ERR_CRYPTO, 0));
         }
-        let ((park, digest), (boot, (sign_pub, image))) = job.sealed(&seal).unwrap();
+        let ((park, digest), (boot, (sign_pub, (image, policy)))) = job.sealed(&seal).unwrap();
         assert_eq!(job.sealed(&seal).err(), Some(TL_ERR_NONCE));
 
         // What Swift posts to the broker opens there, and names the broker that was verified (S12).
@@ -1206,6 +1238,8 @@ mod tests {
         let broker = (&job.binding.broker_boot_id, &job.challenge.sign_pub);
         assert_eq!((&boot, &sign_pub), broker);
         assert_eq!(image, broker_image(), "as its token says");
+        assert_eq!(policy, want);
+        assert_eq!(policy, grant.approved_worker_policy_sha256);
 
         // A challenge answered for another nonce is refused, and that spends this one.
         let (other, _) = begin(NOW).unwrap();
@@ -1359,8 +1393,46 @@ mod tests {
         // A record that does not name the image cannot be checked, so it is refused.
         for unknown in ["", "sha256:", "latest"] {
             req.0 .1 = Revoked::default();
-            req.1 .0 .0 .0 .1 = unknown.into();
+            req.1 .0 .0 .0 .1 .0 = unknown.into();
             assert_eq!(verify(&req), Some(TL_ERR_CRYPTO), "{unknown}");
+        }
+    }
+
+    /// CARB-05: the relay could answer a collection with another policy that the root keys had signed
+    /// and that had not expired, and so change what the worker's token is held to.
+    #[test]
+    fn a_result_is_judged_by_the_policy_of_its_grant() {
+        let _serial = exclusive_state();
+        let mut job = Job::new([0x44; 32]);
+        let grant = "55".repeat(32);
+        let verify = |req: &VerifyFields| call::<Collected>(TL_OP_VERIFY_RESULT, req).err();
+        let sound = job.collect(&grant, &MEMBER_KEYS);
+        assert_eq!(verify(&sound), None);
+
+        let looser =
+            |version| worker_policy(version).val("allowed_zone_prefixes", text(&["us-", "eu-"]));
+        for policy in [looser(5), looser(6), worker_policy(6)] {
+            let published = job.world.publish_policy(&policy);
+            job.world.docs.policy = published.envelope;
+            job.world.docs.policy_rekor = published.rekor;
+            // By itself it is as good as the first: signed by both roots, logged and not expired.
+            let other = job.world.verify().worker_policy.workload.sha256_hex;
+            assert_ne!(other, job.challenge.policy_sha256);
+            let mut req = sound.clone();
+            req.0 .0 = job.trust();
+            assert_eq!(verify(&req), Some(TL_ERR_TRUST));
+            // Nor can the record be of another policy than the documents.
+            req.1 .0 .0 .0 .1 .1 = other;
+            assert_eq!(verify(&req), None, "it is only the pin that differs");
+            req.0 .0 = sound.0 .0.clone();
+            assert_eq!(verify(&req), Some(TL_ERR_TRUST));
+        }
+        // A record without the hash, or with another spelling of it, is refused.
+        let pin = &job.challenge.policy_sha256;
+        for bad in ["", &pin[1..], &pin.to_uppercase(), &format!("sha256:{pin}")] {
+            let mut req = sound.clone();
+            req.1 .0 .0 .0 .1 .1 = bad.into();
+            assert_eq!(verify(&req), Some(TL_ERR_CRYPTO), "{bad}");
         }
     }
 

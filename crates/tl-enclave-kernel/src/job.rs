@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -364,16 +364,8 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         fs::set_permissions(job_dir, open).map_err(|_| "job_chmod")?;
 
         // What the closed code must know about the job. No bundle's file can have this name.
-        let seq = i64::try_from(b.seq).map_err(|_| "job_item_failed")?;
-        let prev = b.prev_manifest_hash.as_deref();
-        let item = Obj::default()
-            .s("tenant_id", &b.tenant_id)
-            .i("seq", seq)
-            .val(
-                "prev_manifest_hash",
-                prev.map_or(JsonValue::Null, JsonValue::str),
-            );
-        let written = create_for_box(&job_dir.join("in/job.json"), uid)?.write_all(&item.encode());
+        let item = job_item(b);
+        let written = create_for_box(&job_dir.join("in/job.json"), uid)?.write_all(&item);
         written.map_err(|_| "job_item_failed")?;
 
         for (name, mut sealed) in files {
@@ -542,6 +534,16 @@ fn seal_failed<E>(_: E) -> &'static str {
     "seal_failed"
 }
 
+/// What `in/job.json` holds.
+fn job_item(b: &JobBinding) -> Zeroizing<Vec<u8>> {
+    let prev = b.prev_manifest_hash.as_deref();
+    let prev = prev.map_or(JsonValue::Null, JsonValue::str);
+    let item = Obj::default()
+        .s("tenant_id", &b.tenant_id)
+        .val("seq", JsonValue::UInt(b.seq));
+    item.val("prev_manifest_hash", prev).encode()
+}
+
 /// Creates a new file that the box's user owns and nobody else can read.
 fn create_for_box(path: &Path, uid: Option<u32>) -> Result<File, &'static str> {
     let mut options = OpenOptions::new();
@@ -565,12 +567,52 @@ fn give_to_box(file: &File, uid: Option<u32>) -> Result<(), &'static str> {
 fn wipe_dir(dir: &Path) -> bool {
     let gone = || matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound);
     for _ in 0..WIPE_TRIES {
-        if gone() || (fs::remove_dir_all(dir).is_ok() && gone()) {
+        if gone() || (remove_tree(dir).is_ok() && gone()) {
             return true;
         }
         std::thread::sleep(WIPE_PAUSE);
     }
     false
+}
+
+/// Deletes `root` and everything in it, however deep the box made it. `fs::remove_dir_all` keeps a
+/// folder open for every level, so a chain deeper than the limit on open files would stop it. This
+/// moves the folders in each folder up into `root` instead, until none is left: at most two are open
+/// at a time, and no path is longer than `root` and two names. No link is followed: only PID 1
+/// writes to `root`, so what was a folder there stays one, and deeper down nothing is opened.
+fn remove_tree(root: &Path) -> io::Result<()> {
+    let mut moved = 0u64;
+    loop {
+        let mut empty = true;
+        for entry in fs::read_dir(root)? {
+            empty = false;
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() {
+                fs::remove_file(&path)?;
+                continue;
+            }
+            for inner in fs::read_dir(&path)? {
+                let inner = inner?;
+                if !inner.file_type()?.is_dir() {
+                    fs::remove_file(inner.path())?;
+                    continue;
+                }
+                let free = loop {
+                    let name = root.join(format!("wipe-{moved}"));
+                    moved += 1;
+                    if fs::symlink_metadata(&name).is_err() {
+                        break name;
+                    }
+                };
+                fs::rename(inner.path(), free)?;
+            }
+            fs::remove_dir(&path)?;
+        }
+        if empty {
+            return fs::remove_dir(root);
+        }
+    }
 }
 
 /// Opens a file the box wrote, which may be anything: no links, no pipes, nothing endless.
@@ -1026,6 +1068,73 @@ pub(crate) mod tests {
         let done = deliver(&rig, &mut kernel).run(&mut kernel, &["b0"]);
         assert_eq!(done.result.err(), Some("program_deadline_exceeded"));
         assert!(done.wiped && !rig.root.join("job").exists());
+    }
+
+    /// Makes a chain of `levels` folders at `top`, from the inside out, so that no path gets long.
+    /// Each holds a file and a link to `outside`.
+    fn chain(top: &Path, levels: usize, name: &str, outside: &Path) {
+        let next = top.with_extension("next");
+        fs::create_dir(top).unwrap();
+        for _ in 1..levels {
+            fs::create_dir(&next).unwrap();
+            fs::write(next.join("file"), b"x").unwrap();
+            std::os::unix::fs::symlink(outside, next.join("link")).unwrap();
+            fs::rename(top, next.join(name)).unwrap();
+            fs::rename(&next, top).unwrap();
+        }
+    }
+
+    /// B-L3: a box could make a chain so deep that deleting it ran out of open files or stack, and
+    /// the opened inputs stayed until the VM ended.
+    #[test]
+    fn a_folder_is_wiped_however_deep_the_box_made_it() {
+        let root = std::env::temp_dir().join(format!("tl-deep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (job, outside) = (root.join("job"), root.join("outside"));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("kept"), b"kept").unwrap();
+        // The second chain's path is longer than any system takes, and it has more levels than a
+        // process may usually have files open.
+        for (levels, name) in [(200, "d".to_string()), (1500, "n".repeat(200))] {
+            for folder in JOB_FOLDERS {
+                fs::create_dir_all(job.join(folder)).unwrap();
+            }
+            chain(&job.join("out/deep"), levels, &name, &outside);
+            // Names that the wipe would choose itself, one of them not empty.
+            fs::create_dir_all(job.join("wipe-0/wipe-1")).unwrap();
+            fs::write(job.join("wipe-1"), b"x").unwrap();
+            remove_tree(&job).unwrap();
+            assert!(!job.exists(), "{levels} levels");
+        }
+        // The links were removed, not what they lead to.
+        assert_eq!(fs::read(outside.join("kept")).unwrap(), b"kept");
+        assert!(wipe_dir(&job), "what is gone already is wiped");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// B-03: the number is a `u64` everywhere else, so no value of it may fail the job here.
+    #[test]
+    fn the_box_is_told_every_possible_sequence_number() {
+        for (seq, want) in [
+            (1, "1"),
+            (i64::MAX as u64, "9223372036854775807"),
+            (i64::MAX as u64 + 1, "9223372036854775808"),
+            (u64::MAX, "18446744073709551615"),
+        ] {
+            let binding = JobBinding {
+                job_id: "job-1".into(),
+                grant_id: "grant-1".into(),
+                tenant_id: "ab".repeat(32),
+                seq,
+                prev_manifest_hash: Some("cd".repeat(32)),
+                input_manifest_sha256: "11".repeat(32),
+                broker_boot_id: "0b".repeat(32),
+            };
+            let (prev, tenant) = ("cd".repeat(32), "ab".repeat(32));
+            let want =
+                format!(r#"{{"prev_manifest_hash":"{prev}","seq":{want},"tenant_id":"{tenant}"}}"#);
+            assert_eq!(std::str::from_utf8(&job_item(&binding)).unwrap(), want);
+        }
     }
 
     #[test]

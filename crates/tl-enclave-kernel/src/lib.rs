@@ -15,6 +15,8 @@ pub mod proxy;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 pub mod spawn;
+#[path = "../../tl-key-broker/src/uds_peer.rs"]
+pub mod uds_peer;
 
 pub use http1::ensure;
 

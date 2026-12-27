@@ -96,8 +96,8 @@ fn finish(stream: u64) -> Result<Vec<u8>, i32> {
 
 type Trust = (String, TrustDocs);
 type Lists = (Vec<String>, Vec<String>);
-/// A broker's public key, and the image that its token names.
-type Broker = ([u8; 32], String);
+/// A broker's public key, the image that its token names, and the worker policy it serves.
+type Broker = ([u8; 32], (String, String));
 /// `sealed`: the body of `/park`, the grant's digest, the broker's boot id and the broker.
 type Sealed = ((Vec<u8>, String), (String, Broker));
 /// `collected`: five texts, then every member's metadata and key.
@@ -113,6 +113,7 @@ struct Parked {
     grant_digest: String,
     broker_pub: [u8; 32],
     broker_image: String,
+    policy_sha256: String,
     weights: String,
     input_manifest: Vec<u8>,
     bundle: Vec<u8>,
@@ -177,7 +178,7 @@ impl Rig {
             (trust, (Lists::default(), nonce_id)),
             ((evidence, TENANT_SEED), (terms, (keys, limits))),
         );
-        let ((park, grant_digest), (broker_boot_id, (broker_pub, broker_image))): Sealed =
+        let ((park, grant_digest), (broker_boot_id, (broker_pub, (broker_image, policy_sha256)))): Sealed =
             call(TL_OP_SEAL_GRANT, &request).unwrap();
 
         let ack = self.http("POST", "/park", park).unwrap();
@@ -195,6 +196,7 @@ impl Rig {
             grant_digest,
             broker_pub,
             broker_image,
+            policy_sha256,
             weights: self.weights.clone(),
             input_manifest,
             bundle,
@@ -216,7 +218,10 @@ impl Rig {
     fn collect_request(&self, parked: &Parked, vm: &Finished) -> CollectRequest {
         let job = (
             (
-                (parked.broker_pub, parked.broker_image.clone()),
+                (
+                    parked.broker_pub,
+                    (parked.broker_image.clone(), parked.policy_sha256.clone()),
+                ),
                 parked.binding.clone(),
             ),
             (
@@ -1005,6 +1010,18 @@ fn the_client_refuses_tampered_and_revoked_results() {
         let mut request = request.clone();
         flip(&mut request.1 .1 .0);
         assert_eq!(collect(&request).err(), Some(TL_ERR_CRYPTO), "{i}");
+    }
+
+    // Another policy that is just as well signed, logged and in time, of the same version or a later one.
+    for version in [5, 6] {
+        let zones = text(&["us-", "eu-"]);
+        let policy = worker_policy(version).val("allowed_zone_prefixes", zones);
+        let published = rig.world.publish_policy(&policy);
+        let mut request = request.clone();
+        let docs = &mut request.0 .0 .1;
+        (docs.policy, docs.policy_rekor) = (published.envelope, published.rekor);
+        assert!(docs.verify(&rig.world.roots_sha256, NOW).is_ok());
+        assert_eq!(collect(&request).err(), Some(TL_ERR_TRUST), "{version}");
     }
 
     // Revoked since: said apart from every other failure, with or without the prefix.

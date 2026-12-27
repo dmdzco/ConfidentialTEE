@@ -19,6 +19,7 @@ Python's standard library only. Not covered here: the scheduler, which has no pa
 from __future__ import annotations
 
 import base64
+import ctypes
 import hashlib
 import http.client
 import json
@@ -50,6 +51,8 @@ DOWNLOADS_AT_ONCE = 8
 CHUNK = 1024 * 1024
 ATTEMPTS = 5
 HTTP_TIMEOUT_SECS = 60
+MAX_JOB_SECS = 86_100  # as in `job.rs`
+PR_SET_DUMPABLE = 4
 
 TRUST_DOCS = ("roots-v1.json", "worker-policy.json", "worker-policy.rekor.json", "broker-release.json", "broker-release.rekor.json")
 
@@ -96,6 +99,9 @@ class JobSpec:
         names = [spec.job_id, spec.batch_id, spec.attempt_id, *spec.bundle_names]
         need(all(isinstance(name, str) and _NAME.fullmatch(name) for name in names), "bad_job_spec")
         need(0 < len(spec.bundle_names) <= MAX_FDS and spec.broker_url.startswith("http"), "bad_job_spec")
+        # PID 1 refuses these too, but only after the downloads and, for the deadline, after the broker released the job's only grant.
+        need(1 <= spec.deadline_secs <= MAX_JOB_SECS, "bad_job_spec")
+        need(all(0 <= floor < 2**64 for floor in (spec.min_policy_version, spec.min_broker_release_version)), "bad_job_spec")
         for prefix in (spec.job_gcs_prefix, spec.artifacts_gcs_prefix):
             need(re.fullmatch(r"gs://[a-z0-9._-]+(/[A-Za-z0-9._/-]*)?", prefix), "bad_job_spec")
         return spec
@@ -387,7 +393,14 @@ def fixed_code(error: Exception) -> str:
     return f"unexpected_{type(error).__name__}"
 
 
+def harden() -> None:
+    """PID 1 made this process undumpable, but `execve` undoes that: another program of the same user could then read its memory."""
+    if sys.platform == "linux":
+        need(ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0, "prctl_dumpable_failed")
+
+
 def main(channel: int) -> int:
+    harden()
     # PID 1 ends the VM once this end is closed, so that comes after the last upload.
     with socket.socket(fileno=channel) as sock:
         spec = JobSpec.parse(metadata("attributes/tl-job"))

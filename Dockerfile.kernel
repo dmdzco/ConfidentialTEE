@@ -51,6 +51,8 @@ COPY --from=pins --chmod=0444 closed-pins.json /opt/tl-orchestrator/closed-pins.
 RUN --network=none test -z "${TL_WEIGHTS_HASH+set}${TL_RUNTIME_MANIFEST_HASH+set}" && test -n "${TL_ROOTS_SHA256}" && test -s /etc/ssl/certs/ca-certificates.crt \
  && test -x /usr/bin/python3 && test -x /usr/local/bin/vllm \
  && test -d /app/tee_platform/src && test -d /opt/threadline/tee && test -d /opt/threadline/perimeter-deps && test -d /opt/threadline/dial_render \
+ && BOX_PY="$(readlink -f /usr/bin/python3)" && test -x "${BOX_PY}" && case "${BOX_PY}" in /usr/*) ;; *) exit 1 ;; esac \
+ && "${BOX_PY}" -I -c "import importlib.util, sys; sys.path.extend(['/app/tee_platform/src', '/opt/threadline', '/opt/threadline/tee', '/opt/threadline/perimeter-deps', '/opt/threadline/dial_render']); import httpx, pydantic, cryptography, gen_perimeter.runner, tee_platform.perimeter.model_link, tee_platform.perimeter.stage_telemetry, tee_platform.perimeter.supervisor; bad = [m for m in ('closed_box',) if importlib.util.find_spec(m) is not None]; assert not bad, f'closed packages baked into worker base: {bad}'" \
  && printf 'tl-orchestrator:x:10000:\ntl-vllm-sock:x:10102:\ntl-box:x:10010:\n' >> /etc/group \
  && printf 'tl-orchestrator:x:10000:10000::/tmp:/usr/sbin/nologin\ntl-vllm:x:10002:10102::/tmp:/usr/sbin/nologin\ntl-box:x:10010:10010::/tmp:/usr/sbin/nologin\n' >> /etc/passwd \
  && printf 'tl-orchestrator:!:0:0:99999:7:::\ntl-vllm:!:0:0:99999:7:::\ntl-box:!:0:0:99999:7:::\n' >> /etc/shadow \

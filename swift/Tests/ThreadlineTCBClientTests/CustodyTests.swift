@@ -236,12 +236,23 @@ extension TCBClientTests { @Suite struct TEEKeyStoreV3Tests {
     @Test func bytesFromCoreFoundationAreCopiedOnce() throws {
         let raw = Data(0..<32)
         let original = try #require(raw.withUnsafeBytes { CFDataCreate(nil, $0.bindMemory(to: UInt8.self).baseAddress, 32) })
-        let secret = SecretBytes(copyingCFData: original)
+        let secret = try SecretBytes(copyingCFData: original)
         #expect(secret.withUnsafeBytes { $0.baseAddress } != UnsafeRawPointer(CFDataGetBytePtr(original)))
         #expect(secret.withUnsafeBytes { Data($0) } == raw)
         secret.wipe()
         #expect(original as Data == raw)
-        #expect(SecretBytes(copyingCFData: Data() as CFData).count == 0)
+        #expect(try SecretBytes(copyingCFData: Data() as CFData).count == 0)
+    }
+
+    /// #523, L2: 32 zeros in place of a key would seal results to nobody.
+    @Test func bytesThatAreAnnouncedButNotThereAreAnError() throws {
+        #expect(throws: TEEKeyStoreV3Error.unexpectedItem) { try SecretBytes(zeroed: 32).fill(from: nil) }
+        try SecretBytes(zeroed: 0).fill(from: nil)
+        // The original may go as soon as the call returns.
+        for _ in 0..<100 {
+            let bytes = TestJob.randomKey()
+            #expect(try SecretBytes(copyingCFData: NSMutableData(data: bytes) as CFData).withUnsafeBytes { Data($0) } == bytes)
+        }
     }
 
     /// `rawRepresentation` is a view of the live key, so only copies of it are wiped. The key has to survive that.
@@ -400,6 +411,43 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         try self.store(raised, replacing: "\"hasFloor\"", with: "\"unknown\"")
         #expect(try store.stateForNextJob(tenantID: tenant).floor == raised.floor)
         #expect(throws: MonotonicSeqV3Error.invalidTenantID) { try store.stateForNextJob(tenantID: "t") }
+    }
+
+    /// #523, CARB-07: a revocation counts at collection too, so a list that was lost may not pass for an empty one.
+    @Test func noCollectionWithoutAFloor() throws {
+        let store = try open()
+        func refuse(_ what: String) {
+            #expect(throws: MonotonicSeqV3Error.missingFloor, "\(what)") { try store.floorForCollect(tenantID: tenant) }
+        }
+        refuse("a tenant with a parked job is not new, so its state was lost")
+        #expect(try store.stateForNextJob(tenantID: tenant) == TEETenantState())
+        #expect(secrets[account] == nil)
+
+        let floor = TLTrustFloor(minPolicyVersion: 5, revokedImageDigests: [workerImage])
+        try store.raiseFloor(tenantID: tenant, to: floor)
+        #expect(try store.floorForCollect(tenantID: tenant) == floor)  // before the first result
+        try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
+        #expect(try open().floorForCollect(tenantID: tenant) == floor)
+
+        secrets["threadline.tee.seq." + tenant] = Data(#"{"last_manifest_hash":"\#(a)","last_seq":1}"#.utf8)
+        secrets[account] = nil
+        refuse("lost, and the older app's chain took its place")
+        try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b)
+        refuse("a result recorded since does not bring the floor back")
+        try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
+        #expect(try store.floorForCollect(tenantID: tenant) == TLTrustFloor())
+        #expect(throws: MonotonicSeqV3Error.invalidTenantID) { try store.floorForCollect(tenantID: "t") }
+    }
+
+    /// #523, A1-L1: an item that was written without a floor is a known tenant without one, results or not.
+    @Test func aStoredItemWithoutAFloorIsMissingOneEvenBeforeTheFirstResult() throws {
+        let store = try open()
+        let state = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
+        #expect(state.revision == 1 && state.chain.lastSeq == 0 && !state.isMissingFloor)
+        try self.store(state, replacing: "\"hasFloor\"", with: "\"unknown\"")
+        #expect(try store.state(for: tenant).isMissingFloor)
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.floorForCollect(tenantID: tenant) }
     }
 
     @Test func aLowerVersionIsReportedButItsRevocationsAreKept() throws {

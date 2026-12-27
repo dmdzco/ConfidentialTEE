@@ -122,12 +122,15 @@ public struct TLJobTerms: Codable, Equatable, Sendable {
 /// What to remember about a parked job until its result is collected. It holds no secret, but collection
 /// trusts it, so keep it where only the app can write. `minPolicyVersion` and `minBrokerReleaseVersion` are
 /// the floor the job was parked under. `brokerBootID` and `brokerImageDigest` are those that the broker proved.
+/// A record stored before one of the fields existed does not decode.
 public struct TLParkedJob: Codable, Equatable, Sendable {
     public var terms: TLJobTerms
     public var brokerBootID, grantDigest: String
     public var brokerSignPublicKey: Data
     /// Collection fails with `.revoked` once this image is revoked, as with the worker's.
     public var brokerImageDigest: String
+    /// The worker policy the grant was sealed under. Collection under any other one is `.trust`.
+    public var approvedWorkerPolicySha256: String
     public var parkedAt: Int64
     public var minPolicyVersion, minBrokerReleaseVersion: UInt64
 }
@@ -246,7 +249,8 @@ public struct TLCoreBridge: Sendable {
             let (parkRequest, grantDigest, bootID) = (try $0.bytes(), try $0.text(), try $0.text())
             let job = TLParkedJob(
                 terms: terms, brokerBootID: bootID, grantDigest: grantDigest,
-                brokerSignPublicKey: try $0.data32(), brokerImageDigest: try $0.text(), parkedAt: now,
+                brokerSignPublicKey: try $0.data32(), brokerImageDigest: try $0.text(),
+                approvedWorkerPolicySha256: try $0.text(), parkedAt: now,
                 minPolicyVersion: floor.minPolicyVersion,
                 minBrokerReleaseVersion: floor.minBrokerReleaseVersion)
             return TLSealedGrant(parkRequest: parkRequest, job: job)
@@ -318,18 +322,24 @@ public struct TLCoreBridge: Sendable {
     /// Checks a finished job against what was parked and against today's revocations: of the worker's image and
     /// weights, and of the image of the broker that held the keys. The releases must meet
     /// the versions of the job's own time: those in `floor` are not used, so raising them strands no job.
-    /// This bridge needs the documents the job was parked under, since Rust checks them as of that time.
+    /// This bridge needs the documents the job was parked under, since Rust checks them as of that time and
+    /// takes no other policy than the one in `job`.
+    ///
+    /// Give `chain` the end of the tenant's stored chain. A result that neither directly follows it nor is the one
+    /// recorded there is then `.trust`, so nothing of it can be opened. Without it only
+    /// `MonotonicSeqStoreV3.advance` refuses such a result, and the caller must call that before using any of it.
     public func verifyReceiptAndManifest(
         _ results: TLResultDocuments, for job: TLParkedJob, clientExportKey: SecretBytes,
-        floor: TLTrustFloor, now: Int64
+        floor: TLTrustFloor, chain: TLChainState? = nil, now: Int64
     ) throws -> TLVerifiedResult {
         let parkedFloor = TLTrustFloor(
             minPolicyVersion: job.minPolicyVersion, minBrokerReleaseVersion: job.minBrokerReleaseVersion)
-        return try call(TL_OP_VERIFY_RESULT) {
+        let result = try call(TL_OP_VERIFY_RESULT) {
             try write(trustUnder: parkedFloor, to: &$0)
             try $0.revocations(floor)
             try $0.key(job.brokerSignPublicKey)
             try $0.text(job.brokerImageDigest)
+            try $0.text(job.approvedWorkerPolicySha256)
             try $0.job(job)
             try $0.text(job.grantDigest)
             $0.time(job.terms.notAfter)
@@ -356,6 +366,13 @@ public struct TLCoreBridge: Sendable {
                 job: job, manifestSha256Hex: manifest, imageDigest: image, weightsHash: weights,
                 runtimeManifestHash: runtime, instanceId: instance, members: members, memberKeys: keys)
         }
+        let end = TLChainState(lastSeq: job.terms.seq, lastManifestHash: result.manifestSha256Hex)
+        if let chain, chain != end {
+            _ = try Self.advanceChain(
+                chain, seq: job.terms.seq, prevManifestHash: job.terms.prevManifestHash,
+                manifestHash: result.manifestSha256Hex)
+        }
+        return result
     }
 
     /// The state after accepting `seq`. Anything but the direct successor of `state` is `.trust`.
@@ -532,10 +549,14 @@ public final class TLOpener: Sendable {
 
     /// Opens a whole member and returns it only once `finish` has confirmed all of it.
     public func open(_ ciphertext: Data) throws -> Data {
+        // All the room at once: a buffer that grows leaves its old bytes behind in memory that nobody wipes.
         var (rest, plaintext) = (ciphertext, Data())
+        plaintext.reserveCapacity(Self.plaintextBytes(of: ciphertext.count))
         do {
             while !rest.isEmpty {
-                plaintext += try openChunk(rest.prefix(tlChunkBytes + tagBytes))
+                var part = try openChunk(rest.prefix(tlChunkBytes + tagBytes))
+                defer { part.zeroize() }
+                plaintext += part
                 rest = rest.dropFirst(tlChunkBytes + tagBytes)
             }
             try finish()
@@ -545,6 +566,13 @@ public final class TLOpener: Sendable {
             close()
             throw error
         }
+    }
+
+    /// What `ciphertextBytes` hold without the tag of each chunk.
+    static func plaintextBytes(of ciphertextBytes: Int) -> Int {
+        let sealed = tlChunkBytes + tagBytes
+        let (full, last) = ciphertextBytes.quotientAndRemainder(dividingBy: sealed)
+        return full * tlChunkBytes + max(0, last - tagBytes)
     }
 
     public func close() { stream.close() }

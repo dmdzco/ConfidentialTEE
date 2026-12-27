@@ -17,7 +17,11 @@ use tl_tee_core::json::{JsonObject, JsonProfile, JsonValue, Obj, PROFILE_STRICT}
 use zeroize::Zeroizing;
 
 use crate::http1::{answer, check, error_body, read_head, refuse, serve_pool, Refusal};
+use crate::jail::{GID_VLLM_SOCK, UID_VLLM};
 use crate::json_out::JsonOut;
+use crate::uds_peer::{self, Peer, VLLM_PEER};
+
+const _: () = assert!(VLLM_PEER.0 == UID_VLLM && VLLM_PEER.1 == GID_VLLM_SOCK);
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// What vLLM and the box say to each other.
@@ -333,6 +337,8 @@ impl Drop for ConnReg<'_> {
 
 pub struct SingleTenantProxy {
     upstream: PathBuf,
+    /// Who must listen on `upstream`: vLLM's user and group wherever PID 1 is root.
+    expected_peer: Option<Peer>,
     api_key: Zeroizing<String>,
     cache_salt: String,
     requests: AtomicU64,
@@ -345,6 +351,7 @@ impl SingleTenantProxy {
     pub fn new(upstream: PathBuf, api_key: Zeroizing<String>, cache_salt: String) -> Self {
         Self {
             upstream,
+            expected_peer: uds_peer::vllm_peer(),
             api_key,
             cache_salt,
             requests: AtomicU64::new(0),
@@ -434,8 +441,9 @@ impl SingleTenantProxy {
         };
         drop(raw);
 
-        let unreachable = |_: io::Error| refuse(502, "upstream_connect");
-        let mut upstream = UnixStream::connect(&self.upstream).map_err(unreachable)?;
+        // Neither the key nor a prompt is written before it is known that vLLM is there.
+        let upstream = uds_peer::connect(&self.upstream, self.expected_peer);
+        let mut upstream = upstream.map_err(|_| refuse(502, "upstream_connect"))?;
         let _registered = self.register(&upstream)?;
         timeouts(&upstream, UPSTREAM_TIMEOUT)?;
         let head = format!(
@@ -588,6 +596,10 @@ mod tests {
 
     impl Rig {
         fn start(tag: &str, budget: usize) -> Self {
+            Self::with(tag, |proxy| proxy.bytes = ByteBudget::new(budget))
+        }
+
+        fn with(tag: &str, edit: impl FnOnce(&mut SingleTenantProxy)) -> Self {
             let dir = std::env::temp_dir().join(format!("tl-px-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -595,7 +607,7 @@ mod tests {
             let upstream = UnixListener::bind(&up_path).unwrap();
             let key = Zeroizing::new("secret-key".into());
             let mut proxy = SingleTenantProxy::new(up_path, key, "salt-7".into());
-            proxy.bytes = ByteBudget::new(budget);
+            edit(&mut proxy);
             let proxy = Arc::new(proxy);
             let (done, served) = mpsc::channel();
             let (connections, next) = mpsc::channel();
@@ -718,6 +730,51 @@ mod tests {
         for mut client in clients {
             assert_eq!(client.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    /// B-M1: whoever could exchange vLLM's socket got the key and every prompt of the job.
+    #[test]
+    fn nothing_is_written_to_a_link_or_to_another_process() {
+        let (uid, gid) = uds_peer::me();
+        let refused = |rig: &Rig| {
+            let mut reply = String::new();
+            rig.post_chat(2).read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+            assert!(reply.ends_with(r#"{"error":"upstream_connect"}"#));
+        };
+        for wrong in [(uid + 1, gid), (uid, gid + 1)] {
+            let rig = Rig::with("peer", |proxy| proxy.expected_peer = Some(wrong));
+            refused(&rig);
+            let (mut up, _) = rig.upstream.accept().unwrap();
+            assert_eq!(up.read(&mut [0; 1]).unwrap(), 0, "it was sent something");
+            rig.stop_and_join();
+        }
+
+        let rig = Rig::with("link", |proxy| {
+            proxy.expected_peer = Some((uid, gid));
+            let link = proxy.upstream.with_file_name("link.sock");
+            std::os::unix::fs::symlink(&proxy.upstream, &link).unwrap();
+            proxy.upstream = link;
+        });
+        refused(&rig);
+        rig.upstream.set_nonblocking(true).unwrap();
+        let nobody = rig.upstream.accept().unwrap_err();
+        assert_eq!(nobody.kind(), io::ErrorKind::WouldBlock);
+        rig.stop_and_join();
+
+        let rig = Rig::with("me", |proxy| proxy.expected_peer = Some((uid, gid)));
+        let mut client = rig.post_chat(2);
+        let (mut up, _) = rig.upstream.accept().unwrap();
+        let mut br = BufReader::new(&up);
+        let head = read_head(&mut br, MAX_HEADER_BYTES, 4096).unwrap();
+        br.read_exact(&mut vec![0; head.content_len]).unwrap();
+        assert_eq!(head.headers["authorization"], "Bearer secret-key");
+        up.write_all(&answer(200, b"{}")).unwrap();
+        crate::testkit::end_answer(up);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        rig.stop_and_join();
     }
 
     #[test]

@@ -151,6 +151,16 @@ pub fn vllm_program(
     Program::new(&argv, &env, vec![], confine)
 }
 
+/// Resolves the box's Python path (e.g. `/usr/bin/python3` -> `/etc/alternatives/python3` ->
+/// `/usr/bin/python3.14`) before `pivot_root`, because `/etc` is intentionally excluded from
+/// `box_profile` and an unresolved `/etc/alternatives` symlink fails `execve` with `ENOENT`.
+pub fn resolve_box_python(python: &Path, allowed_prefix: &Path) -> Result<String, &'static str> {
+    let real = std::fs::canonicalize(python).map_err(|_| "python_not_found")?;
+    let prefix = std::fs::canonicalize(allowed_prefix).map_err(|_| "python_outside_usr")?;
+    ensure(real.starts_with(&prefix), "python_outside_usr")?;
+    real.to_str().map(str::to_owned).ok_or("bad_path")
+}
+
 /// The box program: `box_stub.py` in isolated mode. It installs the system-call filter it reads
 /// from its config, checks the archive again, and only then runs the closed code, which finds the
 /// image's own Python packages in `import_paths`.
@@ -292,6 +302,46 @@ mod tests {
         // Another test's child process may still hold the listener it was forked with.
         std::fs::remove_file(&uds).unwrap();
         assert_eq!(check_model(&uds, "key-1"), Err("uds_connect"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn box_python_resolves_etc_alternatives_symlink_inside_usr() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("tl-box-py-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let usr_bin = dir.join("usr/bin");
+        let etc_alt = dir.join("etc/alternatives");
+        let outside = dir.join("opt/evil");
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&etc_alt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let real_py = usr_bin.join("python3.14");
+        std::fs::write(&real_py, b"").unwrap();
+        let alt_link = etc_alt.join("python3");
+        symlink(&real_py, &alt_link).unwrap();
+        let usr_link = usr_bin.join("python3");
+        symlink(&alt_link, &usr_link).unwrap();
+
+        let got = resolve_box_python(&usr_link, &dir.join("usr")).unwrap();
+        assert_eq!(
+            got,
+            std::fs::canonicalize(&real_py).unwrap().to_str().unwrap()
+        );
+
+        let bad_bin = outside.join("python");
+        std::fs::write(&bad_bin, b"").unwrap();
+        let bad_link = usr_bin.join("bad_python");
+        symlink(&bad_bin, &bad_link).unwrap();
+        assert_eq!(
+            resolve_box_python(&bad_link, &dir.join("usr")),
+            Err("python_outside_usr")
+        );
+        assert_eq!(
+            resolve_box_python(&usr_bin.join("missing"), &dir.join("usr")),
+            Err("python_not_found")
+        );
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

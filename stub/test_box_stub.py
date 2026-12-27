@@ -146,12 +146,13 @@ class BoxStubTests(unittest.TestCase):
                     (job / "work/made" / name).write_text(name)
                 return job / "work/made"
 
-            cfg = {"job_dir": str(job), "model_fd": 3, "per_job_workers": 96, "runtime_manifest": "/a/m.json", "weights_dir": "/a/weights"}
+            cfg = {"job_dir": str(job), "model_fd": 3, "per_job_workers": 96, "runtime_manifest": "/a/m.json"}
             box_stub.run_closed_job(types.SimpleNamespace(run_boxed_job=run_boxed_job), cfg)
             self.assertEqual(sorted(p.name for p in (job / "out").iterdir()), ["answers.bin", "box_telemetry.json", "graph.db"])
         self.assertEqual(got["batch_root"], job.parent)
         self.assertEqual(got["item"], {"job_id": "slot0", "tenant_id": "ab", "seq": 1, "prev_manifest_hash": None})
         self.assertEqual((got["model_link_fd"], got["per_job_workers"], got["adapters"]), (3, 96, frozenset()))
+        self.assertEqual(got["weights_dir"], Path("/nonexistent/weights"))
 
     def test_pipe_config_parser(self) -> None:
         r_fd, w_fd = os.pipe()

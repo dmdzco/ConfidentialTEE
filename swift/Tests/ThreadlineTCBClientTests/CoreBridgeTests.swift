@@ -76,6 +76,7 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         #expect(grant.job.brokerBootID == bootID)  // from the broker's own evidence: the caller names none
         #expect(grant.job.brokerSignPublicKey == job.broker.signing.publicKey.rawRepresentation)
         #expect(grant.job.brokerImageDigest == brokerImage)  // from its token
+        #expect(grant.job.approvedWorkerPolicySha256 == job.world.policySHA256)  // from the verified documents
         #expect(grant.job.terms == job.terms && grant.job.parkedAt == now)
         let stored = try JSONEncoder().encode(grant.job)
         #expect(try JSONDecoder().decode(TLParkedJob.self, from: stored) == grant.job)
@@ -314,6 +315,12 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
             try TLOpener(result, member: TestJob.member).open(ciphertext)
         }
         #expect(try open(chunks[0] + chunks[1]) == output[0] + output[1])
+        // #523, CARB-06: the room for all of it is taken at once, so no outgrown copy stays behind.
+        #expect(TLOpener.plaintextBytes(of: chunks[0].count + chunks[1].count) == output[0].count + output[1].count)
+        let sealed = oneMiB + 16
+        for (bytes, plain) in [(0, 0), (3, 0), (16, 0), (17, 1), (sealed, oneMiB), (sealed + 16, oneMiB), (3 * sealed + 20, 3 * oneMiB + 4)] {
+            #expect(TLOpener.plaintextBytes(of: bytes) == plain)
+        }
 
         for at in [0, oneMiB + 15, oneMiB + 16, oneMiB + 16 + 22] {
             var tampered = chunks[0] + chunks[1]
@@ -390,6 +397,52 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         var stored = try J(parsing: JSONEncoder().encode(grant.job))
         stored = stored.removing("brokerImageDigest")
         #expect(throws: DecodingError.self) { try JSONDecoder().decode(TLParkedJob.self, from: stored.data) }
+    }
+
+    /// #523, CARB-05 and A1-L2: whoever supplies the documents could choose a laxer policy for the worker's token.
+    @Test func aResultIsCheckedUnderThePolicyOfItsGrantAndNoOther() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let (documents, _) = try job.run(grant, output: [Data("x".utf8)])
+        let lax = job.world.policy().merging(["min_swversion": .int(1)])
+        for policy in [lax, job.world.policy(version: 6)] {
+            let other = try job.world.documents(policy: policy)
+            // Nothing is wrong with it but that the grant was not sealed under it.
+            let trust = try job.world.bridge(other).verifyTrustBundle(floor: TLTrustFloor(), now: now)
+            #expect(trust.policySha256 == hex(sha256(policy.data)) && trust.policySha256 != job.world.policySHA256)
+            #expect(throws: TLCoreError.trust) { try job.collect(documents, grant.job, under: other) }
+        }
+        // Signed and logged again, the same policy has other signatures and is still the same.
+        _ = try job.collect(documents, grant.job, under: job.world.documents())
+
+        var changed = grant.job
+        changed.approvedWorkerPolicySha256 = String(repeating: "0", count: 64)
+        #expect(throws: TLCoreError.trust) { try job.collect(documents, changed) }
+        for pin in ["", "sha256:" + job.world.policySHA256, job.world.policySHA256.uppercased()] {
+            changed.approvedWorkerPolicySha256 = pin
+            #expect(throws: TLCoreError.crypto) { try job.collect(documents, changed) }
+        }
+        let stored = try J(parsing: JSONEncoder().encode(grant.job)).removing("approvedWorkerPolicySha256")
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(TLParkedJob.self, from: stored.data) }
+    }
+
+    /// #523, A1-L3: a job parked twice under one number has two genuine results, and only one can count.
+    @Test func withItsChainABridgeRefusesAResultThatDoesNotFollow() throws {
+        let (a, b) = (String(repeating: "aa", count: 32), String(repeating: "bb", count: 32))
+        let job = try TestJob(seq: 6, prev: a)
+        let grant = try job.park()
+        let (documents, _) = try job.run(grant, output: [Data("x".utf8)])
+        let result = try job.collect(documents, grant.job, chain: TLChainState(lastSeq: 5, lastManifestHash: a))
+        // The one already recorded can be opened again.
+        let recorded = TLChainState(lastSeq: 6, lastManifestHash: result.manifestSha256Hex)
+        #expect(try job.collect(documents, grant.job, chain: recorded).members == result.members)
+        for chain in [
+            TLChainState(), TLChainState(lastSeq: 5, lastManifestHash: b), TLChainState(lastSeq: 4, lastManifestHash: a),
+            TLChainState(lastSeq: 6, lastManifestHash: b), TLChainState(lastSeq: 7, lastManifestHash: result.manifestSha256Hex),
+        ] {
+            #expect(throws: TLCoreError.trust, "\(chain)") { try job.collect(documents, grant.job, chain: chain) }
+        }
+        _ = try job.collect(documents, grant.job)  // a caller that names no chain checks it with `advance`
     }
 
     @Test func aFloorRaisedDuringAJobStopsNewJobsButNotItsCollection() throws {

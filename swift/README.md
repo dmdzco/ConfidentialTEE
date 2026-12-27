@@ -42,12 +42,21 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
 | --- | --- |
 | `tenant` | Makes the test keys if there are none, and prints the tenant id that `park` must be given |
 | `park` | Checks the trust documents and the broker, seals each `--input` as one bundle, parks the keys and checks the broker's signed answer. Writes the sealed files and `park_state.json` |
-| `collect` | Checks the receipt and the manifest, opens every file into `--decrypt-dir`, or none, and advances the chain |
+| `collect` | Checks the receipt, the manifest and the chain, and puts every file into `--decrypt-dir`, or none |
 
 - **It keeps its keys in files, so it is not for customers.** The folders are `0700` and the files `0600`.
 - It prints one line of JSON with counts, hashes and ids, and an error is one fixed code. No path, message or key.
 - `--rekor-proof` is given twice: first the policy's proof, then the broker release's.
 - An input must be an upload as the app makes it. The tool does not look inside.
+- **`park` can be repeated when its answer was lost.** It writes `park_state.json.pending`, with the job and the exact
+  request, before it asks the broker, and renames it to `park_state.json` once the broker's answer is verified. The
+  same command then sends the same request, and the broker gives the same answer for an hour. A pending file
+  of another job, or one whose grant has ended, is an error and stays. Take a new `--out-dir` for another job.
+- **`collect` can be repeated too.** It opens all files in a hidden folder next to `--decrypt-dir`, records the
+  result, and then renames that folder to `--decrypt-dir`, which must be empty or missing. A crash can
+  leave the hidden folder behind, with plain text in it. The next `collect` to the same place removes it.
+- `--grant-seconds` is 60 to 86,400, and a job id has at most 122 bytes, since its grant is `grant-<job id>`. Both are
+  checked before anything is sealed.
 
 ## Rules that are easy to break
 
@@ -66,7 +75,10 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
   cancel. `cancelRequest` makes the whole body of `/cancel`. It cancels that one grant, not a later one of the
   same job.
 - **`TLParkedJob.brokerImageDigest` is needed to collect.** Once that image is revoked, collection is `revoked`.
-  A job stored before the field existed does not decode, so it cannot be collected.
+  A job stored before the field existed does not decode, so it cannot be collected. The same goes for
+  `approvedWorkerPolicySha256`: collection with any other policy than that one is `trust`.
+- **Give `verifyReceiptAndManifest` the stored chain** (`chain:`). A result that neither follows it nor is the last one
+  is then refused before any of it can be opened. Without it, call `advance` before using anything of the result.
 - **Only `verifyReceiptAndManifest` makes a `TLVerifiedResult`.** It cannot be decoded or constructed by the app,
   and it carries the job it was verified for, so `TLOpener` needs no other.
 - **A sealer's output does not open in an opener.** `TLSealer` writes input bundles for the worker and
@@ -85,10 +97,13 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
 - **A lost state item looks like a new tenant.** The next result is then refused, because it does not follow
   an empty chain, but the floor and the revocations are gone until `raiseFloor` is called again. Call it at
   every launch with what the app knows.
-- **`TEETenantState.isMissingFloor`** is true for a tenant with results but no floor. That is so after an update
+- **Collect under `floorForCollect`**, not under the floor of `state(for:)`. It throws `missingFloor` for every tenant
+  without a stored floor, also for one the store knows nothing of: whoever has a job to collect is not new.
+- **`TEETenantState.isMissingFloor`** is true for a tenant that is known but has no floor. That is so after an update
   from the older app, and when the item was lost and the older app's chain took its place. It stays true until
   `raiseFloor` is called, if only with the lowest floor. **Start every job from `stateForNextJob`**, which throws
-  `missingFloor` until then. `tl-tcb-cli park` does; there a revocation flag starts a new floor.
+  `missingFloor` until then. `tl-tcb-cli park` does; there a revocation flag starts a new floor,
+  also for `collect`.
 - **`raiseFloor` stores revocations even when it throws `floorLowered`.** It keeps the higher of each version
   and all revocations, then reports the lower version. Only `invalidFloor` stores nothing: a version outside
   `1...Int64.max`, or a revocation that is not 64 lowercase hex digits with or without `sha256:`.
@@ -110,12 +125,12 @@ Lines that are neither blank nor comments, and all lines:
 
 | Production file | SLOC | `wc -l` |
 | --- | ---: | ---: |
-| `TLCoreBridge.swift` | 559 | 735 |
+| `TLCoreBridge.swift` | 577 | 763 |
 | `TEEKeyStoreV3.swift` | 214 | 287 |
-| `MonotonicSeqStoreV3.swift` | 124 | 165 |
-| `SecretBytes.swift` | 42 | 67 |
+| `MonotonicSeqStoreV3.swift` | 130 | 178 |
+| `SecretBytes.swift` | 45 | 72 |
 | `LockDirectory.swift` | 34 | 47 |
-| **Total** | **973** | **1301** |
+| **Total** | **1000** | **1347** |
 
-The count covers `Sources/ThreadlineTCBClient/*.swift`. The C shim is 2 lines, `tl-tcb-cli` is 324 (405) and the tests
-are 1922 (2258).
+The count covers `Sources/ThreadlineTCBClient/*.swift`. The C shim is 2 lines, `tl-tcb-cli` is 443 (559) and the tests
+are 2163 (2553).

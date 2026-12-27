@@ -6,7 +6,7 @@
 //! was given, and every check uses that one.
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -45,15 +45,18 @@ const MAX_GRANT_TTL_SECS: i64 = GRANT_TTL_SECS.end().cast_signed();
 const CHALLENGE_TTL_SECS: i64 = 300;
 const PARK_ACK_TTL_SECS: i64 = 3600;
 const MAX_GRANTS: usize = 2048;
-const MAX_BURNED_INSTANCES: usize = 65_536;
 const MAX_CACHED_REPLIES: usize = 8192;
 
 /// The limits that tests make smaller.
 pub struct BrokerConfig {
     pub max_challenges: usize,
+    /// Live and retired jobs together, so that parking and cancelling in a loop is limited too.
     pub max_grants_per_tenant: usize,
     /// Live and retired jobs together.
     pub max_jobs: usize,
+    /// VMs that got keys since this boot. None is ever forgotten: once the list is full, no other VM
+    /// gets keys until the broker starts again, with a new identity and no grants.
+    pub max_burned_instances: usize,
     pub max_release_cache_bytes: usize,
 }
 
@@ -63,6 +66,7 @@ impl Default for BrokerConfig {
             max_challenges: 16_384,
             max_grants_per_tenant: 8,
             max_jobs: 65_536,
+            max_burned_instances: 65_536,
             max_release_cache_bytes: 64 * 1024 * 1024,
         }
     }
@@ -159,7 +163,7 @@ struct Inner {
     challenges: HashMap<String, Challenge>,
     grants: HashMap<String, ParkedGrant>,
     retired: HashMap<String, Retired>,
-    burned_instances: HashMap<String, i64>,
+    burned_instances: HashSet<String>,
     park_acks: HashMap<String, ParkAck>,
     releases: HashMap<ReleaseKey, CachedRelease>,
 }
@@ -294,8 +298,9 @@ impl BrokerState {
             && g.grants.len() + g.retired.len() < self.cfg.max_jobs
             && g.park_acks.len() < MAX_CACHED_REPLIES;
         check(room, 503, "grant_table_full")?;
-        let same_tenant = |p: &&ParkedGrant| p.grant.binding.tenant_id == b.tenant_id;
-        let held = g.grants.values().filter(same_tenant).count();
+        let live = g.grants.values().map(|p| &p.grant.binding.tenant_id);
+        let retired = g.retired.values().map(|r| &r.record.tenant_id);
+        let held = live.chain(retired).filter(|t| **t == b.tenant_id).count();
         let quota_ok = held < self.cfg.max_grants_per_tenant;
         check(quota_ok, 429, "tenant_grant_cap_exceeded")?;
 
@@ -376,9 +381,9 @@ impl BrokerState {
         if let Some(cached) = g.releases.get(&cache_key) {
             return Ok(cached.reply.clone());
         }
-        let burned = g.burned_instances.contains_key(instance);
+        let burned = g.burned_instances.contains(instance);
         check(!burned, 409, "instance_id_already_burned")?;
-        let room = g.burned_instances.len() < MAX_BURNED_INSTANCES;
+        let room = g.burned_instances.len() < self.cfg.max_burned_instances;
         check(room, 503, "burned_table_full")?;
         let now = g.now;
         let parked = g.grants.get_mut(&req.job_id);
@@ -420,10 +425,9 @@ impl BrokerState {
 
         parked.releases_used += 1;
         let exhausted = parked.releases_used >= parked.grant.max_instances;
-        // No grant outlives `MAX_GRANT_TTL_SECS`, so none that is parked now can still be there when
-        // the burn ends. Twice that also covers whatever is parked during the VM's one job.
-        let burn_until = now + 2 * MAX_GRANT_TTL_SECS;
-        g.burned_instances.insert(att.instance_id, burn_until);
+        // For as long as this broker runs: it serves until its policy expires, and a VM can be kept
+        // alive as long as that.
+        g.burned_instances.insert(att.instance_id);
         if exhausted {
             g.retire(&req.job_id);
         }
@@ -489,26 +493,33 @@ impl BrokerState {
         g.challenges.retain(|_, c| now < c.expires);
         g.park_acks.retain(|_, a| now < a.expires);
         g.releases.retain(|_, r| now < r.expires);
-        g.retired.retain(|_, r| now < r.expires);
-        g.burned_instances.retain(|_, until| now < *until);
         let expired = |(_, p): &(&String, &ParkedGrant)| now >= p.grant.not_after;
         let expired = g.grants.iter().filter(expired).map(|(job, _)| job.clone());
         for job in expired.collect::<Vec<_>>() {
             g.retire(&job);
         }
+        g.retired.retain(|_, r| now < r.expires);
         g
     }
 }
 
 impl Inner {
-    /// Ends a grant, which wipes its keys. The job id stays taken for one more grant lifetime.
+    /// Ends a grant, which wipes its keys. If a VM got them, the job id stays taken for one more grant
+    /// lifetime. If none did, there is nothing to report later: the entry stays only for as long as
+    /// a cancel may be repeated, and no longer than the grant would have lived.
     fn retire(&mut self, job_id: &str) {
         let Some(parked) = self.grants.remove(job_id) else {
             return;
         };
+        let not_after = parked.grant.not_after;
+        let expires = if parked.releases_used == 0 {
+            not_after.min(self.now.saturating_add(PARK_ACK_TTL_SECS))
+        } else {
+            not_after.max(self.now) + MAX_GRANT_TTL_SECS
+        };
         let retired = Retired {
             record: parked.record(),
-            expires: parked.grant.not_after.max(self.now) + MAX_GRANT_TTL_SECS,
+            expires,
         };
         self.retired.insert(job_id.into(), retired);
     }
@@ -523,14 +534,17 @@ impl ParkAck {
     }
 }
 
-/// Evicts the oldest answers until one of `incoming` bytes fits both limits. Returns `false` if it
-/// could never fit.
+/// Evicts the oldest answers until one of `incoming` bytes fits both limits. Returns `false`, and
+/// evicts nothing, if it could never fit.
 fn make_room<K: Hash + Eq + Clone>(
     cache: &mut HashMap<K, CachedRelease>,
     incoming: usize,
     max_entries: usize,
     max_bytes: usize,
 ) -> bool {
+    if incoming > max_bytes || max_entries == 0 {
+        return false;
+    }
     let mut held: usize = cache.values().map(|c| c.reply.len()).sum();
     while cache.len() >= max_entries || held + incoming > max_bytes {
         let oldest = cache.iter().min_by_key(|(_, c)| c.expires);
@@ -788,7 +802,8 @@ pub(crate) mod tests {
         let ack = b.cancel(&first, NOW).unwrap();
         assert_eq!(b.cancel(&first, NOW + 1).unwrap(), ack, "the same grant");
 
-        let later = NOW + 3600 + MAX_GRANT_TTL_SECS;
+        let later = NOW + PARK_ACK_TTL_SECS;
+        assert_eq!(b.cancel(&first, later - 1).unwrap(), ack);
         assert_eq!(code(b.cancel(&first, later)), (409, "grant_not_found"));
         park(&b, "job-1", later, |_| ()).unwrap();
         let second = cancel_request("job-1", b.boot_id(), &digest_of(&b, "job-1"));
@@ -913,11 +928,12 @@ pub(crate) mod tests {
         let (world, b) = setup(cfg);
         park(&b, "job-1", NOW, |_| ()).unwrap();
         Vm::new(&world, &b, "111").release("job-1", NOW).unwrap();
-        park(&b, "job-2", NOW, |_| ()).unwrap();
-        // One retired and one live job fill the table.
+        park(&b, "job-2", NOW, |g| g.max_instances = 2).unwrap();
+        Vm::new(&world, &b, "112").release("job-2", NOW).unwrap();
+        // One retired and one live (partially released) job fill the table.
         let full = park(&b, "job-3", NOW, |_| ());
         assert_eq!(code(full), (503, "grant_table_full"));
-        // So a job that expires always finds its place: its keys are gone, its id stays taken.
+        // So a live job that expires always finds its place: its keys are gone, its id stays taken.
         b.sweep(NOW + 3600);
         assert!(held(&b).grants.is_empty() && held(&b).retired.contains_key("job-2"));
         let late = Vm::new(&world, &b, "222").release("job-2", NOW + 3601);
@@ -950,13 +966,14 @@ pub(crate) mod tests {
             max_grants_per_tenant: 1,
             ..BrokerConfig::default()
         };
-        let burn = 2 * MAX_GRANT_TTL_SECS;
         let (world, b) = setup(cfg);
         park(&b, "job-1", NOW, |_| ()).unwrap();
         let over = park(&b, "job-2", NOW, |_| ());
         assert_eq!(code(over), (429, "tenant_grant_cap_exceeded"));
+        // A finished job still counts, for as long as its entry is kept.
         Vm::new(&world, &b, "111").release("job-1", NOW).unwrap();
-        park(&b, "job-3", NOW, |_| ()).unwrap();
+        let over = park(&b, "job-2", NOW, |_| ());
+        assert_eq!(code(over), (429, "tenant_grant_cap_exceeded"));
         for _ in 0..2 {
             challenge(&b, NOW);
         }
@@ -964,13 +981,124 @@ pub(crate) mod tests {
         assert_eq!(code(full), (503, "challenge_table_full"));
         challenge(&b, NOW + 300);
 
-        b.sweep(NOW + burn - 1);
-        assert!(held(&b).burned_instances.contains_key("111"));
-        b.sweep(NOW + burn);
-        assert!(held(&b).burned_instances.is_empty());
+        let kept = NOW + 3600 + MAX_GRANT_TTL_SECS;
+        let over = park(&b, "job-2", kept - 1, |_| ());
+        assert_eq!(code(over), (429, "tenant_grant_cap_exceeded"));
+        park(&b, "job-2", kept, |_| ()).unwrap();
         // A clock that goes back does not bring anything back to life.
         b.sweep(NOW);
-        assert_eq!(held(&b).now, NOW + burn);
+        assert_eq!(held(&b).now, kept);
+    }
+
+    /// CARB-02: a burn used to end after 48 hours, while a broker serves for weeks. A VM kept alive
+    /// for that long could then get a second job's keys.
+    #[test]
+    fn a_vm_that_got_keys_is_refused_for_as_long_as_the_broker_runs() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let vm = Vm::new(&world, &b, "111");
+        vm.release("job-1", NOW).unwrap();
+        for days in [2, 3, 10, 39] {
+            let (later, job) = (NOW + days * 86_400, format!("job-{days}"));
+            park(&b, &job, later, |_| ()).unwrap();
+            let again = vm.release(&job, later);
+            assert_eq!(code(again), (409, "instance_id_already_burned"), "{days}");
+            // The job itself is fine: another VM gets it.
+            let other = format!("9{days}");
+            let other = Vm::new(&world, &b, &other);
+            other.release(&job, later).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_full_list_of_burned_vms_refuses_new_ones_and_forgets_none() {
+        let cfg = BrokerConfig {
+            max_burned_instances: 2,
+            ..BrokerConfig::default()
+        };
+        let (world, b) = setup(cfg);
+        for id in ["1", "2", "3"] {
+            park(&b, id, NOW, |_| ()).unwrap();
+        }
+        for id in ["1", "2"] {
+            Vm::new(&world, &b, id).release(id, NOW).unwrap();
+        }
+        let later = NOW + 3599;
+        let third = Vm::new(&world, &b, "3").release("3", later);
+        assert_eq!(code(third), (503, "burned_table_full"));
+        for id in ["1", "2"] {
+            let again = Vm::new(&world, &b, id).release("3", later);
+            assert_eq!(code(again), (409, "instance_id_already_burned"));
+        }
+        assert_eq!(held(&b).burned_instances.len(), 2);
+        assert!(held(&b).grants.contains_key("3"), "the refusal used it up");
+    }
+
+    /// CARB-03: only live grants counted, so one tenant could fill the table of jobs for everybody by
+    /// parking and cancelling, and each entry stayed for up to 48 hours.
+    #[test]
+    fn parking_and_cancelling_in_a_loop_does_not_get_past_the_tenant_cap() {
+        let cfg = BrokerConfig {
+            max_grants_per_tenant: 3,
+            max_jobs: 10,
+            ..BrokerConfig::default()
+        };
+        let (world, b) = setup(cfg);
+        let long = |g: &mut ParkGrantV4| g.not_after = g.not_after - 3600 + MAX_GRANT_TTL_SECS;
+        let mut parked = 0;
+        for i in 0..20 {
+            let job = format!("job-{i}");
+            match park(&b, &job, NOW, long) {
+                Ok(_) => parked += 1,
+                Err(e) => assert_eq!((e.status, e.code), (429, "tenant_grant_cap_exceeded")),
+            }
+            let _ = cancel(&b, &job, NOW);
+        }
+        assert_eq!((parked, held(&b).retired.len()), (3, 3));
+
+        // Other tenants still have room.
+        let (ch, _) = challenge(&b, NOW);
+        let (kp, tenant_pub) = ed25519_generate().unwrap();
+        let mut g = grant(&ch, "other", [9; 32]);
+        (g.tenant_pub, g.binding.tenant_id) = (tenant_pub, sha256_hex(&tenant_pub));
+        let raw = g.sign_and_encode(&kp).unwrap();
+        b.park(seal_raw(&ch, &g, &raw), NOW).unwrap();
+
+        // A job that no VM got is gone after an hour, however long its grant was. One that was
+        // released stays, and so does its answer to a cancel.
+        let later = NOW + PARK_ACK_TTL_SECS;
+        assert_eq!(code(park(&b, "x", later - 1, |_| ())).0, 429);
+        park(&b, "x", later, long).unwrap();
+        Vm::new(&world, &b, "111").release("x", later).unwrap();
+        let ack = cancel(&b, "x", later).unwrap();
+        let end = later + 2 * MAX_GRANT_TTL_SECS;
+        assert_eq!(cancel(&b, "x", end - 1).unwrap(), ack);
+        assert_eq!(code(cancel(&b, "x", end)), (409, "grant_not_found"));
+
+        // A short grant's entry does not outlive the grant.
+        park(&b, "y", end, |g| g.not_after = end + 60).unwrap();
+        cancel(&b, "y", end).unwrap();
+        cancel(&b, "y", end + 59).unwrap();
+        assert_eq!(code(cancel(&b, "y", end + 60)), (409, "grant_not_found"));
+
+        // An unreleased grant that expires on its own is pruned in the same lock acquisition,
+        // without needing an extra sweep first.
+        let cfg_exp = BrokerConfig {
+            max_grants_per_tenant: 2,
+            ..BrokerConfig::default()
+        };
+        let (_, b_exp) = setup(cfg_exp);
+        let ttl_end = NOW + 120;
+        park(&b_exp, "e1", NOW, |g| g.not_after = ttl_end).unwrap();
+        park(&b_exp, "e2", NOW, |g| g.not_after = ttl_end).unwrap();
+        assert_eq!(code(park(&b_exp, "e3", NOW, |_| ())).0, 429);
+        // No intermediate sweep: first park at `ttl_end` retires e1/e2 and prunes them immediately.
+        park(&b_exp, "e3", ttl_end, |_| ()).unwrap();
+        assert_eq!(held(&b_exp).retired.len(), 0);
+        assert_eq!(
+            code(cancel(&b_exp, "e1", ttl_end)),
+            (409, "grant_not_found")
+        );
     }
 
     #[test]
@@ -988,7 +1116,12 @@ pub(crate) mod tests {
         keys.sort_unstable();
         assert_eq!(keys, [2, 3], "the oldest one went");
         assert!(make_room(&mut cache, 1, 2, 100) && cache.len() == 1);
-        assert!(!make_room(&mut cache, 101, 10, 100));
+        // What can never fit costs nobody else their answer.
+        cache.insert(4, entry(40, 4));
+        for (len, entries, bytes) in [(101, 10, 100), (1, 0, 100), (usize::MAX, 10, 100)] {
+            assert!(!make_room(&mut cache, len, entries, bytes));
+            assert_eq!(cache.len(), 2, "{len} bytes evicted an answer");
+        }
 
         // A broker with no room for even one answer still releases; it just cannot repeat it.
         let cfg = BrokerConfig {

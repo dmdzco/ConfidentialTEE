@@ -33,7 +33,7 @@ mod linux {
     use tl_enclave_kernel::http1::{now_unix_checked, LAUNCHER_UDS};
     use tl_enclave_kernel::jail::{ProfileKind, RwMount, SandboxProfile};
     use tl_enclave_kernel::job::{EnclaveKernel, KernelConfig, UdsLauncher};
-    use tl_enclave_kernel::live::{box_program, vllm_program, LiveBox};
+    use tl_enclave_kernel::live::{box_program, resolve_box_python, vllm_program, LiveBox};
     use tl_enclave_kernel::sandbox::{
         assert_single_threaded, enter, harden_pid1, verify_tmpfs_backing,
     };
@@ -108,6 +108,9 @@ mod linux {
         let read_only = &mut profile.read_only;
         read_only.extend(["/dev/null", BOX_STUB].map(PathBuf::from));
         read_only.extend(IMPORT_FOLDERS.map(PathBuf::from));
+        if Path::new(UV_DIR).is_dir() {
+            read_only.push(UV_DIR.into());
+        }
         // Of the artifacts the box sees only these two; the weights are for the model server.
         let artifacts = COMPILED_PINS.iter().map(|pin| pin.rel_path);
         let artifacts = artifacts.filter(|path| [CLOSED_CODE, RUNTIME_MANIFEST].contains(path));
@@ -174,7 +177,12 @@ mod linux {
     }
 
     fn closed_box(run_dir: &Path, job_dir: &Path) -> Result<Program, &'static str> {
-        let (stub, artifacts, job) = ([PYTHON, BOX_STUB], Path::new(ARTIFACTS_DIR), job_dir);
+        let python = resolve_box_python(Path::new(PYTHON), Path::new("/usr"))?;
+        let (stub, artifacts, job) = (
+            [python.as_str(), BOX_STUB],
+            Path::new(ARTIFACTS_DIR),
+            job_dir,
+        );
         let profile = job_dir.to_path_buf();
         let confine = confined(run_dir.join("root-box"), move || box_profile(&profile))?;
         box_program(stub, IMPORT_PATHS, artifacts, job, COMPILED_PINS, confine)

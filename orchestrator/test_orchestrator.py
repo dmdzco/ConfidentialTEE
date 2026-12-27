@@ -301,13 +301,40 @@ class OrchestratorTests(unittest.TestCase):
     def test_a_job_description_that_is_not_exactly_right_is_refused(self) -> None:
         good = SPEC | {"broker_url": "http://10.0.0.2:8443"}
         self.assertEqual(orchestrator.JobSpec.parse(json.dumps(good).encode()).bundle_names, SPEC["bundle_names"])
-        for change in ({"extra": 1}, {"deadline_secs": "60"}, {"deadline_secs": True}, {"bundle_names": []}, {"bundle_names": ["../x"]},
+        for change in ({"extra": 1}, {"deadline_secs": "60"}, {"deadline_secs": True}, {"deadline_secs": 1.5}, {"bundle_names": []}, {"bundle_names": ["../x"]},
                        {"bundle_names": ["b"] * 129}, {"job_id": ".hidden"}, {"job_gcs_prefix": "https://elsewhere"}, {"broker_url": "file:///x"}):
             with self.subTest(change), self.assertRaisesRegex(orchestrator.Stop, "bad_job_spec"):
                 orchestrator.JobSpec.parse(json.dumps(good | change).encode())
         for raw in (b"", b"[]", b"{}", b"\xff"):
             with self.assertRaisesRegex(orchestrator.Stop, "bad_job_spec"):
                 orchestrator.JobSpec.parse(raw)
+
+    def test_numbers_out_of_range_are_refused_before_anything_is_fetched(self) -> None:
+        good = SPEC | {"broker_url": self.cloud.url}
+        versions = ("min_policy_version", "min_broker_release_version")
+        bad = [{"deadline_secs": secs} for secs in (-1, 0, 86_101, 2**64)] + [{name: value} for name in versions for value in (-1, 2**64)]
+        for change in bad:
+            with self.subTest(change):
+                self.cloud.requests.clear()
+                self.cloud.metadata["attributes/tl-job"] = json.dumps(good | change).encode()
+                with self.assertRaisesRegex(orchestrator.Stop, "bad_job_spec"):
+                    self.run_job(GOOD)
+                self.assertEqual(self.cloud.requests, [("GET", "/meta/attributes/tl-job")])
+        for change in [{"deadline_secs": secs} for secs in (1, 86_100)] + [{name: value} for name in versions for value in (0, 2**64 - 1)]:
+            orchestrator.JobSpec.parse(json.dumps(good | change).encode())
+
+    def test_the_process_is_undumpable_before_it_does_anything_else(self) -> None:
+        library = mock.Mock()
+        with mock.patch.object(orchestrator.sys, "platform", "linux"), mock.patch.object(orchestrator.ctypes, "CDLL", return_value=library) as load:
+            library.prctl.return_value = 0
+            orchestrator.harden()
+            load.assert_called_once_with(None)
+            library.prctl.assert_called_once_with(4, 0, 0, 0, 0)
+            # If that fails, the job does not start: not even its description is asked for.
+            library.prctl.return_value = -1
+            with self.assertRaisesRegex(orchestrator.Stop, "prctl_dumpable_failed"):
+                self.run_job(GOOD)
+            self.assertEqual(self.cloud.requests, [])
 
     def test_an_unexpected_error_leaves_only_its_type(self) -> None:
         self.assertEqual(orchestrator.fixed_code(ValueError("text of a message")), "unexpected_ValueError")

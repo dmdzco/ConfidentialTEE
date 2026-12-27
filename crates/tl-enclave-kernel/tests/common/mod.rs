@@ -93,8 +93,8 @@ fn finish(stream: u64) -> Result<Vec<u8>, i32> {
 type Trust = (String, TrustDocs);
 /// Images, then weights.
 type Lists = (Vec<String>, Vec<String>);
-/// A broker's public key, and the image that its token names.
-type Broker = ([u8; 32], String);
+/// A broker's public key, the image that its token names, and the worker policy it serves.
+type Broker = ([u8; 32], (String, String));
 /// `sealed`: the body of `/park`, the grant's digest, the broker's boot id and the broker.
 type Sealed = ((Vec<u8>, String), (String, Broker));
 /// `collected`: five texts, then every member's metadata and key.
@@ -110,6 +110,7 @@ pub struct Parked {
     grant_digest: String,
     pub broker_pub: [u8; 32],
     broker_image: String,
+    policy_sha256: String,
     weights: String,
     input_manifest: Vec<u8>,
     /// Encrypted.
@@ -182,7 +183,7 @@ impl Rig {
             (trust, (Lists::default(), nonce_id)),
             ((evidence, TENANT_SEED), (terms, (keys, limits))),
         );
-        let ((park, grant_digest), (broker_boot_id, (broker_pub, broker_image))): Sealed =
+        let ((park, grant_digest), (broker_boot_id, (broker_pub, (broker_image, policy_sha256)))): Sealed =
             call(TL_OP_SEAL_GRANT, &request).unwrap();
 
         let ack = self.http("POST", "/park", park).unwrap();
@@ -200,6 +201,7 @@ impl Rig {
             grant_digest,
             broker_pub,
             broker_image,
+            policy_sha256,
             weights: self.weights.clone(),
             input_manifest,
             bundles,
@@ -221,7 +223,10 @@ impl Rig {
     pub fn collect_request(&self, parked: &Parked, vm: &Finished) -> CollectRequest {
         let job = (
             (
-                (parked.broker_pub, parked.broker_image.clone()),
+                (
+                    parked.broker_pub,
+                    (parked.broker_image.clone(), parked.policy_sha256.clone()),
+                ),
                 parked.binding.clone(),
             ),
             (

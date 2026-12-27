@@ -64,11 +64,17 @@ No software removes these:
 
 At this commit:
 
-- **There is no record of a complete job on a real H100.** The end-to-end tests run the real protocol on an ordinary
-  computer, with stand-ins for vLLM, the launcher and the certificate authority.
-- **The end-to-end tests do not enter the sandbox.** Users, namespaces, mounts and system-call filters
-  ([`sandbox.rs`](crates/tl-enclave-kernel/src/sandbox.rs)) exist only on Linux as root. CI compiles and lints that file.
-  Filter bytes and profiles have unit tests.
+- **Live H100 CC run vs. latest post-audit hardening.** The full stack (`Dockerfile.broker` on Intel TDX,
+  `Dockerfile.kernel` on Intel TDX + NVIDIA H100 Confidential Computing on Confidential Space 261100, and the Swift
+  client) has completed an end-to-end sealed job on real H100 CC hardware: regional Confidential Space PKI attestation,
+  weight streaming and SHA-256 verification, sandboxed workload execution over the proxied model link, output sealing,
+  slot wiping, and client verification. Subsequent hardening checks (`SO_PEERCRED` peer verification on `vllm.sock` and
+  blocking `ustat`/`statfs`/`fstatfs` on the server filter) are unit-tested locally and await confirmation on the next
+  live H100 run.
+- **Local end-to-end tests do not enter the Linux sandbox.** Users, namespaces, mounts and system-call filters
+  ([`sandbox.rs`](crates/tl-enclave-kernel/src/sandbox.rs)) exist only on Linux as root. CI compiles and lints that file;
+  filter bytes and profiles have unit tests, and [`tests_linux/jail_escape_tcb.py`](tests_linux/jail_escape_tcb.py)
+  provides 23 escape checks for live Linux runs.
 - **No independent audit has been completed.**
 - **Reproducible builds are prepared, not proven.** Base images, crates and timestamps are pinned, but independent
   builders have not compared digests yet.
@@ -95,43 +101,44 @@ in the worker VM but has no key. `swift/Sources/tl-tcb-cli` keeps keys in files 
 
 ## Size of each trusted file
 
-7,471 SLOC in all, 5,734 of them inside attested images.
+7,750 SLOC in all, 5,977 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
 | `crates/tl-tee-core/src/attest.rs` | 255 | 623 |
 | `crates/tl-tee-core/src/crypto.rs` | 165 | 305 |
-| `crates/tl-tee-core/src/json.rs` | 296 | 435 |
+| `crates/tl-tee-core/src/json.rs` | 297 | 437 |
 | `crates/tl-tee-core/src/lib.rs` | 96 | 133 |
 | `crates/tl-tee-core/src/stream.rs` | 133 | 248 |
 | `crates/tl-tee-core/src/trust.rs` | 381 | 729 |
 | `crates/tl-tee-core/src/wire.rs` | 546 | 1,124 |
-| `crates/tl-key-broker/src/http.rs` | 131 | 265 |
-| `crates/tl-key-broker/src/http1.rs` | 215 | 487 |
-| `crates/tl-key-broker/src/lib.rs` | 3 | 17 |
+| `crates/tl-key-broker/src/http.rs` | 156 | 376 |
+| `crates/tl-key-broker/src/http1.rs` | 220 | 511 |
+| `crates/tl-key-broker/src/lib.rs` | 4 | 18 |
 | `crates/tl-key-broker/src/main.rs` | 113 | 199 |
-| `crates/tl-key-broker/src/state.rs` | 454 | 1,041 |
+| `crates/tl-key-broker/src/state.rs` | 463 | 1,174 |
+| `crates/tl-key-broker/src/uds_peer.rs` | 56 | 141 |
 | `crates/tl-enclave-kernel/build.rs` | 50 | 61 |
 | `crates/tl-enclave-kernel/src/artifacts.rs` | 171 | 299 |
 | `crates/tl-enclave-kernel/src/control.rs` | 132 | 457 |
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 97 | 226 |
-| `crates/tl-enclave-kernel/src/jail.rs` | 270 | 422 |
-| `crates/tl-enclave-kernel/src/job.rs` | 489 | 1,068 |
-| `crates/tl-enclave-kernel/src/json_out.rs` | 84 | 104 |
-| `crates/tl-enclave-kernel/src/lib.rs` | 15 | 27 |
-| `crates/tl-enclave-kernel/src/live.rs` | 192 | 297 |
-| `crates/tl-enclave-kernel/src/main.rs` | 201 | 245 |
+| `crates/tl-enclave-kernel/src/jail.rs` | 275 | 508 |
+| `crates/tl-enclave-kernel/src/job.rs` | 523 | 1,177 |
+| `crates/tl-enclave-kernel/src/json_out.rs` | 85 | 105 |
+| `crates/tl-enclave-kernel/src/lib.rs` | 17 | 29 |
+| `crates/tl-enclave-kernel/src/live.rs` | 198 | 347 |
+| `crates/tl-enclave-kernel/src/main.rs` | 209 | 253 |
 | `crates/tl-enclave-kernel/src/model_link.rs` | 23 | 81 |
-| `crates/tl-enclave-kernel/src/proxy.rs` | 418 | 749 |
-| `crates/tl-enclave-kernel/src/sandbox.rs` | 387 | 477 |
-| `crates/tl-enclave-kernel/src/spawn.rs` | 260 | 550 |
-| `stub/box_stub.py` | 157 | 200 |
-| `crates/tl-ffi/src/client_ops.rs` | 288 | 337 |
-| `crates/tl-ffi/src/lib.rs` | 476 | 1,618 |
+| `crates/tl-enclave-kernel/src/proxy.rs` | 423 | 806 |
+| `crates/tl-enclave-kernel/src/sandbox.rs` | 398 | 493 |
+| `crates/tl-enclave-kernel/src/spawn.rs` | 334 | 694 |
+| `stub/box_stub.py` | 157 | 201 |
+| `crates/tl-ffi/src/client_ops.rs` | 295 | 347 |
+| `crates/tl-ffi/src/lib.rs` | 478 | 1,690 |
 | `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 34 | 47 |
-| `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 124 | 165 |
-| `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 42 | 67 |
+| `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 130 | 178 |
+| `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 45 | 72 |
 | `swift/Sources/ThreadlineTCBClient/TEEKeyStoreV3.swift` | 214 | 287 |
-| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 559 | 735 |
+| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 577 | 763 |
 
 SLOC are lines that are neither blank, nor comments or docstrings, nor in `#[cfg(test)]`.

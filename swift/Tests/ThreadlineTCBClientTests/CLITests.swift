@@ -36,8 +36,14 @@ private final class Rig {
     let folder: URL
     let world: TestWorld
     let broker: TestBroker
-    let context: Context
+    let session: URLSession
+    var clock = now
+    var jobID = "job-1"
     var parkBody = Data()
+    /// How many requests of any kind reached the broker.
+    var asked = 0
+    /// Runs when a `/park` request arrives, before the answer.
+    var onPark: () throws -> Void = {}
     /// What the broker says to `/park` instead of its own acknowledgement.
     var spoilAck: (Data) -> Data = { $0 }
 
@@ -48,7 +54,7 @@ private final class Rig {
         broker = TestBroker(world: world)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubbedBroker.self]
-        context = Context(now: { now }, session: URLSession(configuration: configuration))
+        session = URLSession(configuration: configuration)
         let documents = try world.documents()
         for (name, data) in [
             ("roots", documents.roots), ("policy", documents.policy), ("policy.rekor", documents.policyRekor),
@@ -63,6 +69,7 @@ private final class Rig {
     func path(_ name: String) -> String { file(name).path }
 
     private func answer(_ request: URLRequest, _ body: Data) throws -> (Int, Data) {
+        asked += 1
         guard request.value(forHTTPHeaderField: "x-broker-relay-token") == "relay-1" else { return (401, Data()) }
         let url = request.url!
         if request.httpMethod == "GET", url.path == "/attest", let query = url.query, query.hasPrefix("nonce=") {
@@ -70,13 +77,14 @@ private final class Rig {
         }
         guard request.httpMethod == "POST", url.path == "/park" else { return (404, Data()) }
         parkBody = body
+        try onPark()
         // The broker reads the grant's digest from the grant itself.
         let park = try WireReader(body)
         var fields = park
         let (challenge, grantID, sealed) = (fields.text(), fields.text(), fields.bytes())
         let raw = try hpkeOpen(
             sealed, broker.challengeKey, info("hpke-park"), aad("tl.park-aad/v4", bootID, world.policySHA256, challenge, grantID))
-        let ack = aad("tl.park-ack/v4", bootID, grantID, "job-1", hex(sha256(raw)), "\(now + 3600)")
+        let ack = aad("tl.park-ack/v4", bootID, grantID, jobID, hex(sha256(raw)), "\(now + 3600)")
         return (200, spoilAck(try broker.sign("tl.park-ack/v4", ack)))
     }
 
@@ -88,7 +96,7 @@ private final class Rig {
     }
 
     func run(_ arguments: [String]) throws -> [String: Any] {
-        let line = try CLI.run(arguments, context)
+        let line = try CLI.run(arguments, Context(now: { [clock] in clock }, session: session))
         return try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
     }
 
@@ -103,7 +111,7 @@ private final class Rig {
         return try run(
             arguments + [
                 "--broker-url", "http://127.0.0.1:18443", "--relay-token-file", path("relay"), "--out-dir", path(out), "--tenant-id", tenant(),
-                "--job-id", "job-1", "--worker-image", workerImage, "--weights-hash", weights,
+                "--job-id", jobID, "--worker-image", workerImage, "--weights-hash", weights,
             ])
     }
 
@@ -136,6 +144,11 @@ private final class Rig {
     func mode(_ name: String) throws -> Int {
         try FileManager.default.attributesOfItem(atPath: path(name))[.posixPermissions] as! Int
     }
+
+    func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: path(name)) }
+
+    /// Everything in the rig's folder that belongs to a collection into `folder`, also what is hidden.
+    func traces(of folder: String) throws -> [String] { try names(in: ".").filter { $0.contains(folder) } }
 
     func names(in folder: String) throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: path(folder)).sorted() }
 }
@@ -189,7 +202,7 @@ extension TCBClientTests { @Suite struct CLITests {
         _ = try rig.work(out: "out2", members: ["graph.db": [Data("two".utf8)]])
         _ = try rig.collect(out: "out2", into: "plain2")
         #expect(throws: TLCoreError.trust) { try rig.collect(results: "results1", into: "plain3") }
-        #expect(try rig.names(in: "plain3").isEmpty)
+        #expect(try rig.traces(of: "plain3").isEmpty)
     }
 
     @Test func aDamagedOrRevokedResultLeavesNoFile() throws {
@@ -200,15 +213,87 @@ extension TCBClientTests { @Suite struct CLITests {
         let good = try Data(contentsOf: member)
         try (good.dropLast() + [good.last! ^ 1]).write(to: member)
         #expect(throws: TLCoreError.crypto) { try rig.collect() }
-        #expect(try rig.names(in: "plain").isEmpty)
+        #expect(try rig.traces(of: "plain").isEmpty)
+        // A folder that was there stays, and stays empty.
+        try FileManager.default.createDirectory(at: rig.file("plain"), withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try FileManager.default.removeItem(at: member)
         #expect(throws: CLIError("member_missing")) { try rig.collect() }
-        #expect(try rig.names(in: "plain").isEmpty)
+        #expect(try rig.traces(of: "plain") == ["plain"] && rig.names(in: "plain").isEmpty)
         try good.write(to: member)
         #expect(throws: TLCoreError.revoked) { try rig.collect(more: ["--revoked-image", workerImage]) }
         // A revocation once seen is never forgotten.
         #expect(throws: TLCoreError.revoked) { try rig.collect() }
         #expect(!FileManager.default.fileExists(atPath: rig.path("plain/graph.db")))
+    }
+
+    /// #523, A-01: a failure after the chain had moved on left some files, and the next try refused to go on.
+    @Test func aResultIsPublishedWholeOrNotAtAllAndCanBeCollectedAgain() throws {
+        let rig = try Rig()
+        _ = try rig.park([Data("in".utf8)])
+        _ = try rig.work(members: ["answers.bin": [Data("a".utf8)], "graph.db": [Data("graph".utf8)]])
+        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try FileManager.default.createDirectory(at: rig.file("plain"), withIntermediateDirectories: false, attributes: attributes)
+        // An empty folder that cannot be replaced: everything goes well up to the very last step.
+        #expect(chflags(rig.path("plain"), UInt32(UF_IMMUTABLE)) == 0)
+        defer { chflags(rig.path("plain"), 0) }
+        #expect(throws: CLIError("file_not_replaced")) { try rig.collect() }
+        #expect(try rig.traces(of: "plain") == ["plain"] && rig.names(in: "plain").isEmpty)
+        #expect(chflags(rig.path("plain"), 0) == 0)
+        let tenant = try rig.tenant()
+        let state = try MonotonicSeqStoreV3(directory: rig.file("keys/locks"), secrets: FolderStore(folder: rig.file("keys")))
+        #expect(try state.state(for: tenant).chain.lastSeq == 1, "the result was recorded before the last step failed")
+
+        // What a run that was killed left behind goes, and what one still at work uses stays.
+        let (dead, live) = (rig.file(".plain.staging-dead"), try StagingFolder(for: rig.file("plain")))
+        try FileManager.default.createDirectory(at: dead, withIntermediateDirectories: false, attributes: attributes)
+        try Data(secret.utf8).write(to: dead.appendingPathComponent("graph.db"))
+        #expect(try rig.collect()["verified"] as? Bool == true)
+        #expect(try rig.names(in: "plain") == ["answers.bin", "graph.db"])
+        #expect(try Data(contentsOf: rig.file("plain/graph.db")) == Data("graph".utf8))
+        #expect(try rig.traces(of: "plain") == [live.url.lastPathComponent, "plain"])
+
+        // Nothing is added to a folder with other files, and the result can still be had elsewhere.
+        try FileManager.default.createDirectory(at: rig.file("full"), withIntermediateDirectories: false, attributes: attributes)
+        try Data().write(to: rig.file("full/other"))
+        #expect(throws: CLIError("file_exists")) { try rig.collect(into: "full") }
+        #expect(try rig.names(in: "full") == ["other"])
+        #expect(try rig.collect(into: "again")["verified"] as? Bool == true)
+        #expect(throws: CLIError("file_exists")) { try live.publish() }
+    }
+
+    /// #523, CARB-07: the floor is lost between the park and the collection.
+    @Test func nothingIsCollectedForATenantThatLostItsFloor() throws {
+        let rig = try Rig()
+        _ = try rig.park([Data("in".utf8)])
+        _ = try rig.work(members: ["graph.db": [Data("graph".utf8)]])
+        let item = rig.file("keys/threadline.tee.state-v3.\(try rig.tenant())")
+        let stored = try Data(contentsOf: item)
+        try FileManager.default.removeItem(at: item)
+        for _ in 0..<2 {  // trying again does not store a floor either
+            #expect(throws: MonotonicSeqV3Error.missingFloor) { try rig.collect() }
+            #expect(!FileManager.default.fileExists(atPath: item.path))
+        }
+        #expect(try rig.traces(of: "plain").isEmpty)
+        // Whoever says what is revoked can go on.
+        #expect(throws: TLCoreError.revoked) { try rig.collect(more: ["--revoked-image", workerImage]) }
+        try stored.write(to: item)
+        #expect(try rig.collect(more: ["--revoked-image", digest("ee")])["verified"] as? Bool == true)
+    }
+
+    /// #523, CARB-05: `collect` takes the policy the job was parked under, not a newer one.
+    @Test func aJobIsNotCollectedUnderAnotherPolicy() throws {
+        let rig = try Rig()
+        _ = try rig.park([Data("in".utf8)])
+        _ = try rig.work(members: ["graph.db": [Data("graph".utf8)]])
+        let old = (policy: try Data(contentsOf: rig.file("policy")), proof: try Data(contentsOf: rig.file("policy.rekor")))
+        let other = try rig.world.documents(policy: rig.world.policy(version: 6))
+        try other.policy.write(to: rig.file("policy"))
+        try other.policyRekor.write(to: rig.file("policy.rekor"))
+        #expect(throws: TLCoreError.trust) { try rig.collect() }
+        #expect(try rig.traces(of: "plain").isEmpty)
+        try old.policy.write(to: rig.file("policy"))
+        try old.proof.write(to: rig.file("policy.rekor"))
+        #expect(try rig.collect()["verified"] as? Bool == true)
     }
 
     @Test func nothingIsParkedUnlessBrokerAndAnswerAreVerified() throws {
@@ -224,7 +309,13 @@ extension TCBClientTests { @Suite struct CLITests {
         let signed = try rig.broker.sign("tl.park-ack/v4", other)
         rig.spoilAck = { _ in signed }
         #expect(throws: ack) { try rig.park(input, out: "c") }
-        for out in ["a", "b", "c"] { #expect(!FileManager.default.fileExists(atPath: rig.path("\(out)/park_state.json"))) }
+        for out in ["a", "b", "c"] {
+            #expect(!rig.exists("\(out)/park_state.json") && rig.exists("\(out)/park_state.json.pending"))
+        }
+        // The broker may hold the first one after all. Asked again, it says so.
+        rig.spoilAck = { $0 }
+        #expect(try rig.park(input, out: "a")["parked"] as? Bool == true)
+        #expect(try rig.names(in: "a") == ["inputs", "park_state.json"])
 
         #expect(throws: TLCoreError.revoked) { try rig.park(input, out: "d", more: ["--revoked-image", brokerImage]) }
         try Data("wrong".utf8).write(to: rig.file("relay"))
@@ -233,6 +324,107 @@ extension TCBClientTests { @Suite struct CLITests {
         #expect(throws: TLCoreError.trust) { try rig.park(input, out: "f") }
         // It stops before it reads an input.
         #expect(!FileManager.default.fileExists(atPath: rig.path("f")))
+    }
+
+    /// #523, A-02: the broker holds the keys, but its answer never came or could not be stored.
+    @Test func aParkWhoseAnswerWasLostIsFinishedByTheSameCommand() throws {
+        let rig = try Rig()
+        let input = [Data("in".utf8), Data("more".utf8)]
+        var recorded: PendingPark?
+        rig.onPark = {
+            recorded = try JSONDecoder().decode(PendingPark.self, from: Data(contentsOf: rig.file("out/park_state.json.pending")))
+            throw FixtureError("the line goes dead")
+        }
+        #expect(throws: CLIError("broker_unreachable")) { try rig.park(input) }
+        let sent = rig.parkBody
+        #expect(recorded?.parkRequest == sent && !sent.isEmpty, "the record is on the disk before the request goes out")
+        #expect(try rig.names(in: "out") == ["inputs", "park_state.json.pending"] && rig.mode("out/park_state.json.pending") == 0o600)
+        let bundles = try rig.names(in: "out/inputs").map { try Data(contentsOf: rig.file("out/inputs/\($0)")) }
+
+        // The record is for one job. Nothing else is sent in its place, and it stays.
+        rig.onPark = {}
+        rig.asked = 0
+        let another = CLIError("pending_park_of_another_job")
+        rig.jobID = "job-2"
+        #expect(throws: another) { try rig.park(input) }
+        rig.jobID = "job-1"
+        #expect(throws: another) { try rig.park([input[0]]) }
+        let manifest = rig.file("out/inputs/manifest.bin")
+        let good = try Data(contentsOf: manifest)
+        try (good + [0]).write(to: manifest)
+        #expect(throws: another) { try rig.park(input) }
+        try good.write(to: manifest)
+        rig.clock = now + 3600
+        #expect(throws: CLIError("pending_park_expired")) { try rig.park(input) }
+        rig.clock = now + 60
+        #expect(rig.asked == 0)
+        #expect(try rig.names(in: "out") == ["inputs", "park_state.json.pending"])
+
+        // The very same request again, with no new nonce and nothing sealed anew.
+        let parked = try rig.park(input)
+        #expect(rig.asked == 1 && rig.parkBody == sent)
+        #expect(parked["bundles"] as? [String] == ["upload-000", "upload-001"] && parked["sealed_bytes"] as? Int == 6 + 2 * 16)
+        #expect(parked["grant_digest"] as? String == recorded?.job.grantDigest)
+        #expect(try rig.names(in: "out") == ["inputs", "park_state.json"])
+        #expect(try rig.names(in: "out/inputs").map { try Data(contentsOf: rig.file("out/inputs/\($0)")) } == bundles)
+        let state = try JSONDecoder().decode(TLParkedJob.self, from: Data(contentsOf: rig.file("out/park_state.json")))
+        #expect(state == recorded?.job)
+        #expect(try rig.work(members: ["graph.db": [Data("graph".utf8)]]) == ["upload-000": input[0], "upload-001": input[1]])
+        #expect(try rig.collect()["verified"] as? Bool == true)
+    }
+
+    @Test func aPendingParkIsNotSentOnceItsImageIsRevoked() throws {
+        let rig = try Rig()
+        rig.onPark = { throw FixtureError("the line goes dead") }
+        for (out, revoked) in [("a", ["--revoked-image", brokerImage]), ("b", ["--revoked-weights", String(weights.dropFirst(7))])] {
+            #expect(throws: CLIError("broker_unreachable")) { try rig.park([Data("in".utf8)], out: out) }
+            rig.asked = 0
+            #expect(throws: TLCoreError.revoked) { try rig.park([Data("in".utf8)], out: out, more: revoked) }
+            #expect(rig.asked == 0)
+            try FileManager.default.removeItem(at: rig.file("keys"))  // a new tenant, with nothing revoked
+        }
+    }
+
+    /// #523, A-02: what would stop it after the broker has the keys stops it before anything is sealed.
+    @Test func aFolderWithAnotherJobInItIsRefusedBeforeTheBrokerIsAsked() throws {
+        let rig = try Rig()
+        _ = try rig.park([Data("in".utf8)])
+        let state = try Data(contentsOf: rig.file("out/park_state.json"))
+        rig.asked = 0
+        #expect(throws: CLIError("file_exists")) { try rig.park([Data("other".utf8)]) }
+        // Sealed files of a run that ended before its request.
+        try FileManager.default.moveItem(at: rig.file("out/park_state.json"), to: rig.file("kept"))
+        #expect(throws: CLIError("file_exists")) { try rig.park([Data("other".utf8)]) }
+        // A record that cannot be read is not replaced: it may stand for a job that the broker holds.
+        try state.dropLast().write(to: rig.file("out/park_state.json.pending"))
+        #expect(throws: CLIError("park_state_invalid")) { try rig.park([Data("in".utf8)]) }
+        #expect(try rig.asked == 0 && Data(contentsOf: rig.file("out/park_state.json.pending")) == state.dropLast())
+        #expect(try rig.names(in: "out/inputs") == ["manifest.bin", "upload-000.bin"])
+    }
+
+    /// #523, A-04 and A-05.
+    @Test func aLifetimeOrJobIDThatNoGrantCanHaveIsRefusedBeforeAnythingIsSealed() throws {
+        let rig = try Rig()
+        let usage = CLIError("usage")
+        for seconds in ["59", "86401", "-1", "\(Int64.max)", "9223372036854775808", "1.5", "an hour", " 60"] {
+            #expect(throws: usage, "\(seconds)") { try rig.park([Data()], more: ["--grant-seconds", seconds]) }
+        }
+        rig.clock = .max - 3599
+        #expect(throws: usage) { try rig.park([Data()]) }  // an hour from then does not exist
+        rig.clock = now
+        for id in [String(repeating: "j", count: 123), String(repeating: "é", count: 62)] {
+            rig.jobID = id
+            #expect(throws: usage) { try rig.park([Data()]) }
+        }
+        #expect(rig.asked == 0 && !rig.exists("out"))
+
+        rig.jobID = String(repeating: "j", count: 122)
+        #expect(try rig.park([Data()], more: ["--grant-seconds", "3600"])["job_id"] as? String == rig.jobID)
+        rig.jobID = "job-1"
+        // The bounds themselves pass: the short one parks, and only the signed policy refuses the long one.
+        rig.onPark = { throw FixtureError("stop here") }
+        #expect(throws: CLIError("broker_unreachable")) { try rig.park([Data()], out: "short", more: ["--grant-seconds", "60"]) }
+        #expect(throws: TLCoreError.crypto) { try rig.park([Data()], out: "long", more: ["--grant-seconds", "86400"]) }
     }
 
     /// A tenant whose state was lost still has the older app's chain, but nobody knows what it had revoked.

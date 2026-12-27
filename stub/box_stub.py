@@ -158,12 +158,13 @@ def run_closed_job(entry: object, cfg: dict) -> None:
 
     The closed code expects a batch folder that holds one folder per job, and leaves its files somewhere under `work`. The kernel's job
     folder is that one folder, so its parent stands in for the batch and its name for the job id. The kernel collects only from `out`.
+    The box never mounts model weights, so `weights_dir` is optional/ignored in `cfg` and passed as `/nonexistent/weights`.
     """
     job_dir = Path(cfg["job_dir"])
     item = {**json.loads((job_dir / "in" / "job.json").read_bytes()), "job_id": job_dir.name}
     made = entry.run_boxed_job(  # type: ignore[attr-defined]
         batch_root=job_dir.parent, item=item, model_link_fd=cfg["model_fd"], proxy_auth_token="", per_job_workers=cfg["per_job_workers"],
-        runtime_manifest=Path(cfg["runtime_manifest"]), weights_dir=Path(cfg["weights_dir"]), adapters=frozenset(),
+        runtime_manifest=Path(cfg["runtime_manifest"]), weights_dir=Path("/nonexistent/weights"), adapters=frozenset(),
     )
     results = {name: Path(made) / name for name in _RESULTS}
     for name, path in {**results, "box_telemetry.json": job_dir / "work" / _STAGE_TELEMETRY}.items():

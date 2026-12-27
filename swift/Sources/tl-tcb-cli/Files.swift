@@ -29,10 +29,70 @@ func newFile(_ file: URL) throws -> FileHandle {
     return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 }
 
+/// The file is on the disk when this returns.
 func write(_ data: Data, to file: URL) throws {
     let handle = try newFile(file)
     try handle.write(contentsOf: data)
+    try handle.synchronize()
     try handle.close()
+}
+
+/// Moves a file, or a folder onto an empty one, in one step.
+func move(_ old: URL, to new: URL) throws {
+    guard rename(old.path, new.path) == 0 else { throw CLIError(errno == ENOTEMPTY ? "file_exists" : "file_not_replaced") }
+}
+
+func names(in folder: URL) throws -> [String] {
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { throw CLIError("folder_unreadable") }
+    return names
+}
+
+/// A new private folder next to the one it is made for, so on the same disk, that takes its place once it is complete.
+/// It is locked as long as its process lives, which tells one in use from one that a crash left behind.
+final class StagingFolder {
+    let url: URL
+    private let target: URL
+    private let lock: Int32
+
+    init(for target: URL) throws {
+        self.target = target
+        let (parent, prefix) = (target.deletingLastPathComponent(), ".\(target.lastPathComponent).staging-")
+        // What a crash left here may be plain text, so it does not wait for anybody to find it.
+        for name in (try? names(in: parent)) ?? [] where name.hasPrefix(prefix) {
+            let old = parent.appendingPathComponent(name)
+            guard let lock = Self.lock(old) else { continue }
+            try? FileManager.default.removeItem(at: old)
+            close(lock)
+        }
+        url = parent.appendingPathComponent(prefix + UUID().uuidString)
+        guard mkdir(url.path, 0o700) == 0 else { throw CLIError("folder_not_created") }
+        guard let lock = Self.lock(url) else {
+            rmdir(url.path)
+            throw CLIError("folder_not_private")
+        }
+        self.lock = lock
+    }
+
+    /// Nil unless it is a real folder of this user's that no process holds.
+    private static func lock(_ folder: URL) -> Int32? {
+        let descriptor = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        var info = stat()
+        if fstat(descriptor, &info) == 0, info.st_uid == getuid(), flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return descriptor }
+        close(descriptor)
+        return nil
+    }
+
+    func publish() throws {
+        fsync(lock)
+        try move(url, to: target)
+    }
+
+    /// After `publish` there is nothing left under the old name.
+    deinit {
+        try? FileManager.default.removeItem(at: url)
+        close(lock)
+    }
 }
 
 /// The next `count` bytes, or fewer at the end of the file.

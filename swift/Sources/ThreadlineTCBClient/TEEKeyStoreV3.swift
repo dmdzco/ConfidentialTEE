@@ -197,7 +197,7 @@ public struct DataProtectionKeychain: TEESecretStore {
     /// Anything but bytes is an error: `nil` would read as "there is no item".
     static func bytes(_ item: CFTypeRef?) throws -> SecretBytes {
         guard let item, CFGetTypeID(item) == CFDataGetTypeID() else { throw TEEKeyStoreV3Error.unexpectedItem }
-        return SecretBytes(copyingCFData: unsafeDowncast(item, to: CFData.self))
+        return try SecretBytes(copyingCFData: unsafeDowncast(item, to: CFData.self))
     }
 
     public func create(account: String, item: SecretBytes) throws -> SecretBytes {
@@ -244,7 +244,7 @@ public struct SecureEnclaveWrapper: TEEKeyWrapper {
         guard !keys.isEmpty else { throw TEEKeyStoreV3Error.wrappingKeyMissing }
         for key in keys {
             if let secret = SecKeyCreateDecryptedData(key, algorithm, wrapped as CFData, nil) {
-                return SecretBytes(copyingCFData: secret)
+                return try SecretBytes(copyingCFData: secret)
             }
         }
         throw TEEKeyStoreV3Error.secureEnclave

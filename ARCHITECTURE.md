@@ -118,8 +118,9 @@ A genuine token for anything else does not fit.
 ### Key release
 
 The broker verifies the token first. Under one lock it then checks that this `instance_id` is unused and that the
-client's grant allows this image and these weights, and marks the VM as burnt. A burnt VM gets no other job for 48 hours,
-and the kernel ends after one job anyway. A grant can allow a replacement VM, at most three in all.
+client's grant allows this image and these weights, and marks the VM as burnt. A burnt VM gets no other job for the
+lifetime of that broker boot (up to a 65,536-VM table cap that fails closed), and the kernel ends after one job anyway.
+A grant can allow a replacement VM, at most three in all.
 
 ### Files
 

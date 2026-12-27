@@ -11,7 +11,7 @@ use tl_tee_core::attest::{
     verify_cs_pki_jwt, AttestationExpectation, AttestationRole, TimeCheck, MAX_CLOCK_SKEW_SECS,
 };
 use tl_tee_core::crypto::{
-    ed25519_from_seed, ed25519_sign, ed25519_verify, hpke_seal, sha256_hex, HpkeKey,
+    ct_eq, ed25519_from_seed, ed25519_sign, ed25519_verify, hpke_seal, sha256_hex, HpkeKey,
 };
 use tl_tee_core::stream::check_key_commitment;
 use tl_tee_core::trust::{VerifiedTrustBundle, VerifiedWorkerPolicy};
@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 const CLIENT: Domain = Domain("client");
 const CHAIN: Domain = Domain("chain");
 const ARGUMENT: Domain = Domain("argument");
+const TRUST: Domain = Domain("trust");
 
 /// The newest result a client accepted for a tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +198,8 @@ pub struct ParkedJob {
     pub broker_sign_pub: [u8; 32],
     /// The image that the broker's verified token named when the grant was sealed to it.
     pub broker_image_digest: String,
+    /// The hash of the worker policy that the grant was sealed under. A result is judged by that one.
+    pub approved_worker_policy_sha256: String,
     pub binding: JobBinding,
     pub grant_digest: String,
     pub grant_not_after: i64,
@@ -211,6 +214,8 @@ impl Fields for ParkedJob {
         self.broker_sign_pub.fields(c)?;
         self.broker_image_digest.fields(c)?;
         validate_sha256_digest(&self.broker_image_digest)?;
+        self.approved_worker_policy_sha256.fields(c)?;
+        validate_hex64(&self.approved_worker_policy_sha256)?;
         self.binding.fields(c)?;
         self.grant_digest.fields(c)?;
         self.grant_not_after.fields(c)?;
@@ -253,6 +258,11 @@ pub fn verify_result(
     docs: &ResultDocs,
     client_sk: &[u8; 32],
 ) -> CoreResult<VerifiedResult> {
+    // The relay hands the documents over again, and several signed policies can be valid at once. With
+    // another one it could loosen what the worker must prove, such as its zone or firmware.
+    let policy = &trust.worker_policy.workload.sha256_hex;
+    let same_policy = ct_eq(policy, &job.approved_worker_policy_sha256);
+    TRUST.check(same_policy, "not the policy of the grant")?;
     let receipt = ReleaseReceiptV4::decode_and_verify(&docs.receipt, &job.broker_sign_pub)?;
     // Whose receipt it is comes first: the relay could swap in another job's revoked one, and the
     // client would report a revocation that never touched this job.

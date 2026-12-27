@@ -29,11 +29,16 @@ public final class SecretBytes: ContiguousBytes, @unchecked Sendable {
     /// Copies the bytes of a Core Foundation object straight from where they are, so no `Data` in between
     /// keeps some. `CFData` is where this package's reach ends: it is immutable, so writing to its bytes is
     /// not allowed, and Security or Core Foundation may share them. That one copy stays until the system
-    /// frees it. Callers let go of theirs at once.
-    convenience init(copyingCFData data: CFData) {
-        let count = CFDataGetLength(data)
-        self.init(zeroed: count)
-        guard count > 0, let bytes = CFDataGetBytePtr(data) else { return }
+    /// frees it. Callers let go of theirs at once, so it is kept alive until the copy is done.
+    convenience init(copyingCFData data: CFData) throws {
+        self.init(zeroed: CFDataGetLength(data))
+        try withExtendedLifetime(data) { try fill(from: CFDataGetBytePtr(data)) }
+    }
+
+    /// Bytes that are announced but not there are an error: zeros would pass for a key.
+    func fill(from bytes: UnsafePointer<UInt8>?) throws {
+        guard count > 0 else { return }
+        guard let bytes else { throw TEEKeyStoreV3Error.unexpectedItem }
         buffer.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: count))
     }
 

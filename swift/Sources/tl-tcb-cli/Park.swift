@@ -1,4 +1,5 @@
 // Park.swift — seals a job's input and keys, and parks them with a broker that proved itself.
+import CryptoKit
 import Foundation
 import ThreadlineTCBClient
 
@@ -12,8 +13,13 @@ let parkFlags = [
 
 /// What `collect` needs of a parked job, as a file. It holds no secret.
 let parkStateName = "park_state.json"
+/// The same before the broker has confirmed the job. From then on the broker may hold the keys, whatever becomes of its answer.
+let pendingParkName = parkStateName + ".pending"
+/// The longest id that Rust takes.
+private let maxIDBytes = 128
 /// As many as one frame of the kernel's control channel can carry, and fewer than need a fourth digit.
 private let maxInputs = 128
+private let manifestName = "manifest.bin"
 
 extension Options {
     func bridge() throws -> TLCoreBridge {
@@ -36,6 +42,34 @@ extension Options {
         guard floor != state.floor || state.chain.lastSeq == 0 else { return floor }
         return try keys.state.raiseFloor(tenantID: keys.tenantID, to: floor).floor
     }
+
+    /// As above, but a tenant with a parked job and no floor lost it, results or not: `park` always stores one.
+    func floorForCollect(_ keys: TestKeys) throws -> TLTrustFloor {
+        if !all("--revoked-image").isEmpty || !all("--revoked-weights").isEmpty { _ = try floor(keys) }
+        return try keys.state.floorForCollect(tenantID: keys.tenantID)
+    }
+}
+
+/// A sealed job on its way to the broker. As JSON it is the job itself with one more field, which `collect` does not
+/// read, so the file becomes `park_state.json` by its name alone.
+struct PendingPark: Codable {
+    let job: TLParkedJob
+    let parkRequest: Data
+
+    private enum Key: CodingKey { case parkRequest }
+
+    init(_ grant: TLSealedGrant) { (job, parkRequest) = (grant.job, grant.parkRequest) }
+
+    init(from decoder: any Decoder) throws {
+        job = try TLParkedJob(from: decoder)
+        parkRequest = try decoder.container(keyedBy: Key.self).decode(Data.self, forKey: .parkRequest)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        try job.encode(to: encoder)
+        var fields = encoder.container(keyedBy: Key.self)
+        try fields.encode(parkRequest, forKey: .parkRequest)
+    }
 }
 
 extension CLI {
@@ -44,20 +78,35 @@ extension CLI {
     }
 
     static func park(_ options: Options, _ context: Context) throws -> String {
+        guard let lifetime = Int64(try options.optional("--grant-seconds") ?? "3600"), (60...86_400).contains(lifetime) else {
+            throw CLIError("usage")
+        }
+        _ = try end(of: lifetime, from: context.now())
         let keys = try TestKeys(options.file("--key-dir"))
         guard try options.one("--tenant-id") == keys.tenantID else { throw CLIError("not_this_folders_tenant") }
         let inputs = options.all("--input").map { URL(fileURLWithPath: $0) }
-        let grantSeconds = try options.optional("--grant-seconds") ?? "3600"
-        guard (1...maxInputs).contains(inputs.count), let lifetime = Int64(grantSeconds), lifetime > 0 else { throw CLIError("usage") }
+        guard (1...maxInputs).contains(inputs.count) else { throw CLIError("usage") }
+        let jobID = try options.one("--job-id")
+        let grantID = "grant-\(jobID)"
+        // Rust would refuse them too, but the grant's only after everything was sealed.
+        guard jobID.utf8.count <= maxIDBytes, grantID.utf8.count <= maxIDBytes else { throw CLIError("usage") }
         let broker = try Broker(options, context.session)
-        let (bridge, jobID) = (try options.bridge(), try options.one("--job-id"))
+        let bridge = try options.bridge()
         let floor = try options.floor(keys)
-        _ = try keys.state.stateForNextJob(tenantID: keys.tenantID)
+        let before = try keys.state.stateForNextJob(tenantID: keys.tenantID)
         // Before any input is read. `sealGrant` checks the documents again, and the broker under them.
         let trust = try bridge.verifyTrustBundle(floor: floor, now: context.now())
 
         let out = try privateFolder(options.file("--out-dir"))
-        let sealed = try privateFolder(out.appendingPathComponent("inputs"))
+        // What could stop it at the end, or replace another job's files, stops it now.
+        guard !exists(out.appendingPathComponent(parkStateName)) else { throw CLIError("file_exists") }
+        let (sealed, pending) = (try privateFolder(out.appendingPathComponent("inputs")), out.appendingPathComponent(pendingParkName))
+        if exists(pending) {
+            guard let park = try? JSONDecoder().decode(PendingPark.self, from: read(pending)) else { throw CLIError("park_state_invalid") }
+            try check(park, options, trust, before.chain, floor, sealed, inputs.count, now: context.now())
+            return try finish(park, broker, trust, in: out)
+        }
+        guard try names(in: sealed).isEmpty else { throw CLIError("file_exists") }
         var (metas, bundleKeys) = ([String: TLMemberMeta](), [String: SecretBytes]())
         for (index, input) in inputs.enumerated() {
             let name = String(format: "upload-%03d", index)
@@ -65,30 +114,69 @@ extension CLI {
             (metas[name], bundleKeys[name]) = (bundle.meta, bundle.memberKey)
         }
         let (manifest, manifestSHA256) = try TLSealedBundle.inputManifest(metas)
-        try write(manifest, to: sealed.appendingPathComponent("manifest.bin"))
+        try write(manifest, to: sealed.appendingPathComponent(manifestName))
 
         let chain = try keys.state.stateForNextJob(tenantID: keys.tenantID).chain
         let nonce = try TLCoreBridge.beginNonce(now: context.now())
         let evidence = try broker.ask("GET", "attest?nonce=\(nonce.nonceHex)")
         let now = context.now()
         let terms = TLJobTerms(
-            jobID: jobID, grantID: "grant-\(jobID)", tenantID: keys.tenantID, seq: chain.lastSeq + 1,
+            jobID: jobID, grantID: grantID, tenantID: keys.tenantID, seq: chain.lastSeq + 1,
             prevManifestHash: chain.lastManifestHash, inputManifestSha256: manifestSHA256,
             allowedImageDigests: [try options.one("--worker-image")], allowedWeightsHashes: [try options.one("--weights-hash")],
-            notAfter: now + lifetime)
+            notAfter: try end(of: lifetime, from: now))
         let grant = try bridge.sealGrant(
             terms, inputManifest: manifest, to: evidence, nonce: nonce, tenantSeed: keys.tenantSeed, bundleKeys: bundleKeys,
             clientExportPublicKey: keys.client.publicKey, floor: floor, now: now)
-        let ack = try broker.ask("POST", "park", grant.parkRequest)
-        // The broker that proved itself says, under its signature, that it holds exactly this grant.
-        do { try TLCoreBridge.verifyParkAck(ack, for: grant.job) } catch { throw CLIError("park_ack_not_verified") }
+        let park = PendingPark(grant)
+        try write(JSONEncoder().encode(park), to: pending)
+        return try finish(park, broker, trust, in: out)
+    }
 
-        try write(JSONEncoder().encode(grant.job), to: out.appendingPathComponent(parkStateName))
+    /// Sends the request. Sending the same one again is harmless: the broker gives the same answer.
+    private static func finish(_ park: PendingPark, _ broker: Broker, _ trust: TLVerifiedTrust, in out: URL) throws -> String {
+        let ack = try broker.ask("POST", "park", park.parkRequest)
+        // The broker that proved itself says, under its signature, that it holds exactly this grant.
+        do { try TLCoreBridge.verifyParkAck(ack, for: park.job) } catch { throw CLIError("park_ack_not_verified") }
+        try move(out.appendingPathComponent(pendingParkName), to: out.appendingPathComponent(parkStateName))
+
+        let sealed = out.appendingPathComponent("inputs")
+        let bundles = try names(in: sealed).filter { $0 != manifestName }.sorted()
+        let sizes = try bundles.map { try FileManager.default.attributesOfItem(atPath: sealed.appendingPathComponent($0).path)[.size] as? Int ?? 0 }
+        let terms = park.job.terms
         return try line([
-            "parked": true, "job_id": jobID, "seq": terms.seq, "not_after": terms.notAfter, "bundles": metas.keys.sorted(),
-            "sealed_bytes": metas.values.reduce(0) { $0 + $1.totalCiphertextBytes }, "policy_version": trust.policyVersion,
-            "broker_release_version": trust.brokerReleaseVersion, "grant_digest": grant.job.grantDigest,
+            "parked": true, "job_id": terms.jobID, "seq": terms.seq, "not_after": terms.notAfter,
+            "bundles": bundles.map { String($0.dropLast(".bin".count)) }, "sealed_bytes": sizes.reduce(0, +),
+            "policy_version": trust.policyVersion, "broker_release_version": trust.brokerReleaseVersion,
+            "grant_digest": park.job.grantDigest,
         ])
+    }
+
+    /// Whether a job that was sealed earlier is the one asked for now, and may still go out. Its keys went into the
+    /// request, so another job needs another folder.
+    private static func check(
+        _ park: PendingPark, _ options: Options, _ trust: TLVerifiedTrust, _ chain: TLChainState, _ floor: TLTrustFloor,
+        _ sealed: URL, _ inputs: Int, now: Int64
+    ) throws {
+        let (job, terms) = (park.job, park.job.terms)
+        let manifest = try read(sealed.appendingPathComponent(manifestName))
+        let isSame = try terms.jobID == options.one("--job-id") && terms.tenantID == options.one("--tenant-id")
+            && terms.allowedImageDigests == [options.one("--worker-image")] && terms.allowedWeightsHashes == [options.one("--weights-hash")]
+            && terms.seq == chain.lastSeq + 1 && terms.prevManifestHash == chain.lastManifestHash
+            && job.approvedWorkerPolicySha256 == trust.policySha256 && terms.inputManifestSha256 == hex(SHA256.hash(data: manifest))
+            && names(in: sealed).count == inputs + 1
+        guard isSame else { throw CLIError("pending_park_of_another_job") }
+        guard now < terms.notAfter else { throw CLIError("pending_park_expired") }
+        let bare = { (digest: String) in digest.hasPrefix("sha256:") ? String(digest.dropFirst(7)) : digest }
+        guard floor.revokedImageDigests.isDisjoint(with: terms.allowedImageDigests + [job.brokerImageDigest]),
+            Set(floor.revokedWeightsHashes.map(bare)).isDisjoint(with: terms.allowedWeightsHashes.map(bare))
+        else { throw TLCoreError.revoked }
+    }
+
+    private static func end(of lifetime: Int64, from now: Int64) throws -> Int64 {
+        let (end, overflow) = now.addingReportingOverflow(lifetime)
+        guard !overflow else { throw CLIError("usage") }
+        return end
     }
 
     /// Encrypts one file chunk by chunk. Nothing looks at what is in it.
@@ -103,6 +191,7 @@ extension CLI {
             isFinal = chunk.count < tlChunkBytes
             try target.write(contentsOf: sealer.sealChunk(chunk, isFinal: isFinal))
         }
+        try target.synchronize()
         try target.close()
         return try sealer.finish()
     }

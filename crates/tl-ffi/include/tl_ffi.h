@@ -58,10 +58,10 @@ extern "C" {
  * terms, map 32 bundle_keys, 32 client_export_pubkey, list text allowed_images,
  * list text allowed_weights, int not_after, int max_instances
  *   -> bytes park_request, text grant_digest, text broker_boot_id, 32 broker_sign_pub,
- *      text broker_image_digest.
+ *      text broker_image_digest, text approved_worker_policy_sha256.
  * park_request is the whole body of the broker's /park. The broker's boot id and image come from its
- * verified evidence, never from the caller; keep both for the calls below. Each allowed list holds
- * at most 64 entries.
+ * verified evidence, and the policy hash from the verified trust documents, never from the caller; keep
+ * all three for the calls below. Each allowed list holds at most 64 entries.
  *
  * Two outcomes spend the nonce: a sealed grant, and a broker whose evidence does not verify
  * (usually TL_ERR_ATTEST; TL_ERR_CRYPTO for a malformed or wrongly signed challenge). These leave it
@@ -76,12 +76,14 @@ extern "C" {
  * TL_ERR_CRYPTO therefore does not say whether the nonce is spent. If it is, the next attempt gets
  * TL_ERR_NONCE. */
 #define TL_OP_SEAL_GRANT 3u
-/* trust, revoked, 32 broker_sign_pub, text broker_image_digest, job, text grant_digest, int grant_not_after,
- * list text allowed_images, list text allowed_weights, int park_time, int collect_time,
- * bytes receipt, text worker_jwt, bytes manifest, bytes wrapped_keys, 32 client_export_secret
+/* trust, revoked, 32 broker_sign_pub, text broker_image_digest, text approved_worker_policy_sha256, job,
+ * text grant_digest, int grant_not_after, list text allowed_images, list text allowed_weights,
+ * int park_time, int collect_time, bytes receipt, text worker_jwt, bytes manifest, bytes wrapped_keys,
+ * 32 client_export_secret
  *   -> list of five texts: manifest_sha256, image_digest, weights_hash, runtime_manifest_hash,
  *      instance_id; map of members: meta, 32 key.
- * Trust is checked as of park_time, revocations as of today. TL_ERR_REVOKED means that the worker's
+ * Trust is checked as of park_time, revocations as of today. The policy in trust must be the very one that
+ * the grant was sealed under: any other is TL_ERR_TRUST, however well signed and new. TL_ERR_REVOKED means that the worker's
  * image or weights, or the image of the broker that held the keys, is revoked. It is only ever about
  * this job: a receipt for another one is TL_ERR_CRYPTO. */
 #define TL_OP_VERIFY_RESULT 4u

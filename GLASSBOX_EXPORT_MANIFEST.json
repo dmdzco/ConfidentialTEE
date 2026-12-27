@@ -10,7 +10,7 @@
       "left_out": [],
       "path": "orchestrator/test_orchestrator.py",
       "reason": "the test reads synthetic pins instead of an operator's own",
-      "sha256_in_commit": "2e7fcf0fb4fa568cba4743d1c5ce41eb232a47df728512fc35f9bf00571b4428"
+      "sha256_in_commit": "c13db1d00a96c157b1e0208e1d2263557b99f7d5233050696907dc5fd55482ca"
     },
     {
       "left_out": [
@@ -22,29 +22,35 @@
       ],
       "path": "stub/test_box_stub.py",
       "reason": "tests that compare with code outside this repository are left out",
-      "sha256_in_commit": "3135d842ad595384933027ccc11b8005e4cc41904d1b56cdc9be6ab07781ad5a"
+      "sha256_in_commit": "75b13b3a5e4a895839ce5185f2170fe2da41e552cc5a3794c4437aa50349a72a"
     },
     {
       "left_out": [],
       "path": "swift/README.md",
       "reason": "paths and references that exist only in the private repository",
-      "sha256_in_commit": "2ae4156eb21995c800e30adbb2ec16ec6dfc62b9ce4466f18472fb78e5916926"
+      "sha256_in_commit": "62eb292a03f913b5c0f05fb8500d143bf9002b7e8b36dc7c8b1e64aad95bfe13"
     },
     {
       "left_out": [],
       "path": "fuzz/README.md",
       "reason": "paths and references that exist only in the private repository",
       "sha256_in_commit": "d818b5ee36cfff7f6ff4bbf1985cca05d43f89b6b2afae7fca2e0f8c3923f221"
+    },
+    {
+      "left_out": [],
+      "path": "Dockerfile.kernel",
+      "reason": "build-time check lists only the public closed_box package name, not an operator's private package names",
+      "sha256_in_commit": "d56e53155fb12c10c82e54304683df3bd455871e47b2abc71a9498e0d0b57023"
     }
   ],
-  "commit": "eae06cf06588eeccfabfa48f9ad1b0b6c2e35bbf",
+  "commit": "1dddc17b8f1443965737ad8d8e7c4c29bed00557",
   "docker_context": {
-    "bytes": 549213,
+    "bytes": 593780,
     "dockerfiles": {
       "Dockerfile.broker": {
-        "bytes": 523274,
+        "bytes": 567009,
         "examples_bytes": 0,
-        "files": 34,
+        "files": 35,
         "sources": [
           "Cargo.lock",
           "Cargo.toml",
@@ -72,6 +78,7 @@
           "crates/tl-key-broker/src/lib.rs",
           "crates/tl-key-broker/src/main.rs",
           "crates/tl-key-broker/src/state.rs",
+          "crates/tl-key-broker/src/uds_peer.rs",
           "crates/tl-tee-core/Cargo.toml",
           "crates/tl-tee-core/src/attest.rs",
           "crates/tl-tee-core/src/crypto.rs",
@@ -83,9 +90,9 @@
         ]
       },
       "Dockerfile.kernel": {
-        "bytes": 549213,
+        "bytes": 593780,
         "examples_bytes": 0,
-        "files": 36,
+        "files": 37,
         "sources": [
           "Cargo.lock",
           "Cargo.toml",
@@ -113,6 +120,7 @@
           "crates/tl-key-broker/src/lib.rs",
           "crates/tl-key-broker/src/main.rs",
           "crates/tl-key-broker/src/state.rs",
+          "crates/tl-key-broker/src/uds_peer.rs",
           "crates/tl-tee-core/Cargo.toml",
           "crates/tl-tee-core/src/attest.rs",
           "crates/tl-tee-core/src/crypto.rs",
@@ -127,9 +135,9 @@
       }
     },
     "examples_files": 0,
-    "files": 36
+    "files": 37
   },
-  "file_count": 126,
+  "file_count": 127,
   "files": {
     ".dockerignore": {
       "mode": "100644",
@@ -148,12 +156,12 @@
     },
     "ARCHITECTURE.md": {
       "mode": "100644",
-      "sha256": "f5365dbd58409a22a980c900848525d0a937dd6a39f0ce0dd2d9bd309d97562a",
-      "size": 8602
+      "sha256": "e2b1c2b1f209773ad46d09595ae789707083954751d7c79e6d3f039cdeb3ed0e",
+      "size": 8674
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "cb2b2458041186387d59086cc159e079330b7ebb15b67a94403d537bbbc73f36",
+      "sha256": "3ca0900ab3d5950844854ec3bc9994cf784586d0c25db42655b439b09b1f9cb0",
       "size": 3409
     },
     "Cargo.lock": {
@@ -168,13 +176,13 @@
     },
     "Dockerfile.broker": {
       "mode": "100644",
-      "sha256": "fd9d682ae1faf3784be0450916c169c8ea3ba92f99cc409df37cc252fb7f3dca",
-      "size": 3572
+      "sha256": "c63ce579b7165d304fbc15673b0f049e270dad7942718ba40e9640df7e86ded0",
+      "size": 3628
     },
     "Dockerfile.kernel": {
       "mode": "100644",
-      "sha256": "26013f9eedf946640d2efa502801c81848fd0343439ca005c30bef3fb27707e9",
-      "size": 5122
+      "sha256": "933192c37ea5e80344e6681cc0f57f2259200cc99971fecd13103c7603b33a64",
+      "size": 5763
     },
     "LICENSE": {
       "mode": "100644",
@@ -183,13 +191,13 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "294f03d68aeef4ba7e871fb17bd26b14c459a28a28bd4eb253f550686b0cbc09",
-      "size": 9746
+      "sha256": "5acbd7adaadd0fad5b83ad2832decddbcfd6f2272ed1d8587dfea90065f2f100",
+      "size": 9889
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "a30dbdbafd3dc0f46de11b5fa4c2f5d3938a113f94f50a4ccc9d87d993bad82a",
-      "size": 8641
+      "sha256": "0ced9cd1eda2c4cc8c9a1f1c3086ad3b5df93cf269b194948cdc8f7adeb117f4",
+      "size": 9342
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
       "mode": "100644",
@@ -218,33 +226,33 @@
     },
     "crates/tl-enclave-kernel/src/jail.rs": {
       "mode": "100644",
-      "sha256": "3d8142abd52bbbd322f1e297bbe62e68b9da6d0934222fb712ed163b9bd0c60e",
-      "size": 15834
+      "sha256": "479443ece0e3b5f5ab083bf638499b782cdab1405048875a504329815235a880",
+      "size": 19647
     },
     "crates/tl-enclave-kernel/src/job.rs": {
       "mode": "100644",
-      "sha256": "4dbfb492084ceed2f9a007070d4410b6eb4bda5f80ce003fc121ace730fd6b33",
-      "size": 45157
+      "sha256": "5273a3ac5098bea76b194c371330393c7b01ba64f5b905e413dda61ba1788438",
+      "size": 49918
     },
     "crates/tl-enclave-kernel/src/json_out.rs": {
       "mode": "100644",
-      "sha256": "5cfa56060caf0e9b07161771e5b105b2f86e23ccb458b7f1be0cd4fdbad7c0ef",
-      "size": 3258
+      "sha256": "40ed5a022f36db4234936d7e09005ce99349f5ed972b3a1bc28ed5d4bcea4ad6",
+      "size": 3308
     },
     "crates/tl-enclave-kernel/src/lib.rs": {
       "mode": "100644",
-      "sha256": "ebfb56eaf730f9bb786bdd6cd732f65571f15bf4487da556ec282d88d8905a10",
-      "size": 588
+      "sha256": "10e4502efbb5ba5b334084abfc0a1175b56dd00876c172d76a0040ace13afff0",
+      "size": 654
     },
     "crates/tl-enclave-kernel/src/live.rs": {
       "mode": "100644",
-      "sha256": "a2dfa363fc8283c1df9e23d1f7bfb340ed87e739a9c04954a42c879c5eb21e6a",
-      "size": 12331
+      "sha256": "f723680a35ebedc53a7f366a35731d30a53a77970ca99b98a3e0e8634bee8733",
+      "size": 14559
     },
     "crates/tl-enclave-kernel/src/main.rs": {
       "mode": "100644",
-      "sha256": "977d5d602a3ed10a47c8a98512c3d04251332e05c535bf6bdb6206b17aa8f98e",
-      "size": 10951
+      "sha256": "3d4f1c68465f3fc7334ea53fd14148d42b216d3f08e5a4eca9a118992b5b170a",
+      "size": 11200
     },
     "crates/tl-enclave-kernel/src/model_link.rs": {
       "mode": "100644",
@@ -253,18 +261,18 @@
     },
     "crates/tl-enclave-kernel/src/proxy.rs": {
       "mode": "100644",
-      "sha256": "7133b4a19a0cb11db0d68a44b02774d091dc5d7899d008048a7009235143d798",
-      "size": 29095
+      "sha256": "fd0a14b7462a1368ca24246a6505636497ebbafe1a04747a707ae23d7666d6f5",
+      "size": 31755
     },
     "crates/tl-enclave-kernel/src/sandbox.rs": {
       "mode": "100644",
-      "sha256": "ec9fc5867335c58dca873bb03b2225617720dbdb479c0cc4cf9003e49f96c6bd",
-      "size": 20160
+      "sha256": "56fadafb8435bc968a0407b820b93e2e807fceb6e3891db50f1ce81c0527cd07",
+      "size": 21251
     },
     "crates/tl-enclave-kernel/src/spawn.rs": {
       "mode": "100644",
-      "sha256": "6b3633613d8a4f5c78fe8c8c3496496811b95b46ab5612cc40b7d5df7936f065",
-      "size": 21375
+      "sha256": "f91d32b933d02ff134a935be79ba8b66b77a18b127cf5d0e16e310dd62b2529b",
+      "size": 27080
     },
     "crates/tl-enclave-kernel/tests/closed-pins.example.json": {
       "mode": "100644",
@@ -273,8 +281,8 @@
     },
     "crates/tl-enclave-kernel/tests/common/mod.rs": {
       "mode": "100644",
-      "sha256": "820facc160e4ab656851df8adf4cfbe1d1defbc08abda592e48608040cd8942d",
-      "size": 23693
+      "sha256": "bd89bbf3012d473028502b7fb5867ee007354af879fcd8e439463801d134dfaa",
+      "size": 23894
     },
     "crates/tl-enclave-kernel/tests/e2e/closed_box_entry.py": {
       "mode": "100644",
@@ -303,8 +311,8 @@
     },
     "crates/tl-enclave-kernel/tests/e2e_four_crates.rs": {
       "mode": "100644",
-      "sha256": "e40e84b91db11a0d04367e7060fbd154f1133f7ea542961a1f952abd096cb153",
-      "size": 41944
+      "sha256": "61cefca81d18de1ea4a6a3ee0a6910592379904efbc8f9ffd826146fa1327a61",
+      "size": 42782
     },
     "crates/tl-ffi/Cargo.toml": {
       "mode": "100644",
@@ -313,18 +321,18 @@
     },
     "crates/tl-ffi/include/tl_ffi.h": {
       "mode": "100644",
-      "sha256": "92dbfcd787693fb58714ab47061854cf6c17dc2fdc56858ee5a9d09a94de7e6d",
-      "size": 8978
+      "sha256": "fcc760e9965366b296150a941fd238cc87188a26eff43560f0753afd4c4418a9",
+      "size": 9246
     },
     "crates/tl-ffi/src/client_ops.rs": {
       "mode": "100644",
-      "sha256": "b56224b53a237309104ae9b6a6c0299d4ce112c111ea2cb20390e721ca2433ca",
-      "size": 13338
+      "sha256": "b48da867f4bb20d18688a076b738b0ed97d426d625cfbaa47ca3c16bde63ab5b",
+      "size": 14042
     },
     "crates/tl-ffi/src/lib.rs": {
       "mode": "100644",
-      "sha256": "0756300b0ed164ba1f9de69fe17a90bc96142e3c8528d5cb5872e29f5a0ddc26",
-      "size": 68134
+      "sha256": "83b339a9f452c5d8a7bc7cac2838c33d38e9750a0931ec5969208e86666f2072",
+      "size": 71713
     },
     "crates/tl-ffi/tests/ffi_fuzz_regression.rs": {
       "mode": "100644",
@@ -338,18 +346,18 @@
     },
     "crates/tl-key-broker/src/http.rs": {
       "mode": "100644",
-      "sha256": "d0c49330833e28e37dacdd58027c93d29a7e42e35e1085da68f90c77c4ba4a7d",
-      "size": 10404
+      "sha256": "04c9649e8b14acd0f94cb30cb914c5437546f2cb801468d3d55116e692f79966",
+      "size": 15905
     },
     "crates/tl-key-broker/src/http1.rs": {
       "mode": "100644",
-      "sha256": "2229532e194cee52fbe1518c54ba1ed30f6e99f7c9f4b80066b2af3530973e73",
-      "size": 20243
+      "sha256": "eeec405111e1870f8ecb29da1e53087b6c0463dd0b4f77b7f0e44bc57eac16ba",
+      "size": 21403
     },
     "crates/tl-key-broker/src/lib.rs": {
       "mode": "100644",
-      "sha256": "50ad38f8af6ce2c5b610530d1e25552083251af24d65877bf005e594807ad75a",
-      "size": 674
+      "sha256": "37f3a90c56ee1ba5c35021856d9045210a021253cf7a1ca00f06527d00245656",
+      "size": 670
     },
     "crates/tl-key-broker/src/main.rs": {
       "mode": "100644",
@@ -358,8 +366,13 @@
     },
     "crates/tl-key-broker/src/state.rs": {
       "mode": "100644",
-      "sha256": "00fc0ec329a24dfb68f42725c94238483cce62c04ab6931f013ff0620cd09a2d",
-      "size": 42476
+      "sha256": "ad9d832b1c4c7f8ebf65bcec2703f653be8185af82a3989e34c23fe7d581176e",
+      "size": 48762
+    },
+    "crates/tl-key-broker/src/uds_peer.rs": {
+      "mode": "100644",
+      "sha256": "00682c164ead70c768d34f6513933b45858e78d890eaa1bb465ffa82da61042a",
+      "size": 5784
     },
     "crates/tl-key-broker/tests/http1_fuzz_regression.rs": {
       "mode": "100644",
@@ -383,8 +396,8 @@
     },
     "crates/tl-tee-core/src/json.rs": {
       "mode": "100644",
-      "sha256": "8ff0f6b20dca363efc4a7cc42d80e2f8b736efb1fa8ab40132c7a9b95ce6d552",
-      "size": 14067
+      "sha256": "f2b7fdec714b83ce37ddfe7c0c5056d89808ae544ee6c19012a13d32d8b080c7",
+      "size": 14169
     },
     "crates/tl-tee-core/src/lib.rs": {
       "mode": "100644",
@@ -573,8 +586,8 @@
     },
     "fuzz/src/targets/ffi.rs": {
       "mode": "100644",
-      "sha256": "89288fee6fd7610e25ee0e58759e64fedddc2d14402f3656ee2173e52ef7b29f",
-      "size": 52010
+      "sha256": "577f7a541638a8c475a2405452b84ca1913adec0933787ad52247c71d3daa536",
+      "size": 52202
     },
     "fuzz/src/targets/http1.rs": {
       "mode": "100644",
@@ -628,13 +641,13 @@
     },
     "orchestrator/orchestrator.py": {
       "mode": "100755",
-      "sha256": "c283dc740796bb95594589846a031493be2a5607d14ab081cd26e63b95ee6c26",
-      "size": 16321
+      "sha256": "bc1f151c204cde0bfe988febd74aa46b58a386bb3ca82fa08882eeafb811826c",
+      "size": 17025
     },
     "orchestrator/test_orchestrator.py": {
       "mode": "100644",
-      "sha256": "11dd08ec92abed10f5800c4acd71ced7cb786cbd69f1604b7e33b85fa7c8e590",
-      "size": 17056
+      "sha256": "65775f01a2f76dec1819a491884093503ad2500a76dc60a497fa094087601aef",
+      "size": 18825
     },
     "rust-toolchain.toml": {
       "mode": "100644",
@@ -643,13 +656,13 @@
     },
     "stub/box_stub.py": {
       "mode": "100644",
-      "sha256": "873f6218065ca6371795eb9b1a8991311228ab08326bb0f7989ceb7d12463811",
-      "size": 9618
+      "sha256": "e42b2fc6f7313194aec35bd40bebe7a53a664297b7f9e2f5b762e488ba420eaa",
+      "size": 9746
     },
     "stub/test_box_stub.py": {
       "mode": "100644",
-      "sha256": "96c7f6c6c08d5f1b5f1e7369134d6278bbb6485816f55d2ca30cf1b071387331",
-      "size": 7980
+      "sha256": "10926684372bda14b79112494161fe6f8e6747df3aa3f9ae745ce70d1d46ac59",
+      "size": 8026
     },
     "swift/.gitignore": {
       "mode": "100644",
@@ -663,8 +676,8 @@
     },
     "swift/README.md": {
       "mode": "100644",
-      "sha256": "527fb7b29a712148441b200d7f48793454ee63018ebe8fee28c1dfc7678cb1ed",
-      "size": 8786
+      "sha256": "df45236b77d26844b88996609d2fee2bf9f39b6fc5492830d04e1c226267e72b",
+      "size": 10306
     },
     "swift/Sources/CThreadlineFFI/include/CThreadlineFFI.h": {
       "mode": "100644",
@@ -683,58 +696,58 @@
     },
     "swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift": {
       "mode": "100644",
-      "sha256": "424f8ad47fddcce3882d52c4c90b0fc65284f0d0642fa07255552d43d836628c",
-      "size": 8072
+      "sha256": "6af7a46033eed7af81f104ad25ab1973fb9573bb4493256caf9f28329e8ff82c",
+      "size": 8877
     },
     "swift/Sources/ThreadlineTCBClient/SecretBytes.swift": {
       "mode": "100644",
-      "sha256": "cc312d0a1154d1baa208ffbabe4df56a887288554f08661fb93c7cb8d9e7b5ae",
-      "size": 2882
+      "sha256": "261714182fe0167335723a5091abb7b6440692c3559dcc1252cc8830833d13e8",
+      "size": 3180
     },
     "swift/Sources/ThreadlineTCBClient/TEEKeyStoreV3.swift": {
       "mode": "100644",
-      "sha256": "7ddd881e6ac8013bb7c9e580910430a251b2134658340718199b2df6080860a9",
-      "size": 12963
+      "sha256": "272b22f56accba34f54182de6d59864b5aa361c92918c722252a4eb3cef5f5a1",
+      "size": 12971
     },
     "swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift": {
       "mode": "100644",
-      "sha256": "303d047fe591ae007670fab68c2ebac860cab036ed6e87fa848c35c701199625",
-      "size": 30727
+      "sha256": "6aa0513b6c4e0bd0bcfa78aaabfa5e9dcd995b2e928d567842344d805f8886c2",
+      "size": 32419
     },
     "swift/Sources/tl-tcb-cli/CLI.swift": {
       "mode": "100644",
-      "sha256": "c14078df4dd33070bc589e384b1a9575a9fce2e2c3509c09167666959bfcf1f3",
-      "size": 4636
+      "sha256": "353926d8a2f12a6fa2cbfc5499c8eeacc134633d1ae26b19e177cac1f27f9337",
+      "size": 4847
     },
     "swift/Sources/tl-tcb-cli/Collect.swift": {
       "mode": "100644",
-      "sha256": "e3104713f7bbca526bf73beb82fcca41e9dbb1ca9ae9b14c2fd0005ab25bce6a",
-      "size": 3618
+      "sha256": "f0fcfb096f68bcd15c1eac1065d8c5fb913b80fd9fa9a8c03e36281e621091c9",
+      "size": 3653
     },
     "swift/Sources/tl-tcb-cli/Files.swift": {
       "mode": "100644",
-      "sha256": "41728807e05ccc510b812205c56a16312b7fd6aa8bd5cfe9ae57210a9676cb4f",
-      "size": 4193
+      "sha256": "d2b0d42af641bc315b784b43dbc329c9fb2a360a85c638a433fb764302599482",
+      "size": 6653
     },
     "swift/Sources/tl-tcb-cli/Park.swift": {
       "mode": "100644",
-      "sha256": "97af96657ee92e0fd74ff0b6a6da5ce07ed90532957f7a5fba748fb584caa438",
-      "size": 8476
+      "sha256": "74dd6d31e5f177f79702c30e0bad8145261c5856abf9bfe808ff3a55242433c9",
+      "size": 13604
     },
     "swift/Tests/ThreadlineTCBClientTests/CLITests.swift": {
       "mode": "100644",
-      "sha256": "57584c1571d672c0d1208901f3e70b99055856d4047581443553dd057d66d1c6",
-      "size": 16446
+      "sha256": "3903cca410f72f03bccc3ed929685304ce202bf3dec63f6ddc89f729d421bf2d",
+      "size": 28270
     },
     "swift/Tests/ThreadlineTCBClientTests/CoreBridgeTests.swift": {
       "mode": "100644",
-      "sha256": "e3e9e9bee52891a36003fa9a12a53132e6baf52327000d4e8e3ac80ea2aef881",
-      "size": 33632
+      "sha256": "240e0f8057bf2acaeb2ac46d622a080326cd3a473573ce16d4380ab895eb01a5",
+      "size": 37325
     },
     "swift/Tests/ThreadlineTCBClientTests/CustodyTests.swift": {
       "mode": "100644",
-      "sha256": "b1ee845b3b98cb72f99fb031922277fc3a78f1f836d59cd0faece858f814c63b",
-      "size": 34520
+      "sha256": "2d9422d2ea9fbc06f905dd8ed4a4f108390f39a9204bf03a94be890bd8eec6ea",
+      "size": 37467
     },
     "swift/Tests/ThreadlineTCBClientTests/TestJSON.swift": {
       "mode": "100644",
@@ -753,8 +766,8 @@
     },
     "swift/Tests/ThreadlineTCBClientTests/TestWorld.swift": {
       "mode": "100644",
-      "sha256": "ee8ae006cfa2147639472e44e9a4211c66d31ea76f9ba35401cd7fcbca621fb7",
-      "size": 21847
+      "sha256": "d29697cca2521cc3214329e79b8b91302a12a5fd101cb85cfa44f0c5ab2a33b5",
+      "size": 22072
     },
     "tests_linux/jail_escape_tcb.py": {
       "mode": "100644",
@@ -772,7 +785,7 @@
         "rule": "signals"
       },
       {
-        "line": 585,
+        "line": 593,
         "path": "crates/tl-enclave-kernel/src/proxy.rs",
         "rule": "signals"
       }
@@ -805,31 +818,31 @@
     {
       "files": 7,
       "group": "tcb",
-      "lines": 3597,
+      "lines": 3599,
       "path": "crates/tl-tee-core",
       "role": "Cryptography, attestation, trust documents, wire format, chunk streams",
-      "sloc": 1872
+      "sloc": 1873
     },
     {
-      "files": 5,
+      "files": 6,
       "group": "tcb",
-      "lines": 2009,
+      "lines": 2419,
       "path": "crates/tl-key-broker",
       "role": "Holds a job's keys in memory, releases them to one attested VM",
-      "sloc": 916
+      "sloc": 1012
     },
     {
       "files": 14,
       "group": "tcb",
-      "lines": 5063,
+      "lines": 5536,
       "path": "crates/tl-enclave-kernel",
       "role": "PID 1 of the GPU VM: attest, open, jail, seal, wipe",
-      "sloc": 2789
+      "sloc": 2935
     },
     {
       "files": 1,
       "group": "tcb",
-      "lines": 200,
+      "lines": 201,
       "path": "stub/box_stub.py",
       "role": "First Python code in the jail: system-call filter, then the pinned workload",
       "sloc": 157
@@ -837,34 +850,34 @@
     {
       "files": 2,
       "group": "tcb",
-      "lines": 1955,
+      "lines": 2037,
       "path": "crates/tl-ffi",
       "role": "The client's checks behind a C ABI",
-      "sloc": 764
+      "sloc": 773
     },
     {
       "files": 5,
       "group": "tcb",
-      "lines": 1301,
+      "lines": 1347,
       "path": "swift/Sources/ThreadlineTCBClient",
       "role": "Mac client: key custody and rollback state",
-      "sloc": 973
+      "sloc": 1000
     },
     {
       "files": 1,
       "group": "other",
-      "lines": 405,
+      "lines": 418,
       "path": "orchestrator/orchestrator.py",
       "role": "Moves ciphertext; can stop a job, cannot open it",
-      "sloc": 276
+      "sloc": 285
     },
     {
       "files": 4,
       "group": "other",
-      "lines": 405,
+      "lines": 559,
       "path": "swift/Sources/tl-tcb-cli",
       "role": "Command-line client for test machines",
-      "sloc": 324
+      "sloc": 443
     }
   ]
 }

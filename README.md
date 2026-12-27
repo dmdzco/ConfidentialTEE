@@ -6,14 +6,15 @@ AI personalization is incredible, but only as far as we can trust it.
 
 GlassBoxTEE runs one AI job on one person's data in one fresh confidential VM, then throws the VM away. The client
 encrypts its input to a machine whose code it has checked. The operator who runs the machine, the storage and the
-network sees ciphertext. The trusted part is 7,471 lines of code, small enough to read.
+network sees ciphertext. The trusted part is 7,750 lines of code, small enough to read.
 
 Your workload does not have to be public. It runs in a jail without a network, pinned by hash, and the open code around
 it decides what goes in and what comes out.
 
-> **Status: pre-production.** The full protocol runs end to end in the tests, on an ordinary computer. At this commit
-> there is no record of a complete job on a real H100, and no independent audit has been completed. Read
-> [the known limits](SECURITY.md#known-limits) before you rely on any of this.
+> **Status: pre-production.** The full stack — `Dockerfile.broker` (Intel TDX), `Dockerfile.kernel` (Intel TDX + NVIDIA
+> H100 Confidential Computing), and the Mac Swift client — has completed an end-to-end sealed job on real H100 CC
+> hardware, alongside unit, fuzz, and local end-to-end tests. No independent third-party audit has been completed yet.
+> Read [the known limits](SECURITY.md#known-limits) before you rely on any of this.
 
 ## How it fits together
 
@@ -47,15 +48,15 @@ The orchestrator runs inside the worker VM as its own user, and is drawn outside
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,872 | 3,597 |
-| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 5 | 916 | 2,009 |
-| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: attest, open, jail, seal, wipe | 14 | 2,789 | 5,063 |
-| `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 200 |
-| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 764 | 1,955 |
-| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 973 | 1,301 |
-| **Trusted code** | | **34** | **7,471** | **14,125** |
+| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,873 | 3,599 |
+| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 6 | 1,012 | 2,419 |
+| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: attest, open, jail, seal, wipe | 14 | 2,935 | 5,536 |
+| `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 201 |
+| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 773 | 2,037 |
+| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 1,000 | 1,347 |
+| **Trusted code** | | **35** | **7,750** | **15,139** |
 
-The first four rows run inside attested images: **5,734** lines. SLOC are lines that are neither blank, nor
+The first four rows run inside attested images: **5,977** lines. SLOC are lines that are neither blank, nor
 comments or docstrings, nor in `#[cfg(test)]`; `wc -l` counts everything, tests in the same file included. The export
 measures both from the exact files you see here. [SECURITY.md](SECURITY.md#size-of-each-trusted-file) has them per file.
 
@@ -63,8 +64,8 @@ Not trusted, and not counted above:
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `orchestrator/orchestrator.py` | Moves ciphertext; can stop a job, cannot open it | 1 | 276 | 405 |
-| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 324 | 405 |
+| `orchestrator/orchestrator.py` | Moves ciphertext; can stop a job, cannot open it | 1 | 285 | 418 |
+| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 443 | 559 |
 
 ## Quickstart
 

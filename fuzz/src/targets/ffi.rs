@@ -201,6 +201,7 @@ impl Requests {
             .with(&nothing)
             .with(&broker_pub)
             .with(&broker_image())
+            .with(&sha256_hex(&f.policy))
             .with(&binding())
             .with(&grant_digest)
             .with(&(NOW + 3600))
@@ -217,8 +218,8 @@ impl Requests {
     }
 }
 
-/// The body of `/park` and the grant's digest; the broker's boot id, key and image.
-type Sealed = ((Vec<u8>, String), ((String, [u8; 32]), String));
+/// The body of `/park` and the grant's digest; the broker's boot id and key, its image and its policy.
+type Sealed = ((Vec<u8>, String), ((String, [u8; 32]), (String, String)));
 type Members = BTreeMap<String, (MemberCipherMeta, [u8; 32])>;
 
 /// The hash and members of the manifest in a request to collect a result, read without the
@@ -227,7 +228,10 @@ fn promised(request: &[u8]) -> (String, Members) {
     type Texts = Vec<String>;
     type Job = (JobBinding, (String, (i64, (Texts, (Texts, (i64, i64))))));
     type Docs = (Vec<u8>, (String, (Vec<u8>, (Vec<u8>, [u8; 32]))));
-    type Head = (String, (TrustDocs, (Texts, (Texts, ([u8; 32], String)))));
+    type Head = (
+        String,
+        (TrustDocs, (Texts, (Texts, ([u8; 32], (String, String))))),
+    );
     let (_, (_, docs)): (Head, (Job, Docs)) = decode_message(request).unwrap();
     let (_, (_, (manifest, (wrapped, secret)))) = docs;
     let hash = sha256_hex(&manifest);
@@ -676,8 +680,9 @@ impl Run {
                 assert_eq!(release.0 .1, sha256_hex(&f.release));
             }
             TL_OP_SEAL_GRANT => {
-                let (_, (_, image)): Sealed = decode_message(out).unwrap();
+                let (_, (_, (image, policy))): Sealed = decode_message(out).unwrap();
                 assert_eq!(image, broker_image());
+                assert_eq!(policy, sha256_hex(&Fixtures::get().policy));
             }
             // The model above gave the whole answer.
             TL_OP_SIGN_CANCEL | TL_OP_VERIFY_ACK => {}
@@ -1306,7 +1311,7 @@ pub fn whole_jobs(rounds: usize) {
         assert_eq!(short.rc, TL_ERR_BUFFER_TOO_SMALL);
         let sealed = op(TL_OP_SEAL_GRANT, &request, Shape::InPlace);
         assert_eq!(sealed.rc, TL_OK, "neither refusal spent the nonce");
-        let ((park, _), (_, image)): Sealed = decode_message(&sealed.bytes).unwrap();
+        let ((park, _), (_, (image, _))): Sealed = decode_message(&sealed.bytes).unwrap();
         assert_eq!(image, broker_image());
         assert_eq!(
             decode_message::<ParkRequest>(&park).unwrap().grant_id,

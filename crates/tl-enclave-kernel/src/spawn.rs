@@ -291,12 +291,26 @@ impl Child {
     /// Starts the program and waits for its clean end. Whatever is left of its process group then,
     /// or when `deadline` passes, is killed.
     pub fn run(&mut self, deadline: Duration) -> Result<(), &'static str> {
-        self.start()?;
+        if let Err(code) = self.start() {
+            if code == "child_is_gone" {
+                let mut raw = 0;
+                // SAFETY: `self.pid` was never reaped (`go` was taken once) and died before
+                // starting; kill any remaining group members and reap its zombie entry so the
+                // PID-1 reaper never sees a permanently unreaped child.
+                unsafe {
+                    libc::kill(self.pid, libc::SIGKILL);
+                    libc::kill(-self.pid, libc::SIGKILL);
+                    libc::waitpid(self.pid, &mut raw, 0);
+                }
+            }
+            return Err(code);
+        }
         let started = Instant::now();
         while !self.has_ended() && started.elapsed() < deadline {
             std::thread::sleep(POLL);
         }
         let in_time = self.has_ended();
+        let end = in_time.then(|| self.end()).flatten();
         let mut raw = 0;
         // SAFETY: the child is not reaped yet, so both ids still belong to it. Killing fails only if
         // nothing is left to kill.
@@ -307,7 +321,15 @@ impl Child {
         };
         ensure(in_time, "program_deadline_exceeded")?;
         let clean = reaped && libc::WIFEXITED(raw) && libc::WEXITSTATUS(raw) == 0;
-        ensure(clean, "program_failed")
+        if clean {
+            return Ok(());
+        }
+        match end {
+            Some(End::Setup(code)) if code != "unknown_setup_code" => Err(code),
+            Some(End::Signal(libc::SIGSYS)) => Err("program_sigsys"),
+            Some(End::Signal(libc::SIGKILL)) => Err("program_sigkill"),
+            _ => Err("program_failed"),
+        }
     }
 }
 
@@ -329,17 +351,77 @@ fn ended_child(kind: libc::idtype_t, id: libc::id_t) -> libc::pid_t {
 }
 
 /// Reaps what has ended, and with it every orphan of the VM. The `kept` children stay, so that
-/// [`Child`] can read how they ended. One that has ended holds up the rest until it is reaped: the box
-/// is at once, and without the model server the VM's only job is over.
+/// [`Child`] can read how they ended. If a `kept` child sits at the head of the kernel's wait
+/// queue, falls back to scanning non-kept children so other zombies are still reaped.
 pub fn reap_all_but(kept: &[libc::pid_t]) {
     loop {
         let pid = ended_child(libc::P_ALL, 0);
-        if pid <= 0 || kept.contains(&pid) {
+        if pid <= 0 {
+            return;
+        }
+        if kept.contains(&pid) {
+            reap_other_children(kept);
             return;
         }
         let mut status: c_int = 0;
         // SAFETY: reaps one child that has already ended.
         unsafe { libc::waitpid(pid, &mut status, 0) };
+    }
+}
+
+/// Reaps any ended child not in `kept` when `waitid(P_ALL)` surfaced a `kept` zombie first.
+fn reap_other_children(kept: &[libc::pid_t]) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<libc::pid_t>() else {
+                continue;
+            };
+            if pid <= 0 || kept.contains(&pid) {
+                continue;
+            }
+            let mut status: c_int = 0;
+            // SAFETY: non-blocking waitpid on a specific non-kept PID; returns <= 0 if not our ended child.
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_listchildpids(
+                ppid: c_int,
+                buffer: *mut libc::c_void,
+                buffersize: c_int,
+            ) -> c_int;
+        }
+        // SAFETY: queries this process's direct child PIDs into a stack buffer of `pid_t`.
+        let mut pids = [0 as libc::pid_t; 256];
+        let bytes = unsafe {
+            proc_listchildpids(
+                libc::getpid(),
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids) as c_int,
+            )
+        };
+        let count = usize::try_from(bytes).unwrap_or(0) / std::mem::size_of::<libc::pid_t>();
+        for &pid in &pids[..count.min(pids.len())] {
+            if pid <= 0 || kept.contains(&pid) {
+                continue;
+            }
+            let mut status: c_int = 0;
+            // SAFETY: non-blocking waitpid on a specific non-kept child PID.
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = kept;
     }
 }
 
@@ -435,6 +517,68 @@ mod tests {
         let (mut child, ours) = park(&refused.unwrap());
         assert_eq!(child.run(LONG), Err("program_failed"));
         assert_eq!(read(ours), "");
+    }
+
+    #[test]
+    fn a_run_surfaces_known_setup_and_signal_codes() {
+        for code in ["mount_setattr_failed", "tmp_noexec"] {
+            let program = Program::new(
+                &["/bin/sh", "-c", "exit 0"],
+                &[],
+                vec![],
+                Box::new(move || Err(code)),
+            );
+            let (mut child, _ours) = park(&program.unwrap());
+            assert_eq!(child.run(LONG), Err(code));
+        }
+        let (mut killed, _ours) = park(&sh("kill -KILL $$", b""));
+        assert_eq!(killed.run(LONG), Err("program_sigkill"));
+        let (mut badsys, _ours) = park(&sh("kill -SYS $$", b""));
+        assert_eq!(badsys.run(LONG), Err("program_sigsys"));
+    }
+
+    #[test]
+    fn a_dead_parked_child_is_reaped_on_run() {
+        let (mut child, _ours) = park(&sh("exit 0", b""));
+        let pid = child.pid();
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let started = Instant::now();
+        while !child.has_ended() {
+            assert!(started.elapsed() < LONG, "killed child did not end");
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(child.run(LONG), Err("child_is_gone"));
+        assert_eq!(ended_child(libc::P_PID, pid as libc::id_t), -1);
+    }
+
+    /// Reaping takes any child of the process, so this runs alone in a process of its own.
+    #[test]
+    fn the_reaper_skips_an_ended_kept_child_and_reaps_others() {
+        const ALONE: &str = "TL_TEST_REAPER_SKIP_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "spawn::tests::the_reaper_skips_an_ended_kept_child_and_reaps_others";
+            let mut alone = std::process::Command::new(std::env::current_exe().unwrap());
+            let alone = alone.args(["--exact", name]).env(ALONE, "1").output();
+            let alone = alone.unwrap();
+            assert!(alone.status.success(), "{alone:?}");
+            assert!(String::from_utf8_lossy(&alone.stdout).contains("1 passed"));
+            return;
+        }
+        let (mut kept, _ours) = park(&sh("exit 4", b""));
+        let (mut other, _ours) = park(&sh("exit 0", b""));
+        kept.start().unwrap();
+        assert_eq!(wait_for_end(&kept), Some(End::Exit(4)));
+        other.start().unwrap();
+        let started = Instant::now();
+        while !other.has_ended() {
+            assert!(started.elapsed() < LONG);
+            std::thread::sleep(POLL);
+        }
+        reap_all_but(&[kept.pid()]);
+        assert_eq!(ended_child(libc::P_PID, other.pid() as libc::id_t), -1);
+        assert_eq!(kept.end(), Some(End::Exit(4)));
+        let mut status = 0;
+        unsafe { libc::waitpid(kept.pid(), &mut status, 0) };
     }
 
     fn wait_for_end(child: &Child) -> Option<End> {

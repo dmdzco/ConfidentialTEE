@@ -2,6 +2,7 @@
 //! deadline for a whole exchange, a fixed pool of threads, a Unix-socket client, and the
 //! launcher's token endpoint. The enclave kernel compiles this same file by path, so neither binary
 //! carries the other's code.
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -9,6 +10,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::uds_peer;
 
 pub const LAUNCHER_UDS: &str = "/run/container_launcher/teeserver.sock";
 const MAX_UDS_RESPONSE_BYTES: u64 = 128 * 1024;
@@ -207,7 +210,7 @@ pub fn read_head<R: Read>(
 }
 
 /// One HTTP/1.0 request over a Unix socket; returns the body of a 200 answer. `timeout` bounds the
-/// whole exchange.
+/// whole exchange. Only vLLM is ever given a key, so with a `bearer` the peer must be vLLM.
 pub fn uds_roundtrip(
     uds: &Path,
     method: &str,
@@ -222,7 +225,10 @@ pub fn uds_roundtrip(
         auth.unwrap_or_default(),
         body.len()
     );
-    let mut stream = UnixStream::connect(uds).map_err(|_| "uds_connect")?;
+    let mut stream = match bearer {
+        Some(_) => uds_peer::connect(uds, uds_peer::vllm_peer())?,
+        None => UnixStream::connect(uds).map_err(|_| "uds_connect")?,
+    };
     let mut stream = DeadlineStream {
         inner: &mut stream,
         deadline: Instant::now() + timeout,
@@ -450,6 +456,24 @@ mod tests {
         assert!(json.starts_with(head) && json.ends_with("\r\n\r\n{\"error\":\"bad\"}"));
         let binary = String::from_utf8(answer(200, b"\x04")).unwrap();
         assert!(binary.contains("application/octet-stream") && binary.ends_with("\r\n\r\n\x04"));
+    }
+
+    /// B-M1: the first request to vLLM carries its key, so it must not follow a link somewhere else.
+    #[test]
+    fn a_key_is_not_sent_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("tl-http1-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (real, link) = (dir.join("real.sock"), dir.join("vllm.sock"));
+        let listener = UnixListener::bind(&real).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let limit = Duration::from_secs(5);
+        let asked = uds_roundtrip(&link, "GET", "/health", Some("key"), &[], limit);
+        assert_eq!(asked, Err("uds_not_a_socket"));
+        let nobody = listener.accept().unwrap_err();
+        assert_eq!(nobody.kind(), ErrorKind::WouldBlock);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use tl_tee_core::wire::decode_message;
 
 use crate::http1::{
     answer, check, error_body, now_unix_checked, read_error, read_head, refuse, serve_pool,
-    DeadlineStream, ParsedHead,
+    DeadlineStream, ParsedHead, Refusal,
 };
 use crate::state::{BrokerState, Reply};
 
@@ -21,26 +21,33 @@ use crate::state::{BrokerState, Reply};
 pub const CONN_DEADLINE: Duration = Duration::from_secs(10);
 /// A head fits in one packet or two, so a peer that has not sent it by now is not going to.
 const HEAD_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a refused peer may go on sending the body that nobody reads.
+const LINGER: Duration = Duration::from_millis(200);
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const WORKER_THREADS: usize = 16;
 
-/// Reads a whole request: its head by `head_by`, its body by `body_by`.
+/// Reads a whole request: its head by `head_by`, its body by `body_by`. Not one byte of the body is
+/// read, nor any memory set aside for it, before `admit` has accepted the head.
 fn read_request<R: Read>(
     stream: &mut R,
     head_by: Instant,
     body_by: Instant,
     set_timeout: impl Fn(&mut R, Duration) -> io::Result<()>,
-) -> Result<(ParsedHead, Vec<u8>), &'static str> {
+    admit: impl FnOnce(&ParsedHead) -> Result<(), Refusal>,
+) -> Result<(ParsedHead, Vec<u8>), Refusal> {
+    let bad = |code| refuse(400, code);
     let mut br = BufReader::new(DeadlineStream {
         inner: stream,
         deadline: head_by,
         set_timeout,
     });
-    let head = read_head(&mut br, MAX_HEADER_BYTES, MAX_BODY_BYTES)?;
+    let head = read_head(&mut br, MAX_HEADER_BYTES, MAX_BODY_BYTES).map_err(bad)?;
+    admit(&head)?;
     br.get_mut().deadline = body_by;
     let mut body = vec![0; head.content_len];
-    br.read_exact(&mut body).map_err(|e| read_error(&e))?;
+    let read = br.read_exact(&mut body);
+    read.map_err(|e| bad(read_error(&e)))?;
     Ok((head, body))
 }
 
@@ -101,11 +108,13 @@ impl Server {
         )
     }
 
-    fn route(&self, head: &ParsedHead, body: &[u8], now: i64) -> Reply {
-        let (path, query) = head.target.split_once('?').unwrap_or((&head.target, ""));
+    /// Checks what the head alone decides: the relay token, then the route. Returns the route's rate
+    /// limit, or `None` for `/health`, which is open to anyone.
+    fn admit(&self, head: &ParsedHead) -> Result<Option<&TokenBucket>, Refusal> {
+        let path = head.target.split('?').next().unwrap_or_default();
         let route = (head.method.as_str(), path);
         if route == ("GET", "/health") {
-            return Ok(self.broker.health(now));
+            return Ok(None);
         }
         let token = head.headers.get("x-broker-relay-token");
         let supplied = token.map(String::as_str).unwrap_or_default();
@@ -113,7 +122,15 @@ impl Server {
         let mut routes = ROUTES.iter().zip(&self.buckets);
         let known = routes.find(|((method, path, ..), _)| route == (*method, *path));
         let (_, bucket) = known.ok_or(refuse(404, "unknown_route"))?;
+        Ok(Some(bucket))
+    }
+
+    fn route(&self, head: &ParsedHead, body: &[u8], now: i64) -> Reply {
+        let Some(bucket) = self.admit(head)? else {
+            return Ok(self.broker.health(now));
+        };
         check(bucket.allow(), 429, "rate_limited")?;
+        let (path, query) = head.target.split_once('?').unwrap_or((&head.target, ""));
         match path {
             "/attest" => {
                 let nonce = query.strip_prefix("nonce=");
@@ -130,21 +147,35 @@ impl Server {
     fn serve_one(&self, mut stream: TcpStream) {
         let start = Instant::now();
         let (head_by, body_by) = (start + HEAD_DEADLINE, start + CONN_DEADLINE);
-        let req = read_request(&mut stream, head_by, body_by, |s, left| {
-            s.set_read_timeout(Some(left))
+        let set_timeout = |s: &mut TcpStream, left| s.set_read_timeout(Some(left));
+        let req = read_request(&mut stream, head_by, body_by, set_timeout, |head| {
+            self.admit(head)?;
+            let bodiless = head.method != "GET" || head.content_len == 0;
+            check(bodiless, 400, "unexpected_body")
         });
+        let whole = req.is_ok();
         let (status, body) = match (req, now_unix_checked()) {
             (Ok((head, body)), Ok(now)) => self.handle(&head, &body, now),
-            (Err(code), _) => (400, error_body("error", code)),
+            (Err(e), _) => (e.status, error_body("error", e.code)),
             (_, Err(code)) => (500, error_body("error", code)),
         };
-        let mut stream = DeadlineStream {
+        let mut out = DeadlineStream {
             inner: &mut stream,
             deadline: Instant::now() + CONN_DEADLINE,
             set_timeout: |s: &mut TcpStream, left| s.set_write_timeout(Some(left)),
         };
         // A caller that is gone can ask again: every route repeats or refuses safely.
-        let _ = stream.write_all(&answer(status, &body));
+        let sent = out.write_all(&answer(status, &body));
+        if !whole && sent.is_ok() {
+            // Closing a socket with unread bytes resets it, and the peer may lose the answer.
+            let _ = stream.shutdown(Shutdown::Write);
+            let rest = DeadlineStream {
+                inner: &mut stream,
+                deadline: Instant::now() + LINGER,
+                set_timeout,
+            };
+            let _ = io::copy(&mut rest.take(MAX_BODY_BYTES as u64), &mut io::sink());
+        }
     }
 
     /// Serves until the process ends.
@@ -250,16 +281,96 @@ mod tests {
         let head = b"POST /park HTTP/1.1\r\nContent-Length: 200000\r\n\r\n";
         let mut slow = Trickle(head, 0);
         let deadline = Instant::now() + Duration::from_millis(500);
-        let res = read_request(&mut slow, deadline, deadline, |_, _| Ok(()));
-        assert_eq!(res.err(), Some("conn_deadline_exceeded"));
+        let late = Some(refuse(400, "conn_deadline_exceeded"));
+        let res = read_request(&mut slow, deadline, deadline, |_, _| Ok(()), |_| Ok(()));
+        assert_eq!(res.err(), late);
         assert!(slow.1 > head.len(), "the body was reached");
 
         // S6: a slow head is given up long before that.
         let mut slow = Trickle(b"GET ", 0);
         let (start, long) = (Instant::now(), Duration::from_secs(600));
         let head_by = start + Duration::from_millis(100);
-        let res = read_request(&mut slow, head_by, start + long, |_, _| Ok(()));
-        assert_eq!(res.err(), Some("conn_deadline_exceeded"));
+        let res = read_request(&mut slow, head_by, start + long, |_, _| Ok(()), |_| Ok(()));
+        assert_eq!(res.err(), late);
         assert!(start.elapsed() < long);
+    }
+
+    /// A1-M1: the token and the route were checked only after the whole body had been read, so anyone
+    /// who could connect held a thread and 256 KiB for ten seconds.
+    #[test]
+    fn a_refused_head_is_answered_before_any_of_its_body() {
+        let world = World::new();
+        let broker = Arc::new(broker(&world, BrokerConfig::default()));
+        let server = Server::new(broker, "secret-tok".into());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || server.serve(&listener));
+
+        let token = "X-Broker-Relay-Token: secret-tok\r\n";
+        for (request, token, want) in [
+            ("POST /park", "", (401, "unauthorized")),
+            (
+                "POST /park",
+                "X-Broker-Relay-Token: secret-to\r\n",
+                (401, "unauthorized"),
+            ),
+            (
+                "POST /release",
+                "Authorization: Bearer secret-tok\r\n",
+                (401, "unauthorized"),
+            ),
+            ("POST /nope", "", (401, "unauthorized")),
+            ("POST /health", "", (401, "unauthorized")),
+            ("POST /nope", token, (404, "unknown_route")),
+            ("GET /park", token, (404, "unknown_route")),
+            ("POST /attest", token, (404, "unknown_route")),
+            ("GET /health", "", (400, "unexpected_body")),
+            ("GET /attest", token, (400, "unexpected_body")),
+        ] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            // Without the fix there is no answer before the peer gives up, ten seconds later.
+            let limit = CONN_DEADLINE / 2;
+            stream.set_read_timeout(Some(limit)).unwrap();
+            let head = format!("{request} HTTP/1.1\r\n{token}Content-Length: 262144\r\n\r\n");
+            let start = Instant::now();
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            let took = start.elapsed();
+            let (status, code) = want;
+            let begins = format!("HTTP/1.1 {status} ");
+            let ends = format!("\r\n\r\n{{\"error\":\"{code}\"}}");
+            let right = answer.starts_with(&begins) && answer.ends_with(&ends);
+            assert!(right, "{request} {token}: {answer}");
+            assert!(took < Duration::from_millis(500), "{request}: {took:?}");
+        }
+
+        // What the head allows is still read, and refused for what is in it.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let head = format!("POST /park HTTP/1.1\r\n{token}Content-Length: 1\r\n\r\n\x05");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.contains("wire version"), "{answer}");
+    }
+
+    /// A peer that sends its body at once still gets to read why it was refused.
+    #[test]
+    fn a_refusal_is_not_lost_when_the_body_is_already_on_its_way() {
+        let world = World::new();
+        let broker = Arc::new(broker(&world, BrokerConfig::default()));
+        let server = Server::new(broker, "secret-tok".into());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || server.serve(&listener));
+        for _ in 0..20 {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let head = format!("POST /park HTTP/1.1\r\nContent-Length: {MAX_BODY_BYTES}\r\n\r\n");
+            let whole = [head.as_bytes(), &vec![4; MAX_BODY_BYTES]].concat();
+            stream.write_all(&whole).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+        }
     }
 }

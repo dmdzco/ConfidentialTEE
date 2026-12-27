@@ -18,6 +18,8 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     Int(i64),
+    /// Only ever written: a document that holds a number past `i64` is still refused.
+    UInt(u64),
     Float(f64),
     Str(Zeroizing<String>),
     Array(Vec<JsonValue>),

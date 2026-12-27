@@ -55,6 +55,7 @@ fn enc_val(val: &JsonValue, out: &mut impl Write) -> fmt::Result {
         JsonValue::Null => out.write_str("null"),
         JsonValue::Bool(b) => write!(out, "{b}"),
         JsonValue::Int(i) => write!(out, "{i}"),
+        JsonValue::UInt(u) => write!(out, "{u}"),
         // Rust's shortest round-trip form of a finite float is always a valid JSON number.
         JsonValue::Float(f) => write!(out, "{f:?}"),
         JsonValue::Str(s) => enc_str(s, out),

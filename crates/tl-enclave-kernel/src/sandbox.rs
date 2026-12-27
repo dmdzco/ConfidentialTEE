@@ -66,18 +66,22 @@ pub fn assert_single_threaded() -> Result<(), &'static str> {
 
 pub fn harden_pid1() -> Result<(), &'static str> {
     verify_no_swap()?;
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
+    // Linux ignores `RLIMIT_CORE = 0` when `/proc/sys/kernel/core_pattern` is piped (`|...`),
+    // whereas `1` byte is smaller than any ELF core header and stops both file and piped dumps.
+    let one_byte = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
     };
-    // SAFETY: all three calls change limits of the calling process only, and `none` outlives them.
+    // SAFETY: all three calls change limits of the calling process only, and `one_byte` outlives them.
     let (undumpable, no_core) = unsafe {
         libc::umask(0o077);
         (
             libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0),
-            libc::setrlimit(libc::RLIMIT_CORE, &none),
+            libc::setrlimit(libc::RLIMIT_CORE, &one_byte),
         )
     };
+    // Best-effort zeroing of the coredump VMA filter alongside `PR_SET_DUMPABLE = 0`.
+    let _ = std::fs::write("/proc/self/coredump_filter", "0");
     zero(undumpable, "prctl_dumpable_failed")?;
     zero(no_core, "rlimit_core_failed")
 }
@@ -142,7 +146,8 @@ fn drop_privileges_verified(uid: u32, gid: u32) -> Result<(), &'static str> {
 }
 
 fn unshare_and_map(flags: libc::c_int, uid: u32, gid: u32) -> Result<(), &'static str> {
-    // SAFETY: moves only the calling process, which has one thread, checked in `enter`.
+    // SAFETY: PID 1 checks `assert_single_threaded` before parking children, and the child spawns
+    // no threads before `execve`; `unshare(CLONE_NEWUSER)` also rejects multi-threaded callers.
     let unshared = unsafe { libc::unshare(flags | libc::CLONE_NEWUSER) };
     zero(unshared, "unshare_failed")?;
     // SAFETY: sets a flag of the calling process only.
@@ -440,11 +445,12 @@ fn refuse_server_calls(extra: &[u32]) -> Result<(), &'static str> {
 }
 
 /// Forks into the new PID namespace, whose first process the child becomes. The outer process waits
-/// for it and ends with the same exit code.
+/// for it and ends with the same exit code or terminating signal.
 fn become_first_process() -> Result<(), &'static str> {
     let (mut inner, mut outer) = UnixStream::pair().map_err(|_| "pidns_pair")?;
     let mut byte = [0];
-    // SAFETY: this process has one thread, checked in `enter`.
+    // SAFETY: PID 1 checks `assert_single_threaded` before parking children, and this child spawns
+    // no threads before `execve`.
     let pid = unsafe { libc::fork() };
     ensure(pid >= 0, "pidns_fork_failed")?;
     if pid > 0 {
@@ -457,12 +463,22 @@ fn become_first_process() -> Result<(), &'static str> {
         // handlers. A copy of the program's descriptors would hide that the program closed them.
         unsafe {
             let _ = close_from(PEER_FD);
-            let ended = libc::waitpid(pid, &mut status, 0) == pid && libc::WIFEXITED(status);
-            libc::_exit(if ended {
-                libc::WEXITSTATUS(status)
-            } else {
-                128
-            });
+            let waited = libc::waitpid(pid, &mut status, 0) == pid;
+            if waited && libc::WIFEXITED(status) {
+                libc::_exit(libc::WEXITSTATUS(status));
+            }
+            if waited && libc::WIFSIGNALED(status) {
+                let sig = libc::WTERMSIG(status);
+                if sig != libc::SIGKILL && sig != libc::SIGSTOP {
+                    libc::signal(sig, libc::SIG_DFL);
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigaddset(&mut set, sig);
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                }
+                libc::raise(sig);
+            }
+            libc::_exit(128);
         }
     }
     drop(outer);

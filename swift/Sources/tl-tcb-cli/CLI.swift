@@ -17,10 +17,12 @@ let usage = """
           Makes the test keys if there are none and prints the tenant id, which `park` must be given.
       tl-tcb-cli park    <trust> --broker-url <url> [--relay-token-file <file>] --input <file>... --out-dir <dir>
                          --tenant-id <hex> --job-id <id> --key-dir <dir> --worker-image <sha256:hex> --weights-hash <sha256:hex>
-                         [--grant-seconds <n>] [--revoked-image <sha256:hex>]... [--revoked-weights <sha256:hex>]...
+                         [--grant-seconds <60 to 86400>] [--revoked-image <sha256:hex>]... [--revoked-weights <sha256:hex>]...
           Each input is one upload of the job, sealed as the bundle upload-000, upload-001, ... in <out-dir>/inputs.
+          If it stops after the request went out, the same command again finishes the same job.
       tl-tcb-cli collect <trust> --park-state <file> --outputs-dir <dir> --decrypt-dir <dir> --key-dir <dir>
                          [--revoked-image <sha256:hex>]... [--revoked-weights <sha256:hex>]...
+          <decrypt-dir> must be empty or not exist. It gets all files of the result, or stays as it was.
       <trust> is    --roots <file> --roots-sha256 <hex> --policy <file> --broker-release <file>
                     --rekor-proof <the policy's file> --rekor-proof <the broker release's file>
     """
