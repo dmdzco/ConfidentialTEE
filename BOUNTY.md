@@ -1,17 +1,16 @@
 # GlassBoxTEE security bounty
 
-**$100 max total**, for the first valid reports during this early preview. Break the box, show us how, get paid.
+**$100 per Critical finding** ($50 High / $25 Medium) for valid early-preview reports — one reward per distinct root cause. Break the box, show us how, get paid.
 
 ## Rewards
 
-| Severity | What it takes | Reward | Rewards |
-| --- | --- | ---: | ---: |
-| **Critical** | An attacker from the [threat model](SECURITY.md#threat-model) gets plaintext or keys of a job, or a client accepts a forged result | $100 | 1 |
-| **High** | One of the main walls falls: a check of attestation, trust documents, receipt or manifest is bypassed; a burnt VM gets a second job's keys; code in the box escapes the jail or reaches a network; an old result replaces a newer one | $50 | Up to 2 |
-| **Medium** | A real weakness that breaks a rule in [SECURITY.md](SECURITY.md#how-it-is-protected) but needs another flaw to do harm; or one unauthenticated request that crashes the broker | $25 | Up to 4 |
+| Severity | What it takes | Reward |
+| --- | --- | ---: |
+| **Critical** | An attacker from the [threat model](SECURITY.md#threat-model) gets plaintext or keys of a job, or a client accepts a forged result | $100 (per distinct root cause) |
+| **High** | One of the main walls falls: a check of attestation, trust documents, receipt or manifest is bypassed; a burnt VM gets a second job's keys; code in the box escapes the jail or reaches a network; an old result replaces a newer one | $50 (per distinct root cause) |
+| **Medium** | A real weakness that breaks a rule in [SECURITY.md](SECURITY.md#how-it-is-protected) but needs another flaw to do harm; or one unauthenticated request that crashes the broker | $25 (per distinct root cause) |
 
-Capped at **$100 max total** across all early-preview rewards (e.g., 1 Critical = $100, or 2 Highs = $100, or 1 High + 2 Mediums = $100). When a tier is used up, or the $100 cap is reached, we say so here. We still
-want reports after that, and credit them, but cannot promise money.
+Rewards are paid per distinct root cause (first valid report wins). When we close or change this early-preview program, we will say so here.
 
 ## In scope
 
