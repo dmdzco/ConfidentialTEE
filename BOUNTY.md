@@ -1,16 +1,16 @@
 # GlassBoxTEE security bounty
 
-**$2,000 in total**, for the first valid reports. Break the box, show us how, get paid.
+**$100 max total**, for the first valid reports during this early preview. Break the box, show us how, get paid.
 
 ## Rewards
 
 | Severity | What it takes | Reward | Rewards |
 | --- | --- | ---: | ---: |
-| **Critical** | An attacker from the [threat model](SECURITY.md#threat-model) gets plaintext or keys of a job, or a client accepts a forged result | $1,000 | 1 |
-| **High** | One of the main walls falls: a check of attestation, trust documents, receipt or manifest is bypassed; a burnt VM gets a second job's keys; code in the box escapes the jail or reaches a network; an old result replaces a newer one | $500 | 1 |
-| **Medium** | A real weakness that breaks a rule in [SECURITY.md](SECURITY.md#how-it-is-protected) but needs another flaw to do harm; or one unauthenticated request that crashes the broker | $250 | 2 |
+| **Critical** | An attacker from the [threat model](SECURITY.md#threat-model) gets plaintext or keys of a job, or a client accepts a forged result | $50 | 1 |
+| **High** | One of the main walls falls: a check of attestation, trust documents, receipt or manifest is bypassed; a burnt VM gets a second job's keys; code in the box escapes the jail or reaches a network; an old result replaces a newer one | $25 | 1 |
+| **Medium** | A real weakness that breaks a rule in [SECURITY.md](SECURITY.md#how-it-is-protected) but needs another flaw to do harm; or one unauthenticated request that crashes the broker | $15 | Up to cap |
 
-That is $1,000 + $500 + 2 × $250 = **$2,000**. When a tier is used up, or the $2,000 are paid, we say so here. We still
+Capped at **$100** total across all rewards during this early preview (for example, $50 + $25 + $15 = $90 across one of each, or multiple valid reports up to $100 max total). When a tier is used up, or the $100 cap is reached, we say so here. We still
 want reports after that, and credit them, but cannot promise money.
 
 ## In scope

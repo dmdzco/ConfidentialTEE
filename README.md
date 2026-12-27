@@ -156,7 +156,7 @@ signed formats and stored keys, so they stay.
 
 ## Security
 
-Threat model and known limits: [SECURITY.md](SECURITY.md). Up to $2,000 in rewards: [BOUNTY.md](BOUNTY.md). Please
+Threat model and known limits: [SECURITY.md](SECURITY.md). Up to $100 max total in early-preview rewards: [BOUNTY.md](BOUNTY.md). Please
 report privately, through this repository's **Security** tab or to security@byblio.ai.
 
 ## License
