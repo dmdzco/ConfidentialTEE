@@ -127,6 +127,8 @@ nonces of a right clock before they count; see `settle` in `src/targets/ffi.rs`.
 - It is not a proof that there is no undefined behaviour. Neither Miri nor AddressSanitizer has run.
 - The broker's socket code is not covered: the thread pool, the deadlines, `read_request` around the
   head parser, and the reading of the launcher's answers over its Unix socket. They need live sockets.
+- `broker` signs a token for each new broker, as `refresh_boot_token` takes no other. How it refuses the rest, and
+  how the broker keeps its time, is tested in the crate.
 - `broker` starts each case with a new broker, so `/release` gets no further than "no such grant".
   What follows, up to the released keys, is tested only by the crates' own tests.
 - Lengths that promise more memory than there is, and `out_written` inside another buffer, are not

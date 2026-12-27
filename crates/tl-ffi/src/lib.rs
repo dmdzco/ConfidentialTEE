@@ -51,6 +51,7 @@ pub const TL_OP_SEALER_NEW: u32 = 7;
 pub const TL_OP_OPENER_NEW: u32 = 8;
 pub const TL_OP_SIGN_CANCEL: u32 = 9;
 pub const TL_OP_VERIFY_ACK: u32 = 10;
+pub const TL_OP_NONCE_DROP: u32 = 11;
 
 pub const TL_CHUNK_SEAL: u32 = 0;
 pub const TL_CHUNK_SEAL_LAST: u32 = 1;
@@ -214,6 +215,10 @@ pub unsafe extern "C" fn tl_call(
             TL_OP_OPENER_NEW => new_opener(req),
             TL_OP_SIGN_CANCEL => sign_cancel(req),
             TL_OP_VERIFY_ACK => verify_ack(req),
+            TL_OP_NONCE_DROP => {
+                drop_nonce(decode_message(req)?);
+                Ok(Answer::default())
+            }
             _ => Err(ARGUMENT.err("operation")),
         }
     };
@@ -309,6 +314,11 @@ fn peek_nonce(id: u64, now: i64) -> CoreResult<[u8; 32]> {
 fn spend_nonce(id: u64) -> CoreResult<()> {
     let spent = with_state(|st| st.nonces.remove(&id));
     NONCE.check(spent.is_some(), "bad nonce")
+}
+
+/// Forgets a nonce that no broker will answer any more. One that is not there is no error.
+fn drop_nonce(id: u64) {
+    with_state(|st| st.nonces.remove(&id));
 }
 
 /// Nothing that is revoked today gets a grant: not the images and weights it would allow, and not
@@ -729,6 +739,38 @@ mod tests {
         open_sealer().unwrap();
     }
 
+    /// FFI-03: each `/attest` that failed left its nonce for 15 minutes, and after 256 no job could start.
+    #[test]
+    fn attempts_that_end_without_a_broker_leave_no_nonce_when_they_drop_it() {
+        let _serial = exclusive_state();
+        let drop_one = |id: u64| {
+            let raw = encode_message(&id).unwrap();
+            let (rc, n, _) = call_raw(TL_OP_NONCE_DROP, &raw, TL_MAX_ANSWER_BYTES);
+            assert_eq!((rc, n), (TL_OK, 0));
+        };
+        let (kept, nonce) = begin(NOW).unwrap();
+        for _ in 0..=MAX_PENDING_NONCES {
+            let (id, _) = begin(NOW).unwrap();
+            drop_one(id);
+            drop_one(id);
+            assert!(peek_nonce(id, NOW).is_err() && spend_nonce(id).is_err());
+        }
+        // One that never was is no error either, and nothing takes another call's nonce away.
+        for id in [0, i64::MAX.unsigned_abs(), kept + 100_000] {
+            drop_one(id);
+        }
+        assert_eq!(peek_nonce(kept, NOW), Ok(nonce));
+        assert_eq!(with_state(|st| st.nonces.len()), 1);
+
+        let id = encode_message(&kept).unwrap();
+        let longer = [&id[..], b"\0"].concat();
+        for raw in [&b""[..], &id[..id.len() - 1], &longer] {
+            let (rc, n, _) = call_raw(TL_OP_NONCE_DROP, raw, TL_MAX_ANSWER_BYTES);
+            assert_eq!((rc, n), (TL_ERR_CRYPTO, 0));
+        }
+        assert_eq!(peek_nonce(kept, NOW), Ok(nonce));
+    }
+
     /// Found by fuzzing: a clock that once ran far ahead left 256 nonces that no later call could use
     /// or clear, and no grant could be sealed until the process ended.
     #[test]
@@ -837,6 +879,9 @@ mod tests {
             let (rc, n, _) = call_raw(op, &raw, short);
             assert_eq!((rc, n), refused, "{op}");
         }
+        let this = encode_message(&id).unwrap();
+        let (rc, n, _) = call_raw(TL_OP_NONCE_DROP, &this, short);
+        assert_eq!((rc, n), refused);
         let mut n = 0;
         let mut out = vec![0; short];
         let rc = unsafe { tl_stream_finish(stream, out.as_mut_ptr(), short, &mut n) };
@@ -865,7 +910,7 @@ mod tests {
             assert_eq!(tl_call(op, ptr::null(), 0, dst, cap, &mut n), TL_ERR_CRYPTO);
         }
         assert_eq!(call::<u64>(0, &NOW), Err(bad));
-        assert_eq!(call::<u64>(11, &NOW), Err(bad));
+        assert_eq!(call::<u64>(12, &NOW), Err(bad));
         assert_eq!(begin(i64::MAX), Err(TL_ERR_NONCE));
         let mut old = encode_message(&NOW).unwrap();
         old[0] = 3;
@@ -1372,6 +1417,27 @@ mod tests {
             let mut req = req.clone();
             change(&mut req);
             assert_eq!(verify(&req).err(), Some(want));
+        }
+    }
+
+    /// FFI-02: a clock that was set back by a second between park and collection made the result look as if
+    /// it had been collected before it was parked.
+    #[test]
+    fn a_clock_set_back_by_no_more_than_the_skew_strands_no_result() {
+        let _serial = exclusive_state();
+        let job = Job::new([0x44; 32]);
+        let req = job.collect(&"55".repeat(32), &MEMBER_KEYS);
+        for (back, want) in [
+            (0, None),
+            (1, None),
+            (60, None),
+            (61, Some(TL_ERR_ATTEST)),
+            (86_400, Some(TL_ERR_ATTEST)),
+        ] {
+            let mut req = req.clone();
+            req.1 .0 .1 .1 .1 .1 = NOW - back;
+            let verified = call::<Collected>(TL_OP_VERIFY_RESULT, &req);
+            assert_eq!(verified.err(), want, "{back} s back");
         }
     }
 

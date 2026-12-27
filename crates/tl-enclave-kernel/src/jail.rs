@@ -1,6 +1,8 @@
-//! What each program's sandbox allows: its system calls and the folders it sees. The box's filter is
-//! the exact bytes that `jail.py` produces. The servers' filter began as that of `server_jail.py` and
-//! is stricter: it also refuses `statfs` and every netlink protocol but the one for routes. `sandbox` applies it on Linux.
+//! What each program's sandbox allows: its system calls, its devices and the folders it sees. The
+//! box's filter is that of `jail.py` without two calls, see [`BOX_ALLOWED_SYSCALLS`]. The model
+//! server's filter began as that of `server_jail.py` and is stricter, see
+//! [`SERVER_REFUSED_SYSCALLS`] and [`SOCKET_FAMILIES`].
+//! `sandbox` applies it on Linux.
 #![forbid(unsafe_code)]
 
 use std::io::ErrorKind;
@@ -9,7 +11,6 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::ensure;
 
-pub const UID_ORCHESTRATOR: u32 = 10000;
 pub const UID_VLLM: u32 = 10002;
 pub const UID_BOX: u32 = 10010;
 pub const GID_VLLM_SOCK: u32 = 10102;
@@ -48,29 +49,41 @@ const LINUX_ENOSYS: u32 = 38;
 const CLONE_THREAD: u32 = 0x0001_0000;
 const CLONE_NEW_ANY: u32 = 0x7E02_0000 | 0x0000_0080;
 
-/// Exact 112 allowed x86-64 syscalls matching `jail.py:ALLOWED` in identical order.
+/// The 111 x86-64 calls that the box may make with any argument: `jail.py:ALLOWED` in its order,
+/// without `fadvise64`. That call drops a file's pages from memory or loads them, and how long a read
+/// of a file takes then tells whoever else can read the file which of the two it was.
 pub const BOX_ALLOWED_SYSCALLS: &[u32] = &[
     0, 1, 3, 8, 17, 18, 19, 20, 295, 296, 2, 257, 4, 5, 6, 262, 332, 21, 269, 439, 89, 267, 217,
-    79, 80, 95, 83, 258, 84, 87, 263, 82, 264, 316, 76, 77, 285, 74, 75, 221, 91, 326, 40, 32, 33,
-    292, 22, 293, 7, 271, 23, 270, 291, 233, 232, 281, 290, 9, 11, 25, 10, 28, 12, 324, 202, 273,
-    334, 218, 45, 47, 48, 55, 51, 52, 35, 230, 228, 229, 96, 201, 318, 309, 24, 204, 143, 145, 146,
-    147, 39, 110, 186, 102, 107, 104, 108, 115, 111, 118, 120, 63, 97, 98, 100, 13, 14, 15, 131,
-    219, 60, 231, 90, 268,
+    79, 80, 95, 83, 258, 84, 87, 263, 82, 264, 316, 76, 77, 285, 74, 75, 91, 326, 40, 32, 33, 292,
+    22, 293, 7, 271, 23, 270, 291, 233, 232, 281, 290, 9, 11, 25, 10, 28, 12, 324, 202, 273, 334,
+    218, 45, 47, 48, 55, 51, 52, 35, 230, 228, 229, 96, 201, 318, 309, 24, 204, 143, 145, 146, 147,
+    39, 110, 186, 102, 107, 104, 108, 115, 111, 118, 120, 63, 97, 98, 100, 13, 14, 15, 131, 219,
+    60, 231, 90, 268,
 ];
 
-/// What `server_jail.py:_REFUSED` holds, then `ustat`, `statfs` and `fstatfs`. Those three tell how
-/// full a file system is, and the programs share the one under `/tmp`: one could write in a pattern
-/// that another reads off the free space. The box may not call them either.
+/// What `server_jail.py:_REFUSED` holds, then calls that tell one program what another does, so that
+/// one could write in a pattern that the other reads. The box may call none of them either.
+/// `ustat`, `statfs` and `fstatfs` tell how full a shared file system is. `inotify_*` and `fanotify_*`
+/// tell when somebody opens a file that both can see, and `mincore` whether a page of it was read
+/// lately. `sysinfo` is not here: glibc asks it for the memory's size and takes no refusal well.
+/// The last seven, in order: `syslog` reads the kernel's log. `seccomp` would load another filter.
+/// `userfaultfd` holds the kernel in the middle of a copy for as long as a program likes, which is
+/// what most attacks on it need. `kcmp`, `process_madvise` and `pidfd_open` look at or act on another
+/// process, and `sched_setaffinity` picks the processor that a program shares with another.
 pub const SERVER_REFUSED_SYSCALLS: &[u32] = &[
     272, 308, 165, 166, 155, 161, 442, 428, 429, 430, 431, 432, 433, 101, 310, 311, 438, 321, 298,
-    304, 248, 249, 250, 175, 313, 246, 320, 136, 137, 138,
+    304, 248, 249, 250, 175, 313, 246, 320, 136, 137, 138, 253, 254, 255, 294, 300, 301, 27, 103,
+    317, 323, 312, 440, 434, 203,
 ];
-pub const SERVER_ABSENT_SYSCALLS: &[u32] = &[425, 426, 427, 435];
-pub const ORCHESTRATOR_EXTRA_REFUSED: &[u32] = &[323];
+/// Calls that answer as if this kernel did not have them, for which programs have another way. The first
+/// four hide their arguments from a filter. The last is `flock`, which tells whether somebody has locked
+/// a file: a refusal makes Python's `filelock` fail or ask for ever, and this answer does not.
+pub const SERVER_ABSENT_SYSCALLS: &[u32] = &[425, 426, 427, 435, 73];
 
 const FCNTL_ALLOWED: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 1030, 1032];
 const IOCTL_ALLOWED: &[u32] = &[0x5401, 0x5413, 0x5421, 0x541B, 0x5450, 0x5451];
-const PRCTL_ALLOWED: &[u32] = &[3, 15, 16, 21, 23, 39, 0x5356_4D41];
+/// As in `jail.py`, without `PR_SET_NAME` (15): a thread's name can be read from outside the box.
+const PRCTL_ALLOWED: &[u32] = &[3, 16, 21, 23, 39, 0x5356_4D41];
 /// Unix, IPv4 and IPv6. Netlink is allowed for routes only, which `getaddrinfo` asks about; its other
 /// protocols list every process's sockets, or talk to parts of the kernel that no program here needs.
 const SOCKET_FAMILIES: &[u32] = &[1, 2, 10];
@@ -117,7 +130,7 @@ fn preamble() -> Vec<SockFilter> {
     ]
 }
 
-/// Compile the box seccomp allowlist matching `jail.py:build_filter(own_pid)` byte-for-byte.
+/// Compiles the box's allowlist: `jail.py:build_filter(own_pid)` but for the two calls named above.
 pub fn build_box_filter(own_pid: u32) -> Result<Vec<SockFilter>, &'static str> {
     let eperm = ret_errno(LINUX_EPERM);
     let mut prog = preamble();
@@ -167,11 +180,11 @@ fn finish_filter<const N: usize>(
     ensure(prog.len() <= 4096, "bpf_too_large").map(|()| prog)
 }
 
-/// Compiles the denylist for vLLM and, with [`ORCHESTRATOR_EXTRA_REFUSED`], for the orchestrator.
-pub fn build_server_filter(extra_refused: &[u32]) -> Result<Vec<SockFilter>, &'static str> {
+/// Compiles the denylist for vLLM.
+pub fn build_server_filter() -> Result<Vec<SockFilter>, &'static str> {
     let eperm = ret_errno(LINUX_EPERM);
     let mut prog = preamble();
-    for &nr in SERVER_REFUSED_SYSCALLS.iter().chain(extra_refused.iter()) {
+    for &nr in SERVER_REFUSED_SYSCALLS {
         prog.push(ins(JEQ, 0, 1, nr));
         prog.push(eperm);
     }
@@ -204,9 +217,17 @@ pub fn encode_bpf_bytes(prog: &[SockFilter]) -> Vec<u8> {
     out
 }
 
+/// Whether the model server gets `/dev/<name>`: the GPUs themselves, the three devices and the one
+/// folder that CUDA opens. Others, such as `nvidia-modeset`, drive displays and are only more kernel
+/// code to attack.
+pub fn is_gpu_device(name: &str) -> bool {
+    let numbered = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    let known = ["nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-caps"];
+    known.contains(&name) || name.strip_prefix("nvidia").is_some_and(numbered)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileKind {
-    Orchestrator,
     Box,
     VllmServer,
 }
@@ -259,7 +280,6 @@ impl SandboxProfile {
 
     pub fn uid(&self) -> u32 {
         match self.kind {
-            ProfileKind::Orchestrator => UID_ORCHESTRATOR,
             ProfileKind::Box => UID_BOX,
             ProfileKind::VllmServer => UID_VLLM,
         }
@@ -269,6 +289,15 @@ impl SandboxProfile {
         match self.kind {
             ProfileKind::VllmServer => GID_VLLM_SOCK,
             _ => self.uid(),
+        }
+    }
+
+    /// How many threads all processes of the program may have together. A build of ten years has three
+    /// waves of 96 threads at once.
+    pub fn max_threads(&self) -> u64 {
+        match self.kind {
+            ProfileKind::Box => 1024,
+            ProfileKind::VllmServer => 2048,
         }
     }
 
@@ -311,6 +340,13 @@ impl SandboxProfile {
     }
 }
 
+/// Bounds PID 1's core dumps with `set`, which sets the soft and the hard limit to so many bytes and says
+/// if it could. One byte is best, see `sandbox::harden_pid1`. A container that starts with a hard limit of
+/// 0 may not raise it, and then that is what holds.
+pub fn limit_cores(set: impl Fn(u64) -> bool) -> Result<(), &'static str> {
+    ensure(set(1) || set(0), "rlimit_core_failed")
+}
+
 fn check_path(p: &Path) -> Result<(), &'static str> {
     let up = p.components().any(|c| matches!(c, Component::ParentDir));
     let plain = p.is_absolute() && p != Path::new("/") && !up;
@@ -329,19 +365,17 @@ mod tests {
     #[test]
     fn the_filters_are_the_reviewed_bytes() {
         let box_prog = build_box_filter(4242).unwrap();
-        assert_eq!(box_prog.len(), 327);
+        assert_eq!(box_prog.len(), 323);
         assert_eq!(
             sha256_hex(&encode_bpf_bytes(&box_prog)),
-            "bf4cc17edfa4b740960dc883da969638d07c9c0fd2b7e053d5d34202be1d8a4e"
+            "984cc6bbe11443d0835f55d1618d2fce73ef47a726cd81a5e7bdf49be6212340"
         );
-        let srv_prog = build_server_filter(&[]).unwrap();
-        assert_eq!(srv_prog.len(), 94);
+        let srv_prog = build_server_filter().unwrap();
+        assert_eq!(srv_prog.len(), 124);
         assert_eq!(
             sha256_hex(&encode_bpf_bytes(&srv_prog)),
-            "0a4acf9e20eb93bbc657627bec15aec0df4ad9ea8f2ebc8e7cd0baa8db49b235"
+            "9071c48166e1ee293803eb7d1098a8007082be394dddf445fdd552656966bb3f"
         );
-        let orch_prog = build_server_filter(ORCHESTRATOR_EXTRA_REFUSED).unwrap();
-        assert_eq!(orch_prog.len(), 96);
     }
 
     /// What a filter decides for one call, worked out as the kernel does.
@@ -373,49 +407,155 @@ mod tests {
     }
 
     const EPERM: u32 = RET_ERRNO | LINUX_EPERM;
+    const ENOSYS: u32 = RET_ERRNO | LINUX_ENOSYS;
 
     /// B-L1: with `NETLINK_SOCK_DIAG` a program could list the sockets of all the others.
     #[test]
     fn netlink_is_open_for_routes_only() {
         const SOCKET: u32 = 41;
-        for extra in [&[][..], ORCHESTRATOR_EXTRA_REFUSED] {
-            let prog = build_server_filter(extra).unwrap();
-            for kind in [2, 3, 3 | 0x8_0000] {
-                let ask = |family, protocol| {
-                    decide(&prog, SOCKET, [family, kind, protocol, u64::MAX, 0, 0])
-                };
-                assert_eq!(ask(16, 0), RET_ALLOW);
-                for protocol in (1..=22).chain([u64::from(u32::MAX)]) {
-                    assert_eq!(ask(16, protocol), EPERM, "netlink {protocol}");
+        let prog = build_server_filter().unwrap();
+        for kind in [2, 3, 3 | 0x8_0000] {
+            let ask =
+                |family, protocol| decide(&prog, SOCKET, [family, kind, protocol, u64::MAX, 0, 0]);
+            assert_eq!(ask(16, 0), RET_ALLOW);
+            for protocol in (1..=22).chain([u64::from(u32::MAX)]) {
+                assert_eq!(ask(16, protocol), EPERM, "netlink {protocol}");
+            }
+            for family in [1, 2, 10] {
+                for protocol in [0, 6, 17] {
+                    assert_eq!(ask(family, protocol), RET_ALLOW, "family {family}");
                 }
-                for family in [1, 2, 10] {
-                    for protocol in [0, 6, 17] {
-                        assert_eq!(ask(family, protocol), RET_ALLOW, "family {family}");
-                    }
-                }
-                for family in [0, 3, 4, 9, 11, 15, 17, 38, 40, 44] {
-                    assert_eq!(ask(family, 0), EPERM, "family {family}");
-                }
+            }
+            for family in [0, 3, 4, 9, 11, 15, 17, 38, 40, 44] {
+                assert_eq!(ask(family, 0), EPERM, "family {family}");
             }
         }
         let boxed = build_box_filter(1).unwrap();
         assert_eq!(decide(&boxed, SOCKET, [16, 3, 0, 0, 0, 0]), EPERM);
     }
 
-    /// B-L2: the free space of a file system that programs share is a channel between them.
+    /// B-L2: whatever tells one program what another does to a file system or to memory that both
+    /// use is a channel between them.
     #[test]
-    fn no_program_can_ask_how_full_a_file_system_is() {
-        let filters = [
-            build_box_filter(1),
-            build_server_filter(&[]),
-            build_server_filter(ORCHESTRATOR_EXTRA_REFUSED),
-        ];
-        for prog in filters.map(Result::unwrap) {
-            for (nr, name) in [(136, "ustat"), (137, "statfs"), (138, "fstatfs")] {
+    fn no_program_can_ask_what_another_does_to_shared_files_or_memory() {
+        for prog in [build_box_filter(1), build_server_filter()].map(Result::unwrap) {
+            for (nr, name) in [
+                (136, "ustat"),
+                (137, "statfs"),
+                (138, "fstatfs"),
+                (253, "inotify_init"),
+                (254, "inotify_add_watch"),
+                (255, "inotify_rm_watch"),
+                (294, "inotify_init1"),
+                (300, "fanotify_init"),
+                (301, "fanotify_mark"),
+                (27, "mincore"),
+            ] {
                 assert_eq!(decide(&prog, nr, [0; 6]), EPERM, "{name}");
+                assert_eq!(decide(&prog, nr, [u64::MAX; 6]), EPERM, "{name}");
             }
             // Its neighbour is untouched: `fstat` is what every program needs.
             assert_eq!(decide(&prog, 5, [0; 6]), RET_ALLOW);
+        }
+    }
+
+    /// DC-AUD-02: `EPERM` made `filelock` fail or spin in vLLM's libraries, and glibc misread `sysinfo`.
+    /// The box, which needs neither, is still refused both.
+    #[test]
+    fn the_model_server_may_ask_for_memory_and_does_without_file_locks() {
+        let (server, boxed) = (build_server_filter().unwrap(), build_box_filter(1).unwrap());
+        for args in [[0; 6], [3, 2, 0, 0, 0, 0], [u64::MAX; 6]] {
+            assert_eq!(decide(&server, 73, args), ENOSYS, "flock");
+            assert_eq!(decide(&server, 99, args), RET_ALLOW, "sysinfo");
+            for nr in [73, 99] {
+                assert_eq!(decide(&boxed, nr, args), EPERM, "{nr}");
+            }
+        }
+        for nr in SERVER_ABSENT_SYSCALLS {
+            assert_eq!(decide(&server, *nr, [0; 6]), ENOSYS, "{nr}");
+            assert!(!SERVER_REFUSED_SYSCALLS.contains(nr), "{nr}");
+        }
+    }
+
+    /// BU-10: a container may hand down a hard limit that nobody in it can raise.
+    #[test]
+    fn a_core_limit_that_cannot_be_raised_is_kept_at_zero() {
+        for (most, want) in [
+            (Some(u64::MAX), (Ok(()), vec![1])),
+            (Some(0), (Ok(()), vec![1, 0])),
+            (None, (Err("rlimit_core_failed"), vec![1, 0])),
+        ] {
+            let tried = std::cell::RefCell::new(vec![]);
+            let limited = limit_cores(|bytes| {
+                tried.borrow_mut().push(bytes);
+                most.is_some_and(|most| bytes <= most)
+            });
+            assert_eq!((limited, tried.into_inner()), want);
+        }
+    }
+
+    /// RT1-02, RT1-03: a name or the state of the page cache is a message to whoever can look.
+    #[test]
+    fn the_box_cannot_name_a_thread_or_steer_the_page_cache() {
+        let prog = build_box_filter(1).unwrap();
+        for advice in 0..=5 {
+            assert_eq!(decide(&prog, 221, [3, 0, 0, advice, 0, 0]), EPERM);
+        }
+        let prctl = |option| decide(&prog, 157, [option, 1, 0, 0, 0, 0]);
+        assert_eq!(prctl(15), EPERM, "PR_SET_NAME");
+        // PR_SET_DUMPABLE, PR_SET_SECCOMP, PR_SET_PTRACER.
+        for option in [4, 22, 0x5961_6D61] {
+            assert_eq!(prctl(option), EPERM, "{option}");
+        }
+        for option in PRCTL_ALLOWED {
+            assert_eq!(prctl(u64::from(*option)), RET_ALLOW, "{option}");
+        }
+    }
+
+    /// RT1-10. The box may make none of these calls either.
+    #[test]
+    fn no_program_can_reach_the_kernels_log_or_another_process() {
+        for prog in [build_box_filter(1), build_server_filter()].map(Result::unwrap) {
+            for (nr, name) in [
+                (103, "syslog"),
+                (317, "seccomp"),
+                (323, "userfaultfd"),
+                (312, "kcmp"),
+                (440, "process_madvise"),
+                (434, "pidfd_open"),
+                (203, "sched_setaffinity"),
+            ] {
+                assert_eq!(decide(&prog, nr, [0; 6]), EPERM, "{name}");
+                assert_eq!(decide(&prog, nr, [u64::MAX; 6]), EPERM, "{name}");
+            }
+            // `sched_getaffinity`, which tells how many processors there are.
+            assert_eq!(decide(&prog, 204, [0; 6]), RET_ALLOW);
+        }
+    }
+
+    /// RT1-14.
+    #[test]
+    fn the_model_server_gets_only_the_devices_that_cuda_opens() {
+        for name in ["nvidia0", "nvidia7", "nvidia12"] {
+            assert!(is_gpu_device(name), "{name}");
+        }
+        for name in ["nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-caps"] {
+            assert!(is_gpu_device(name), "{name}");
+        }
+        for name in [
+            "nvidia",
+            "nvidia-modeset",
+            "nvidia-nvswitchctl",
+            "nvidia-fs0",
+            "nvidia0p1",
+            "nvidia-1",
+            "nvidia\u{661}",
+            "nvidia-caps-imex-channels",
+            "xnvidia0",
+            "mem",
+            "",
+        ] {
+            assert!(!is_gpu_device(name), "{name}");
         }
     }
 
@@ -463,6 +603,9 @@ mod tests {
         }
         let good = profile(&code, &job);
         assert!(!good.needs_new_pidns());
+        assert_eq!(good.max_threads(), 2048);
+        let boxed = SandboxProfile::new(ProfileKind::Box, &root, &[]).unwrap();
+        assert_eq!(boxed.max_threads(), 1024);
         assert_eq!(good.gid(), GID_VLLM_SOCK);
         let _ = std::fs::remove_dir_all(&root);
     }

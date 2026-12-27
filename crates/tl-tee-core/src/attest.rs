@@ -3,6 +3,7 @@
 //! Order: strict header parse BEFORE signature check; RS256 BEFORE payload parse;
 //! full `x5c` chain check BEFORE payload parse on `TimeCheck::Live`, or at bounded
 //! `iat` (max 30-day window) on `TimeCheck::Issued`. Requires >= 1 TDX TCB status.
+//! [`verify_token`] checks less, for a broker that reads the time from its own token.
 
 use std::time::Duration;
 
@@ -61,7 +62,8 @@ pub enum AttestationRole {
 pub enum TimeCheck {
     /// The token must be valid now and at most `max_age` seconds old, give or take the clock skew.
     Live { now: i64, max_age: i64 },
-    /// The token must have been issued in this window, and valid then.
+    /// The token must have been issued in this window, and valid then. The caller's clock may have been
+    /// set back by up to the skew in between, so `to` may be that much before `from`.
     Issued { from: i64, to: i64 },
 }
 
@@ -123,11 +125,13 @@ fn parse_x5c(header: &[u8]) -> CoreResult<Vec<CertificateDer<'static>>> {
     Ok(x5c.into_iter().map(CertificateDer::from).collect())
 }
 
-pub fn verify_cs_pki_jwt(
+/// Checks a token's form, signature and certificate chain, and returns its claims with `iat`, `nbf`
+/// and `exp`. The chain must be valid at `live_at`, or without one when the token was issued.
+fn open_signed(
     tok: &str,
     anchors: &[TrustAnchor<'_>],
-    exp: &AttestationExpectation<'_>,
-) -> CoreResult<VerifiedAttestation> {
+    live_at: Option<i64>,
+) -> CoreResult<(Obj, [i64; 3])> {
     let size_ok = (1..=MAX_TOKEN_BYTES).contains(&tok.len());
     ATTEST.check(size_ok && tok.is_ascii(), "bad token")?;
     ATTEST.check(!anchors.is_empty(), "no anchors")?;
@@ -144,7 +148,7 @@ pub fn verify_cs_pki_jwt(
     let signed = &tok.as_bytes()[..h.len() + 1 + p.len()];
     leaf.verify_signature(RSA_PKCS1_2048_8192_SHA256, signed, &sig)
         .map_err(|_| ATTEST.err("rs256"))?;
-    if let TimeCheck::Live { now, .. } = exp.time_check {
+    if let Some(now) = live_at {
         verify_chain(&leaf, anchors, &der[1..], now)?;
     }
 
@@ -152,16 +156,50 @@ pub fn verify_cs_pki_jwt(
     let (iat, nbf, expires): (i64, i64, i64) = (c.take("iat")?, c.take("nbf")?, c.take("exp")?);
     let ordered = iat > 0 && nbf > 0 && expires > iat && expires > nbf;
     ATTEST.check(ordered, "timestamps")?;
-    let (earliest, latest, valid_at) = match exp.time_check {
-        TimeCheck::Live { now, max_age } => (now.saturating_sub(max_age), now, now),
+    if live_at.is_none() {
+        verify_chain(&leaf, anchors, &der[1..], iat)?;
+    }
+    Ok((c, [iat, nbf, expires]))
+}
+
+fn check_nonces(c: &mut Obj, want: &[String]) -> CoreResult<()> {
+    let nonces: Vec<String> = c.take("eat_nonce")?;
+    ATTEST.check(!nonces.is_empty() && nonces == want, "eat_nonce")
+}
+
+/// Checks that Google signed `tok` for this audience and exactly these nonces, and returns when. It
+/// takes no time from the caller, whose clock may be wrong, and does not look at the workload: a
+/// broker asks this about its own token, and whoever relies on the broker checks the rest.
+pub fn verify_token(
+    tok: &str,
+    anchors: &[TrustAnchor<'_>],
+    audience: &str,
+    eat_nonces: &[String],
+) -> CoreResult<i64> {
+    let (mut c, [iat, nbf, _]) = open_signed(tok, anchors, None)?;
+    ATTEST.check(nbf <= iat.saturating_add(MAX_CLOCK_SKEW_SECS), "token time")?;
+    claim(&mut c, "iss", CONFIDENTIAL_SPACE_ISSUER)?;
+    claim(&mut c, "aud", audience)?;
+    check_nonces(&mut c, eat_nonces)?;
+    Ok(iat)
+}
+
+pub fn verify_cs_pki_jwt(
+    tok: &str,
+    anchors: &[TrustAnchor<'_>],
+    exp: &AttestationExpectation<'_>,
+) -> CoreResult<VerifiedAttestation> {
+    let (earliest, latest, live_at) = match exp.time_check {
+        TimeCheck::Live { now, max_age } => (now.saturating_sub(max_age), now, Some(now)),
         TimeCheck::Issued { from, to } => {
-            let span = to.checked_sub(from).unwrap_or(-1);
-            let span_ok = (0..=MAX_HISTORICAL_WINDOW_SECS).contains(&span);
+            let window = -MAX_CLOCK_SKEW_SECS..=MAX_HISTORICAL_WINDOW_SECS;
+            let span_ok = to.checked_sub(from).is_some_and(|s| window.contains(&s));
             ATTEST.check(span_ok, "historical window")?;
-            verify_chain(&leaf, anchors, &der[1..], iat)?;
-            (from, to, iat)
+            (from, to.max(from), None)
         }
     };
+    let (mut c, [iat, nbf, expires]) = open_signed(tok, anchors, live_at)?;
+    let valid_at = live_at.unwrap_or(iat);
     // The two clocks may differ either way. Expiry stays exact: it is far beyond both age limits.
     let time_ok = iat >= earliest.saturating_sub(MAX_CLOCK_SKEW_SECS)
         && iat <= latest.saturating_add(MAX_CLOCK_SKEW_SECS)
@@ -183,8 +221,7 @@ pub fn verify_cs_pki_jwt(
     let swversion = parse_swversion(c.take("swversion")?)?;
     let min_swversion = MIN_CS_SWVERSION.max(w.min_swversion);
     ATTEST.check(swversion >= min_swversion, "swversion")?;
-    let nonces: Vec<String> = c.take("eat_nonce")?;
-    ATTEST.check(!nonces.is_empty() && nonces == exp.eat_nonces, "eat_nonce")?;
+    check_nonces(&mut c, exp.eat_nonces)?;
     let accounts: Vec<String> = c.take("google_service_accounts")?;
     ATTEST.check(accounts == [w.service_account.as_str()], "service_account")?;
 
@@ -566,8 +603,65 @@ mod tests {
         assert!(historical(0, window));
         assert!(!historical(0, window + 1));
         assert!(!historical(100, 0), "collected before it was parked");
+        // The clock was set back between park and collection: up to the skew that is no reason to refuse.
+        for (back, ok) in [(-1, true), (-60, true), (-61, false)] {
+            assert_eq!(historical(0, back), ok, "collected at {back}");
+            assert_eq!(historical(30, 30 + back), ok, "collected at {back}");
+        }
+        assert!(
+            historical(-60, -61),
+            "the later end still counts for the token"
+        );
+        assert!(!historical(-61, -62), "token newer than the later end");
+        for (from, to) in [(-1, i64::MAX), (i64::MAX, -2)] {
+            assert!(
+                !historical(from - NOW, to - NOW),
+                "a span that no number holds"
+            );
+        }
         assert!(!historical(61, 100), "token older than the grant");
         assert!(!historical(-100, -61), "token newer than collection");
+    }
+
+    #[test]
+    fn a_broker_reads_the_time_from_its_own_token_and_from_no_other() {
+        let anchors = World::new().verify().roots.cs_anchors;
+        let good = claims(AttestationRole::Broker, INSTANCE, NOW, &nonces());
+        let verify = |chain: &[Vec<u8>], claims: &Obj, nonces: &[String]| {
+            let chain: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+            let tok = pki::sign_jwt(&chain, claims);
+            verify_token(&tok, &anchors, BROKER_AUDIENCE_V4, nonces).map_err(|e| e.detail)
+        };
+        let chain = [pki::leaf_der()];
+        assert_eq!(verify(&chain, &good, &nonces()), Ok(NOW));
+        // It says nothing about how old the token is: that is for the caller, who has a clock.
+        let old = claims(AttestationRole::Broker, INSTANCE, NOW - 86_400, &nonces());
+        assert_eq!(verify(&chain, &old, &nonces()), Ok(NOW - 86_400));
+
+        for (path, value, want) in [
+            ("iss", JsonValue::str("https://example.com"), "iss"),
+            ("aud", JsonValue::str(WORKER_AUDIENCE_V4), "aud"),
+            ("eat_nonce", text(&["11".repeat(32)]), "eat_nonce"),
+            ("nbf", JsonValue::Int(NOW + 61), "token time"),
+            ("exp", JsonValue::Int(NOW), "timestamps"),
+        ] {
+            let mut changed = good.clone();
+            set(&mut changed, path, value);
+            assert_eq!(verify(&chain, &changed, &nonces()), Err(want), "{path}");
+        }
+        assert_eq!(verify(&chain, &good, &[]), Err("eat_nonce"));
+        let (leaf, expired) = pki::issue_through_intermediate(true, 2026);
+        assert_eq!(verify(&[leaf, expired], &good, &nonces()), Err("x5c chain"));
+
+        let tok = pki::sign_jwt(&[&chain[0]], &good);
+        for broken in [
+            &tok[..tok.len() - 8],
+            &tok[..tok.rfind('.').unwrap()],
+            "a.b.c",
+            "",
+        ] {
+            assert!(verify_token(broken, &anchors, BROKER_AUDIENCE_V4, &nonces()).is_err());
+        }
     }
 
     #[test]

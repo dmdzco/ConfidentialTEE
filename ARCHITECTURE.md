@@ -8,7 +8,7 @@ Five pieces. Four are trusted, one is not.
 | 2 | [`tl-key-broker`](crates/tl-key-broker/) | An Intel TDX VM without a GPU | Yes |
 | 3 | [`tl-enclave-kernel`](crates/tl-enclave-kernel/) and [`box_stub.py`](stub/box_stub.py) | A TDX VM with one H100 | Yes |
 | 4 | [`tl-ffi`](crates/tl-ffi/) and [`swift/`](swift/README.md) | The client's machine | Yes, by the client |
-| 5 | [`orchestrator.py`](orchestrator/orchestrator.py), storage, network, scheduler | Anywhere | **No** |
+| 5 | Storage, network, scheduler | The operator's cloud | **No** |
 
 ## 1. `tl-tee-core`: every format and every check
 
@@ -36,17 +36,16 @@ boot and live in memory, so a restart loses every parked job.
 
 ## 3. `tl-enclave-kernel`: PID 1 of a VM that serves one job
 
-It is the first process of the worker VM. It forks every other program before it has a second thread, while there is
-nothing secret in memory:
+It is the first process of the worker VM, and **the only one with a network**. It forks the two other programs before it
+has a second thread, while there is nothing secret in memory:
 
 | Program | User | Sees |
 | --- | ---: | --- |
-| Orchestrator | 10000 | The network and its end of the control channel. No job folder, no artifacts, no model |
-| vLLM | 10002 | The weights, the GPU, loopback. No job folder |
+| vLLM | 10002 | The weights, the GPU, its own loopback. No network, no job folder |
 | The box: `box_stub.py`, then the workload | 10010 | The job's folders and the pinned archive. No network, no `/proc`, no other process |
 
-Each gets its own mount and IPC namespaces, a new root with only the listed folders, no capabilities and a system-call
-filter. The box and the orchestrator also get their own PID namespace; the box and vLLM an empty network namespace.
+Each gets its own mount, IPC and network namespaces, a new root with only the listed folders, no capabilities and a
+system-call filter. The network namespace is empty but for its loopback. The box also gets its own PID namespace.
 
 `box_stub.py` is the first Python code in the box. It installs the system-call allowlist, tries the forbidden doors and
 stops if one opens, checks the archive's hash again, unpacks only plain `.py` files, and calls the workload.
@@ -60,10 +59,10 @@ Four C functions ([`tl_ffi.h`](crates/tl-ffi/include/tl_ffi.h)): `tl_call` for e
 Rust does every check. Swift owns the client's key (Keychain, wrapped by the Secure Enclave when there is one) and the
 record of the last accepted result, so an old result can never replace a newer one.
 
-## 5. The orchestrator: untrusted on purpose
+## 5. Everything outside: untrusted on purpose
 
-It carries encrypted files between a bucket, the broker and PID 1. It holds no key. PID 1 checks every artifact, document
-and answer again, so the worst it can do is make the job fail.
+The bucket, the scheduler and the network carry encrypted files and signed messages. They hold no key. PID 1 checks every
+artifact, document and answer itself, so the worst they can do is make the job fail.
 
 ## The life of a job
 
@@ -130,19 +129,38 @@ includes the image and weights that made it, the job, the tenant and the previou
 or extending a file therefore fails. What the opener returns is provisional until the whole file matches the signed
 manifest.
 
-### The control channel
+### The only way out
 
-PID 1 and the orchestrator share one Unix socket pair and a fixed script of three requests: load, attest, run. Files
-travel as open descriptors, never in a message. The first failure ends the script. There is no retry, no status request
-and no second job.
+There is no untrusted program in the worker VM that has a network, so neither the workload nor vLLM has a neighbour to
+whisper to. PID 1 makes every connection itself, in four files without `unsafe`:
+
+| File | What it does |
+| --- | --- |
+| [`tls.rs`](crates/tl-enclave-kernel/src/tls.rs) | TLS 1.3 with `rustls` and `ring`, checked against four of Google's root certificates that are compiled in |
+| [`http_client.rs`](crates/tl-enclave-kernel/src/http_client.rs) | One bounded HTTP/1.1 request per connection, under one deadline. Follows no redirect |
+| [`gcp.rs`](crates/tl-enclave-kernel/src/gcp.rs) | Whom PID 1 talks to, each with the one credential meant for it |
+| [`drive.rs`](crates/tl-enclave-kernel/src/drive.rs) | The order of it all: load, attest, run, wipe, upload, report |
+
+**No name is ever looked up.** Google's names all answer at the four addresses of Private Google Access,
+`199.36.153.8/30`, which are constants. Everything else is an address to begin with: the VM's metadata server, and for a
+VM made for one job the broker in the same private network. So no DNS query leaves the VM, and none can carry anything.
+
+**TLS protects no secret of a job.** It keeps the VM's own cloud tokens from being read on the way. Inputs and results are
+sealed end to end, artifacts are checked against compiled hashes, and documents by their signatures, in `tl-tee-core`.
+If every TLS connection were open to an attacker, they would still see ciphertext and could still only make the job fail.
+
+What PID 1 sends is sealed, signed, or one of the fixed codes, counts and names in `drive.rs`. Text that the workload or
+the model server writes is never among it. Before a result is even sealed, both programs have been killed, PID 1
+has checked in `/proc` that no process of theirs is left, and the opened input is deleted. The files go out after the job's
+folder is wiped.
 
 ## Images and pins
 
 `build.rs` compiles the names, sizes and hashes of the workload, the runtime manifest and the weights into the kernel. A
 kernel without pins does not start, and nothing at run time can change them.
 
-[`.dockerignore`](.dockerignore) is an allowlist: a build context holds the manifests, the crates' sources, `box_stub.py`
-and `orchestrator.py`. Tests, documents and `examples/` stay out. Check it yourself:
+[`.dockerignore`](.dockerignore) is an allowlist: a build context holds the manifests, the crates' sources with Google's
+root certificates, and `box_stub.py`. Tests, documents and `examples/` stay out. Check it yourself:
 
 ```bash
 python3 examples/hello_glassbox/docker_context.py

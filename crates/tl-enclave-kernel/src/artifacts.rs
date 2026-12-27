@@ -41,6 +41,8 @@ pub type ArtifactSnapshot = BTreeMap<String, FileStat>;
 /// Made by `build.rs` from the `closed-pins.json` that `TL_CLOSED_PINS_JSON` names, in the order of
 /// that file. Empty without one.
 pub const COMPILED_PINS: &[ArtifactPin] = include!(concat!(env!("OUT_DIR"), "/pins.rs"));
+/// That same file, byte for byte, which [`RUNTIME_MANIFEST`] is. Empty without one.
+pub const COMPILED_MANIFEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/manifest.bin"));
 
 pub const CLOSED_CODE: &str = "closed-code.tar";
 pub const RUNTIME_MANIFEST: &str = "runtime-manifest.json";
@@ -234,15 +236,14 @@ mod tests {
         assert_eq!(hashes.runtime_manifest, sha256_hex(raw));
         assert_eq!(pins[0].rel_path, CLOSED_CODE);
         assert_eq!(pins[1].size, raw.len() as u64);
-        // All of them travel in one frame of the control channel.
-        assert!(pins.len() <= crate::fd_pass::MAX_FDS);
         for pin in &pins {
             validate_rel_path(pin.rel_path).unwrap();
         }
         assert!(build::pins(b"{}").is_err());
         // Empty in an ordinary build. With `TL_CLOSED_PINS_JSON` set, this checks the real ones.
-        let expected = option_env!("TL_CLOSED_PINS_JSON").map(|file| fs::read(file).unwrap());
-        let expected = expected.map_or(vec![], |raw| repository_pins(&raw).0);
+        let raw = option_env!("TL_CLOSED_PINS_JSON").map(|file| fs::read(file).unwrap());
+        assert_eq!(COMPILED_MANIFEST, raw.as_deref().unwrap_or_default());
+        let expected = raw.map_or(vec![], |raw| repository_pins(&raw).0);
         assert_eq!(COMPILED_PINS, expected);
     }
 

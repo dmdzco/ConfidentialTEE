@@ -85,6 +85,20 @@ private final class WatchingStore: TEESecretStore, @unchecked Sendable {
     func save(account: String, data: Data) throws {}
 }
 
+/// Software keys in the place of those that the Secure Enclave would make.
+private final class MadeKeys: @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: [SecKey] = []
+    var all: [SecKey] { lock.withLock { keys } }
+
+    func create() throws -> SecKey {
+        let attributes: [CFString: Any] = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256]
+        let key = try #require(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
+        lock.withLock { keys.append(key) }
+        return key
+    }
+}
+
 private func temporaryFolder() -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 }
@@ -202,9 +216,75 @@ extension TCBClientTests { @Suite struct TEEKeyStoreV3Tests {
             }
         }
         let query = SecureEnclaveWrapper(tag: "t").existingKeysQuery
+        #expect(query[kSecAttrAccessGroup] == nil)
         #expect(query[kSecMatchLimit] as? String == kSecMatchLimitAll as String)
         #expect(query[kSecAttrTokenID] as? String == kSecAttrTokenIDSecureEnclave as String)
         #expect(query[kSecAttrKeyClass] as? String == kSecAttrKeyClassPrivate as String)
+    }
+
+    /// MAC-06: without a group macOS adds to the first one but reads and changes in all, so whoever shares another
+    /// group with the app could put an item in the place of ours.
+    @Test func everyCallNamesTheOneAccessGroup() throws {
+        let groups = ["TEAM.app", "TEAM.shared"]
+        for (asked, group) in [(nil, "TEAM.app"), ("TEAM.app", "TEAM.app"), ("TEAM.shared", "TEAM.shared")] as [(String?, String)] {
+            let keychain = try DataProtectionKeychain(service: "s", accessGroup: asked, entitledTo: groups)
+            #expect(keychain.accessGroup == group)
+            for more in [[:], [kSecReturnData: true]] as [[CFString: Any]] {
+                let query = try #require(keychain.query("a", more) as? [CFString: Any])
+                #expect(query[kSecAttrAccessGroup] as? String == group && query[kSecAttrService] as? String == "s")
+                #expect(query[kSecReturnData] as? Bool == more[kSecReturnData] as? Bool)
+            }
+            let wrapper = SecureEnclaveWrapper(tag: "t", accessGroup: keychain.accessGroup)
+            #expect(wrapper.existingKeysQuery[kSecAttrAccessGroup] as? String == group)
+            let access = try #require(SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleAfterFirstUnlock, .privateKeyUsage, nil))
+            let made = try #require(wrapper.newKeyAttributes(access)[kSecPrivateKeyAttrs] as? [CFString: Any])
+            #expect(made[kSecAttrAccessGroup] as? String == group && made[kSecAttrApplicationTag] as? Data == Data("t".utf8))
+            #expect(made[kSecAttrIsPermanent] as? Bool == true && made[kSecAttrAccessControl] != nil)
+        }
+        for (asked, groups) in [(nil, []), ("TEAM.other", groups), ("TEAM.app", [])] as [(String?, [String])] {
+            #expect(throws: TEEKeyStoreV3Error.missingEntitlement) {
+                try DataProtectionKeychain(service: "s", accessGroup: asked, entitledTo: groups)
+            }
+        }
+    }
+
+    /// MAC-03: two processes that wrapped for the first time at once each made a Secure Enclave key under one tag.
+    @Test func aSecondProcessFindsTheWrappingKeyThatTheFirstMade() async throws {
+        let folder = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let locks = try TEELockDirectory(folder)
+        let made = MadeKeys()
+        // It is held as another process would hold it.
+        let other = Darwin.open(folder.appendingPathComponent("se-wrap-key.lock").path, O_RDWR | O_CREAT, 0o600)
+        #expect(other >= 0 && flock(other, LOCK_EX) == 0)
+        let waiting = Task.detached {
+            let key = try SecureEnclaveWrapper(tag: "t", locks: locks).onlyKey(existing: { made.all }, create: made.create)
+            return key == made.all.first
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(made.all.isEmpty, "it looked, or made one, while the other was at it")
+        let first = try made.create()
+        close(other)
+        #expect(try await waiting.value)
+        #expect(made.all == [first])
+        // The key store holds its own lock while it wraps, and that is another one.
+        let keys = try locks.locked("client-export-key") {
+            try SecureEnclaveWrapper(tag: "t", locks: locks).onlyKey(existing: { made.all }, create: made.create)
+        }
+        #expect(keys == first)
+        let alone = try SecureEnclaveWrapper(tag: "t").onlyKey(existing: { [] }, create: made.create)
+        #expect(made.all == [first, alone])
+    }
+
+    /// MAC-05: a key that is swapped out stays on the disk, where nobody wipes it.
+    @Test func secretsLieInLockedPagesOfTheirOwn() {
+        let page = Int(getpagesize())
+        for size in [0, 1, 32, page, page + 1] {
+            let secrets = (0..<3).map { _ in SecretBytes(zeroed: size) }
+            let starts = secrets.map { $0.withUnsafeBytes { Int(bitPattern: $0.baseAddress) } }
+            #expect(starts.allSatisfy { $0 % page == 0 } && Set(starts).count == 3)
+            #expect(secrets.allSatisfy { $0.isLocked && $0.count == size }, "\(size)")
+        }
     }
 
     @Test func anAnswerThatIsNotBytesIsNotTakenForAMissingItem() throws {
@@ -306,11 +386,18 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
     private var account: String { "threadline.tee.state-v3." + tenant }
     private func open() throws -> MonotonicSeqStoreV3 { try MonotonicSeqStoreV3(directory: folder, secrets: secrets) }
 
+    /// For a tenant with nothing revoked, which is the first revision of its state.
+    private func openWithFloor() throws -> MonotonicSeqStoreV3 {
+        let store = try open()
+        try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
+        return store
+    }
+
     /// Stores what `commit` would, with one part of it replaced.
-    private func store(_ state: TEETenantState, replacing old: String = "", with new: String = "") throws {
+    private func store(_ state: TEETenantState, at name: String? = nil, replacing old: String = "", with new: String = "") throws {
         let text = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
         #expect(old.isEmpty || text.contains(old))
-        secrets[account] = Data(text.replacingOccurrences(of: old, with: new).utf8)
+        secrets[name ?? account] = Data(text.replacingOccurrences(of: old, with: new).utf8)
     }
 
     // MARK: Results
@@ -323,6 +410,7 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
             let job = try TestJob(seq: seq, prev: previous, client: client, tenantSeed: seed)
             let grant = try job.park()
             let result = try job.collect(job.run(grant, output: [Data("graph".utf8)]).documents, grant.job)
+            try open().raiseFloor(tenantID: job.tenantID, to: TLTrustFloor())
             let state = try open().advance(result: result, job: job.terms)
             #expect(state.chain == TLChainState(lastSeq: seq, lastManifestHash: result.manifestSha256Hex))
             #expect(try open().state(for: job.tenantID) == state)
@@ -349,8 +437,67 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         #expect(try store.state(for: job.tenantID) == TEETenantState())
     }
 
-    @Test func rollbackSkipForkAndReplayAreRefusedAndChangeNothing() throws {
+    /// MAC-01: the floor was read before a long check, and a revocation that came in meanwhile was not looked at again.
+    @Test func whatWasRevokedWhileAResultWasCheckedIsNotRecorded() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let result = try job.collect(job.run(grant, output: [Data("graph".utf8)]).documents, grant.job)
+        let bare = { (hash: String) in String(hash.dropFirst("sha256:".count)) }
+        for revoked in [
+            TLTrustFloor(revokedImageDigests: [digest("ee"), workerImage]), TLTrustFloor(revokedImageDigests: [bare(workerImage)]),
+            TLTrustFloor(revokedImageDigests: [brokerImage]),
+            TLTrustFloor(revokedWeightsHashes: [weights]), TLTrustFloor(revokedWeightsHashes: [bare(weights)]),
+        ] {
+            secrets["threadline.tee.state-v3." + job.tenantID] = nil
+            let store = try open()
+            try store.raiseFloor(tenantID: job.tenantID, to: TLTrustFloor())
+            _ = try store.floorForCollect(tenantID: job.tenantID)
+            // Another process learns of it.
+            let state = try open().raiseFloor(tenantID: job.tenantID, to: revoked)
+            #expect(throws: TLCoreError.revoked) { try store.advance(result: result, job: job.terms) }
+            #expect(try store.state(for: job.tenantID) == state && state.chain == TLChainState())
+        }
+        secrets["threadline.tee.state-v3." + job.tenantID] = nil
         let store = try open()
+        let unrelated = TLTrustFloor(revokedImageDigests: [digest("ee")], revokedWeightsHashes: [digest("ee")])
+        try store.raiseFloor(tenantID: job.tenantID, to: unrelated)
+        #expect(try store.advance(result: result, job: job.terms).chain.lastSeq == 1)
+        // Nor does one that is recorded pass again once it is revoked.
+        try store.raiseFloor(tenantID: job.tenantID, to: TLTrustFloor(revokedImageDigests: [workerImage]))
+        #expect(throws: TLCoreError.revoked) { try store.advance(result: result, job: job.terms) }
+    }
+
+    /// M11 and BU-04: the floor was there when the collection began, and the Keychain item was lost while the result was
+    /// opened. An empty state then took a first result, whatever had been revoked before.
+    @Test func aResultIsNotRecordedOnceTheFloorIsLost() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let result = try job.collect(job.run(grant, output: [Data("graph".utf8)]).documents, grant.job)
+        let account = "threadline.tee.state-v3." + job.tenantID
+        let store = try open()
+        try store.raiseFloor(tenantID: job.tenantID, to: TLTrustFloor(revokedImageDigests: [digest("ee")]))
+        _ = try store.floorForCollect(tenantID: job.tenantID)
+        let kept = try #require(secrets[account])
+        secrets[account] = nil
+        for _ in 0..<2 {  // trying again does not help, and stores nothing
+            #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.advance(result: result, job: job.terms) }
+            #expect(secrets[account] == nil)
+        }
+        // Nor does an item that has the result already but no floor: the same result again is no way around it.
+        secrets[account] = kept
+        let state = try store.advance(result: result, job: job.terms)
+        #expect(state.chain.lastSeq == 1)
+        try self.store(state, at: account, replacing: "\"hasFloor\"", with: "\"unknown\"")
+        let unknown = secrets[account]
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.advance(result: result, job: job.terms) }
+        #expect(secrets[account] == unknown)
+        // Whoever says what is revoked can go on, and that counts at once.
+        try store.raiseFloor(tenantID: job.tenantID, to: TLTrustFloor(revokedImageDigests: [workerImage]))
+        #expect(throws: TLCoreError.revoked) { try store.advance(result: result, job: job.terms) }
+    }
+
+    @Test func rollbackSkipForkAndReplayAreRefusedAndChangeNothing() throws {
+        let store = try openWithFloor()
         try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         let state = try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b)
         let refused: [(UInt64, String?, String)] = [(1, nil, a), (2, a, a), (4, b, a), (3, a, a), (3, nil, a)]
@@ -364,7 +511,7 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         }
         // The very same result again is harmless.
         #expect(try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b) == state)
-        #expect(try store.state(for: tenant) == state && state.revision == 2)
+        #expect(try store.state(for: tenant) == state && state.revision == 3)
     }
 
     // MARK: Trust floor
@@ -391,24 +538,31 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
     /// S10: what a tenant had revoked is not known any more, so nothing new may start until the app has said it.
     @Test func noNextJobWithoutAFloor() throws {
         let store = try open()
-        #expect(try store.stateForNextJob(tenantID: tenant) == TEETenantState())  // a new tenant has lost nothing
+        // MAC-02: a tenant whose item was deleted looks just like a new one, and began again at 1 with nothing revoked.
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
+        #expect(secrets[account] == nil)
         secrets["threadline.tee.seq." + tenant] = Data(#"{"last_manifest_hash":"\#(a)","last_seq":41}"#.utf8)
         #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
-        try store.advance(tenantID: tenant, seq: 42, prevManifestHash: a, manifestHash: b)
-        #expect(throws: MonotonicSeqV3Error.missingFloor) { try open().stateForNextJob(tenantID: tenant) }
+        #expect(throws: MonotonicSeqV3Error.missingFloor) {
+            try store.advance(tenantID: tenant, seq: 42, prevManifestHash: a, manifestHash: b)
+        }
+        #expect(secrets[account] == nil)
 
         // Said once, it is known, even if there is nothing to revoke and no version to ask for.
         let state = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
-        #expect(state.floor == TLTrustFloor() && !state.isMissingFloor && state.revision == 2)
+        #expect(state.floor == TLTrustFloor() && !state.isMissingFloor && state.revision == 1 && state.chain.lastSeq == 41)
         #expect(try store.raiseFloor(tenantID: tenant, to: TLTrustFloor()) == state)
         #expect(try open().stateForNextJob(tenantID: tenant) == state)
 
-        // An item from before this was recorded: its own floor is enough, the lowest one is not.
+        // An item from before this was recorded, whatever its floor: nobody says that it is all that was known.
         // The key is renamed, not cut out: JSON keys come in any order, so a comma may not follow it.
         try self.store(state, replacing: "\"hasFloor\"", with: "\"unknown\"")
         #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
         let raised = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor(minPolicyVersion: 2))
         try self.store(raised, replacing: "\"hasFloor\"", with: "\"unknown\"")
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.stateForNextJob(tenantID: tenant) }
+        #expect(throws: MonotonicSeqV3Error.missingFloor) { try store.floorForCollect(tenantID: tenant) }
+        try store.raiseFloor(tenantID: tenant, to: raised.floor)
         #expect(try store.stateForNextJob(tenantID: tenant).floor == raised.floor)
         #expect(throws: MonotonicSeqV3Error.invalidTenantID) { try store.stateForNextJob(tenantID: "t") }
     }
@@ -420,7 +574,6 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
             #expect(throws: MonotonicSeqV3Error.missingFloor, "\(what)") { try store.floorForCollect(tenantID: tenant) }
         }
         refuse("a tenant with a parked job is not new, so its state was lost")
-        #expect(try store.stateForNextJob(tenantID: tenant) == TEETenantState())
         #expect(secrets[account] == nil)
 
         let floor = TLTrustFloor(minPolicyVersion: 5, revokedImageDigests: [workerImage])
@@ -432,8 +585,10 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         secrets["threadline.tee.seq." + tenant] = Data(#"{"last_manifest_hash":"\#(a)","last_seq":1}"#.utf8)
         secrets[account] = nil
         refuse("lost, and the older app's chain took its place")
-        try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b)
-        refuse("a result recorded since does not bring the floor back")
+        #expect(throws: MonotonicSeqV3Error.missingFloor) {
+            try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b)
+        }
+        refuse("a result that comes in does not bring the floor back")
         try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
         #expect(try store.floorForCollect(tenantID: tenant) == TLTrustFloor())
         #expect(throws: MonotonicSeqV3Error.invalidTenantID) { try store.floorForCollect(tenantID: "t") }
@@ -511,8 +666,8 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
 
     @Test func filesAreNeverBelieved() throws {
         let store = try open()
-        try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         try store.raiseFloor(tenantID: tenant, to: TLTrustFloor(minPolicyVersion: 5, revokedImageDigests: [workerImage]))
+        try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         let state = try store.state(for: tenant)
         #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["\(tenant).lock"])
 
@@ -529,8 +684,8 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
 
     @Test func tamperedItemsAreRefusedAndNotReplaced() throws {
         let store = try open()
-        try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
-        let state = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor(revokedImageDigests: [workerImage]))
+        try store.raiseFloor(tenantID: tenant, to: TLTrustFloor(revokedImageDigests: [workerImage]))
+        let state = try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         let good = try #require(secrets[account])
         var items = [Data(), Data("{}".utf8), Data("2".utf8), good.dropLast(), good + good]
         for (old, new) in [
@@ -560,20 +715,25 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
 
     /// Without its item a tenant looks new, and the results that follow the lost ones are refused.
     @Test func aLostItemDoesNotLetTheChainGoOn() throws {
-        let store = try open()
+        let store = try openWithFloor()
         try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         secrets[account] = nil
-        #expect(throws: TLCoreError.trust) {
+        #expect(throws: MonotonicSeqV3Error.missingFloor) {
             try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b)
         }
         #expect(secrets[account] == nil)
+        // A floor alone does not bring the chain back.
+        let state = try store.raiseFloor(tenantID: tenant, to: TLTrustFloor())
+        #expect(throws: TLCoreError.trust) {
+            try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b)
+        }
+        #expect(try store.state(for: tenant) == state)
     }
 
     @Test func countersAtTheirLimitAreErrorsAndNotTraps() throws {
-        var state = TEETenantState()
-        state.forge(revision: .max)
-        try store(state)
-        let (item, store) = (secrets[account], try open())
+        let store = try openWithFloor()
+        try self.store(store.state(for: tenant), replacing: "\"revision\":1", with: "\"revision\":\(UInt64.max)")
+        let item = secrets[account]
         #expect(throws: MonotonicSeqV3Error.corruptedState) {
             try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         }
@@ -583,21 +743,23 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         #expect(secrets[account] == item)
 
         // The chain of an older install ends where the core's numbers do.
-        secrets[account] = nil
         for (last, error) in [(UInt64(Int64.max), nil), (.max, .corruptedState)] as [(UInt64, MonotonicSeqV3Error?)] {
+            secrets[account] = nil
             secrets["threadline.tee.seq." + tenant] = Data(#"{"last_manifest_hash":"\#(a)","last_seq":\#(last)}"#.utf8)
+            if error == nil { try store.raiseFloor(tenantID: tenant, to: TLTrustFloor()) }
+            let item = secrets[account]
             for seq in [last, last &+ 1] {
                 let thrown = #expect(throws: (any Error).self) {
                     try store.advance(tenantID: tenant, seq: seq, prevManifestHash: a, manifestHash: b)
                 }
-                if let error { #expect(thrown as? MonotonicSeqV3Error == error) }
+                #expect(thrown as? MonotonicSeqV3Error == error)  // or one of the core's
             }
-            #expect(secrets[account] == nil)
+            #expect(secrets[account] == item)
         }
     }
 
     @Test func aFailedWriteLeavesTheOldState() throws {
-        let store = try open()
+        let store = try openWithFloor()
         let state = try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
         secrets.failsToSave = true
         #expect(throws: TEEKeyStoreV3Error.keychain(errSecIO)) {
@@ -605,7 +767,7 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         }
         secrets.failsToSave = false
         #expect(try store.state(for: tenant) == state)
-        #expect(try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b).revision == 2)
+        #expect(try store.advance(tenantID: tenant, seq: 2, prevManifestHash: a, manifestHash: b).revision == 3)
     }
 
     @Test func existingInstallKeepsItsChain() throws {
@@ -613,23 +775,25 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         secrets["threadline.tee.seq." + tenant] = old
         let store = try open()
         #expect(try store.state(for: tenant).chain == TLChainState(lastSeq: 41, lastManifestHash: a))
+        // S10: the older app stored no floor, and the state says so until there is one.
+        #expect(try store.state(for: tenant).isMissingFloor)
+        // Raising the floor must not lose the chain.
+        #expect(try !store.raiseFloor(tenantID: tenant, to: TLTrustFloor(minPolicyVersion: 2)).isMissingFloor)
         #expect(throws: TLCoreError.trust) {
             try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: b)
         }
-        // S10: the older app stored no floor, and the state says so until there is one.
-        #expect(try store.state(for: tenant).isMissingFloor)
-        // Raising the floor first must not lose the chain.
-        #expect(try !store.raiseFloor(tenantID: tenant, to: TLTrustFloor(minPolicyVersion: 2)).isMissingFloor)
         try store.advance(tenantID: tenant, seq: 42, prevManifestHash: a, manifestHash: b)
         #expect(try open().state(for: tenant).chain.lastSeq == 42)
         #expect(secrets["threadline.tee.seq." + tenant] == old)
-        // S10: without its own item the store falls back to that old chain. The floor is gone, and the state says
-        // so, also after another result was recorded.
+        // S10: without its own item the store falls back to that old chain. The floor is gone, the state says so, and
+        // even the result that comes next in that chain is not recorded.
         secrets[account] = nil
         #expect(try store.state(for: tenant).isMissingFloor)
-        try store.advance(tenantID: tenant, seq: 42, prevManifestHash: a, manifestHash: b)
-        #expect(try open().state(for: tenant).isMissingFloor)
-        #expect(!TEETenantState().isMissingFloor)
+        #expect(throws: MonotonicSeqV3Error.missingFloor) {
+            try store.advance(tenantID: tenant, seq: 42, prevManifestHash: a, manifestHash: b)
+        }
+        #expect(try secrets[account] == nil && open().state(for: tenant).isMissingFloor)
+        #expect(TEETenantState().isMissingFloor)
         secrets[account] = nil
         secrets["threadline.tee.seq." + tenant] = Data("41".utf8)
         #expect(throws: MonotonicSeqV3Error.corruptedState) { try store.state(for: tenant) }
@@ -658,8 +822,7 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
     }
 
     @Test func foldersAndLocksThatOthersCouldChangeAreRefused() throws {
-        let store = try open()
-        try store.advance(tenantID: tenant, seq: 1, prevManifestHash: nil, manifestHash: a)
+        let store = try openWithFloor()
         let lock = folder.appendingPathComponent("\(tenant).lock")
         #expect(try mode(folder) == 0o700 && mode(lock) == 0o600)
         for (url, good, bad) in [(folder, 0o755, [0o720, 0o702, 0o777]), (lock, 0o600, [0o620, 0o602])] {

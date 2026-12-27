@@ -18,6 +18,11 @@ public struct TEELockDirectory: Sendable {
         try checkFolder()
     }
 
+    /// The one for whoever uses the Keychain items of `service`: another process must find the same folder.
+    static func shared(for service: String) throws -> TEELockDirectory {
+        try TEELockDirectory(URL.applicationSupportDirectory.appending(components: service, "locks"))
+    }
+
     func locked<T>(_ name: String, _ body: () throws -> T) throws -> T {
         try checkFolder()
         // By its whole path: on macOS, `openat` fails with ENOENT when two callers create one file at once.

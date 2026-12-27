@@ -84,12 +84,18 @@ public final class TEEKeyStoreV3: Sendable {
         self.locks = locks
     }
 
-    /// The real Keychain and Secure Enclave. `nameSuffix` keeps a beta copy apart (".beta").
-    public static func system(nameSuffix: String = "", locks: TEELockDirectory? = nil) throws -> TEEKeyStoreV3 {
-        let enclave = SecureEnclaveWrapper(tag: TEEKeychainNames.wrapKeyTag + nameSuffix)
-        return TEEKeyStoreV3(
-            store: try DataProtectionKeychain(service: TEEKeychainNames.service + nameSuffix),
-            wrapper: SecureEnclave.isAvailable ? enclave : nil, locks: locks)
+    /// The real Keychain and Secure Enclave. `nameSuffix` keeps a beta copy apart (".beta"). Everything is in
+    /// `accessGroup`, or without one in the first that the app is entitled to. All processes that share it must
+    /// share `locks` too; without any they meet in a folder in Application Support.
+    public static func system(
+        nameSuffix: String = "", accessGroup: String? = nil, locks: TEELockDirectory? = nil
+    ) throws -> TEEKeyStoreV3 {
+        let service = TEEKeychainNames.service + nameSuffix
+        let keychain = try DataProtectionKeychain(service: service, accessGroup: accessGroup)
+        let locks = try locks ?? .shared(for: service)
+        let enclave = SecureEnclaveWrapper(
+            tag: TEEKeychainNames.wrapKeyTag + nameSuffix, accessGroup: keychain.accessGroup, locks: locks)
+        return TEEKeyStoreV3(store: keychain, wrapper: SecureEnclave.isAvailable ? enclave : nil, locks: locks)
     }
 
     /// The stored key, or `nil` when there is none. Never creates one.
@@ -155,21 +161,32 @@ public final class TEEKeyStoreV3: Sendable {
 
 /// The Data Protection Keychain. Refuses to exist in a process without the entitlement, where macOS
 /// would otherwise use the older login Keychain.
+///
+/// Every call names one access group. Without it the Keychain adds to the first group but reads and changes
+/// in all of them, so an app in another shared group could put its item in the place of ours.
 public struct DataProtectionKeychain: TEESecretStore {
     private let service: String
+    let accessGroup: String
 
-    public init(service: String) throws {
+    /// Without an `accessGroup` it is the first one of the entitlement, where macOS has put every item so far.
+    public init(service: String, accessGroup: String? = nil) throws {
         let task = SecTaskCreateFromSelf(nil)
         let name = "keychain-access-groups" as CFString
         let groups = task.flatMap { SecTaskCopyValueForEntitlement($0, name, nil) } as? [String]
-        guard groups?.isEmpty == false else { throw TEEKeyStoreV3Error.missingEntitlement }
-        self.service = service
+        try self.init(service: service, accessGroup: accessGroup, entitledTo: groups ?? [])
     }
 
-    private func query(_ account: String, _ more: [CFString: Any] = [:]) -> CFDictionary {
+    init(service: String, accessGroup: String?, entitledTo groups: [String]) throws {
+        guard let group = accessGroup ?? groups.first, groups.contains(group) else {
+            throw TEEKeyStoreV3Error.missingEntitlement
+        }
+        (self.service, self.accessGroup) = (service, group)
+    }
+
+    func query(_ account: String, _ more: [CFString: Any] = [:]) -> CFDictionary {
         let base: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
-            kSecUseDataProtectionKeychain: true,
+            kSecAttrAccessGroup: accessGroup, kSecUseDataProtectionKeychain: true,
         ]
         return base.merging(more) { _, new in new } as CFDictionary
     }
@@ -222,11 +239,17 @@ public struct SecureEnclaveWrapper: TEEKeyWrapper {
     private static let algorithm = SecKeyAlgorithm.eciesEncryptionCofactorVariableIVX963SHA256AESGCM
     private static let creation = NSLock()
     private let tag: Data
+    private let accessGroup: String?
+    private let locks: TEELockDirectory?
 
-    public init(tag: String) { self.tag = Data(tag.utf8) }
+    /// `accessGroup` is that of the store its items go to. `locks` also keeps other processes from making a
+    /// second key at the same time.
+    public init(tag: String, accessGroup: String? = nil, locks: TEELockDirectory? = nil) {
+        (self.tag, self.accessGroup, self.locks) = (Data(tag.utf8), accessGroup, locks)
+    }
 
     public func wrap(_ secret: SecretBytes) throws -> Data {
-        let key = try Self.creation.withLock { try existingKeys().first ?? createKey() }
+        let key = try onlyKey(existing: existingKeys, create: createKey)
         let wrapped = secret.withDataView { secret in
             SecKeyCopyPublicKey(key).flatMap {
                 SecKeyCreateEncryptedData($0, Self.algorithm, secret as CFData, nil)
@@ -234,6 +257,15 @@ public struct SecureEnclaveWrapper: TEEKeyWrapper {
         }
         guard let wrapped else { throw TEEKeyStoreV3Error.secureEnclave }
         return wrapped as Data
+    }
+
+    /// The first key there is, or a new one, with nobody else between the look and the making. The lock is not the
+    /// one that `TEEKeyStoreV3` already holds when it wraps: a lock file does not let its own holder in twice.
+    func onlyKey(existing: () throws -> [SecKey], create: () throws -> SecKey) throws -> SecKey {
+        try Self.creation.withLock {
+            guard let locks else { return try existing().first ?? create() }
+            return try locks.locked("se-wrap-key") { try existing().first ?? create() }
+        }
     }
 
     public func unwrap(_ wrapped: Data) throws -> SecretBytes {
@@ -250,13 +282,21 @@ public struct SecureEnclaveWrapper: TEEKeyWrapper {
         throw TEEKeyStoreV3Error.secureEnclave
     }
 
+    /// What finds the key and what makes it name the same group.
+    private var place: [CFString: Any] {
+        var place: [CFString: Any] = [kSecAttrApplicationTag: tag]
+        place[kSecAttrAccessGroup] = accessGroup
+        return place
+    }
+
     var existingKeysQuery: [CFString: Any] {
-        [
-            kSecClass: kSecClassKey, kSecAttrApplicationTag: tag, kSecReturnRef: true,
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassKey, kSecReturnRef: true,
             kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecUseDataProtectionKeychain: true,
             kSecAttrKeyClass: kSecAttrKeyClassPrivate, kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
             kSecMatchLimit: kSecMatchLimitAll,
         ]
+        return query.merging(place) { _, new in new }
     }
 
     private func existingKeys() throws -> [SecKey] {
@@ -268,18 +308,20 @@ public struct SecureEnclaveWrapper: TEEKeyWrapper {
         return keys
     }
 
+    func newKeyAttributes(_ access: SecAccessControl) -> [CFString: Any] {
+        let key: [CFString: Any] = [kSecAttrIsPermanent: true, kSecAttrAccessControl: access]
+        return [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
+            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave, kSecUseDataProtectionKeychain: true,
+            kSecPrivateKeyAttrs: key.merging(place) { _, new in new },
+        ]
+    }
+
     private func createKey() throws -> SecKey {
         let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, .privateKeyUsage, nil)
         guard let access else { throw TEEKeyStoreV3Error.secureEnclave }
-        let attributes: [CFString: Any] = [
-            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
-            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave, kSecUseDataProtectionKeychain: true,
-            kSecPrivateKeyAttrs: [
-                kSecAttrIsPermanent: true, kSecAttrApplicationTag: tag, kSecAttrAccessControl: access,
-            ] as [CFString: Any],
-        ]
-        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, nil) else {
+        guard let key = SecKeyCreateRandomKey(newKeyAttributes(access) as CFDictionary, nil) else {
             throw TEEKeyStoreV3Error.secureEnclave
         }
         return key

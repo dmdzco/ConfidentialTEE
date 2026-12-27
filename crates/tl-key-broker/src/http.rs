@@ -87,6 +87,8 @@ const ROUTES: [(&str, &str, f64, f64); 4] = [
 pub struct Server {
     broker: Arc<BrokerState>,
     relay_token: String,
+    /// Reads the host's clock, which the broker does not simply believe.
+    host_clock: Box<dyn Fn() -> Result<i64, &'static str> + Send + Sync>,
     buckets: [TokenBucket; ROUTES.len()],
 }
 
@@ -96,25 +98,25 @@ impl Server {
         Self {
             broker,
             relay_token,
+            host_clock: Box::new(now_unix_checked),
             buckets: ROUTES.map(|(_, _, rate, burst)| TokenBucket::new(rate, burst)),
         }
     }
 
-    /// Returns the HTTP status and the body: a binary message, or JSON for health and refusals.
+    /// Answers a whole request at the time `now`, which must be one the broker trusts. Returns the HTTP
+    /// status and the body: a binary message, or JSON for health and refusals.
     pub fn handle(&self, head: &ParsedHead, body: &[u8], now: i64) -> (u16, Vec<u8>) {
-        self.route(head, body, now).map_or_else(
-            |e| (e.status, error_body("error", e.code)),
-            |body| (200, body),
-        )
+        let admitted = self.admit(head);
+        status_and_body(admitted.and_then(|()| self.route(head, body, now)))
     }
 
-    /// Checks what the head alone decides: the relay token, then the route. Returns the route's rate
-    /// limit, or `None` for `/health`, which is open to anyone.
-    fn admit(&self, head: &ParsedHead) -> Result<Option<&TokenBucket>, Refusal> {
+    /// Checks what the head alone decides: the relay token, the route, then the route's rate limit, of
+    /// which it takes one. Only `/health` is open to anyone, and without a limit.
+    fn admit(&self, head: &ParsedHead) -> Result<(), Refusal> {
         let path = head.target.split('?').next().unwrap_or_default();
         let route = (head.method.as_str(), path);
         if route == ("GET", "/health") {
-            return Ok(None);
+            return Ok(());
         }
         let token = head.headers.get("x-broker-relay-token");
         let supplied = token.map(String::as_str).unwrap_or_default();
@@ -122,16 +124,14 @@ impl Server {
         let mut routes = ROUTES.iter().zip(&self.buckets);
         let known = routes.find(|((method, path, ..), _)| route == (*method, *path));
         let (_, bucket) = known.ok_or(refuse(404, "unknown_route"))?;
-        Ok(Some(bucket))
+        check(bucket.allow(), 429, "rate_limited")
     }
 
+    /// Answers a request whose head was admitted.
     fn route(&self, head: &ParsedHead, body: &[u8], now: i64) -> Reply {
-        let Some(bucket) = self.admit(head)? else {
-            return Ok(self.broker.health(now));
-        };
-        check(bucket.allow(), 429, "rate_limited")?;
         let (path, query) = head.target.split_once('?').unwrap_or((&head.target, ""));
         match path {
+            "/health" => Ok(self.broker.health(now)),
             "/attest" => {
                 let nonce = query.strip_prefix("nonce=");
                 let nonce = nonce.ok_or(refuse(400, "missing_nonce"))?;
@@ -154,11 +154,11 @@ impl Server {
             check(bodiless, 400, "unexpected_body")
         });
         let whole = req.is_ok();
-        let (status, body) = match (req, now_unix_checked()) {
-            (Ok((head, body)), Ok(now)) => self.handle(&head, &body, now),
-            (Err(e), _) => (e.status, error_body("error", e.code)),
-            (_, Err(code)) => (500, error_body("error", code)),
-        };
+        let reply = req.and_then(|(head, body)| {
+            let host = (self.host_clock)().map_err(|code| refuse(500, code))?;
+            self.route(&head, &body, self.broker.trusted_now(host)?)
+        });
+        let (status, body) = status_and_body(reply);
         let mut out = DeadlineStream {
             inner: &mut stream,
             deadline: Instant::now() + CONN_DEADLINE,
@@ -187,12 +187,21 @@ impl Server {
     }
 }
 
+fn status_and_body(reply: Reply) -> (u16, Vec<u8>) {
+    reply.map_or_else(
+        |e| (e.status, error_body("error", e.code)),
+        |body| (200, body),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::tests::{broker, BrokerConfig, World};
     use crate::state::CancelRequest;
     use crate::testkit::NOW;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use tl_tee_core::json::Obj;
     use tl_tee_core::wire::encode_message;
 
@@ -206,6 +215,30 @@ mod tests {
             headers: headers.collect(),
             content_len: 0,
         }
+    }
+
+    /// A server whose host clock is set by hand, on a port of its own.
+    fn serve(edit: impl FnOnce(&mut Server)) -> (SocketAddr, Arc<AtomicI64>) {
+        let broker = Arc::new(broker(&World::new(), BrokerConfig::default()));
+        let mut server = Server::new(broker, "secret-tok".into());
+        let host = Arc::new(AtomicI64::new(NOW));
+        let clock = Arc::clone(&host);
+        server.host_clock = Box::new(move || Ok(clock.load(Ordering::SeqCst)));
+        edit(&mut server);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || server.serve(&listener));
+        (addr, host)
+    }
+
+    /// Sends `request` and reads the answer to its end, for at most half the time a request may take.
+    fn exchange(addr: SocketAddr, request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(CONN_DEADLINE / 2)).unwrap();
+        stream.write_all(request).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        String::from_utf8_lossy(&answer).into()
     }
 
     #[test]
@@ -267,6 +300,67 @@ mod tests {
         assert_eq!([(); 3].map(|()| bucket.allow()), [true, true, false]);
     }
 
+    /// RT2A-L7: the limit was checked only after the body, so requests far beyond it still held every
+    /// thread for ten seconds each.
+    #[test]
+    fn a_request_over_the_limit_is_answered_before_any_of_its_body() {
+        let (addr, _) = serve(|server| server.buckets = ROUTES.map(|_| TokenBucket::new(0.0, 1.0)));
+        for path in ["/park", "/release", "/cancel"] {
+            let head = |len: usize| {
+                format!("POST {path} HTTP/1.1\r\nX-Broker-Relay-Token: secret-tok\r\nContent-Length: {len}\r\n\r\n")
+            };
+            let first = exchange(addr, &[head(1).as_bytes(), b"\x05"].concat());
+            assert!(first.contains("wire version"), "{path}: {first}");
+            // The largest body there may be, of which nothing ever comes.
+            let start = Instant::now();
+            let over = exchange(addr, head(MAX_BODY_BYTES).as_bytes());
+            assert!(
+                over.starts_with("HTTP/1.1 429 ") && over.contains("rate_limited"),
+                "{over}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(1), "{path}");
+        }
+        // Who has no token takes nothing from the limit, and `/health` has none.
+        for _ in 0..3 {
+            let stranger = exchange(addr, b"GET /attest HTTP/1.1\r\n\r\n");
+            assert!(stranger.starts_with("HTTP/1.1 401 "), "{stranger}");
+            let health = exchange(addr, b"GET /health HTTP/1.1\r\n\r\n");
+            assert!(health.starts_with("HTTP/1.1 200 "), "{health}");
+        }
+        let nonce = "ab".repeat(32);
+        let ask = format!(
+            "GET /attest?nonce={nonce} HTTP/1.1\r\nX-Broker-Relay-Token: secret-tok\r\n\r\n"
+        );
+        assert!(exchange(addr, ask.as_bytes()).starts_with("HTTP/1.1 200 "));
+        assert!(exchange(addr, ask.as_bytes()).starts_with("HTTP/1.1 429 "));
+    }
+
+    /// RT2A-M1 and M2, over a real connection.
+    #[test]
+    fn no_route_is_served_while_the_hosts_clock_is_wrong() {
+        let (addr, host) = serve(|_| ());
+        let nonce = "ab".repeat(32);
+        let attest = format!(
+            "GET /attest?nonce={nonce} HTTP/1.1\r\nX-Broker-Relay-Token: secret-tok\r\n\r\n"
+        );
+        for request in ["GET /health HTTP/1.1\r\n\r\n", &attest] {
+            for (at, want) in [
+                (NOW, "HTTP/1.1 200 "),
+                (NOW + 10 * 86_400, "clock_jumped"),
+                (NOW - 86_400, "clock_behind_attestation"),
+                (NOW + 1, "HTTP/1.1 200 "),
+            ] {
+                host.store(at, Ordering::SeqCst);
+                let answer = exchange(addr, request.as_bytes());
+                assert!(answer.contains(want), "{at}: {answer}");
+                assert_eq!(
+                    answer.starts_with("HTTP/1.1 503 "),
+                    want.starts_with("clock")
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_slow_body_stops_at_the_connection_deadline() {
         struct Trickle(&'static [u8], usize);
@@ -299,12 +393,7 @@ mod tests {
     /// who could connect held a thread and 256 KiB for ten seconds.
     #[test]
     fn a_refused_head_is_answered_before_any_of_its_body() {
-        let world = World::new();
-        let broker = Arc::new(broker(&world, BrokerConfig::default()));
-        let server = Server::new(broker, "secret-tok".into());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || server.serve(&listener));
+        let (addr, _) = serve(|_| ());
 
         let token = "X-Broker-Relay-Token: secret-tok\r\n";
         for (request, token, want) in [
@@ -357,12 +446,7 @@ mod tests {
     /// A peer that sends its body at once still gets to read why it was refused.
     #[test]
     fn a_refusal_is_not_lost_when_the_body_is_already_on_its_way() {
-        let world = World::new();
-        let broker = Arc::new(broker(&world, BrokerConfig::default()));
-        let server = Server::new(broker, "secret-tok".into());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || server.serve(&listener));
+        let (addr, _) = serve(|_| ());
         for _ in 0..20 {
             let mut stream = TcpStream::connect(addr).unwrap();
             let head = format!("POST /park HTTP/1.1\r\nContent-Length: {MAX_BODY_BYTES}\r\n\r\n");

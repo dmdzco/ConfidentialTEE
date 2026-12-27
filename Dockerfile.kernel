@@ -28,7 +28,10 @@ COPY crates/ crates/
 RUN cargo fetch --locked --target x86_64-unknown-linux-musl
 COPY --from=pins closed-pins.json /pins/closed-pins.json
 ENV TL_CLOSED_PINS_JSON=/pins/closed-pins.json
-RUN --network=none cargo build --release --locked --offline --target x86_64-unknown-linux-musl --package tl-enclave-kernel --bin tl-enclave-kernel \
+# `build.rs` also reads SOURCE_DATE_EPOCH, which the ARG above gives to this RUN: the kernel accepts no clock that is behind it, and does
+# not start without it. So a build that was not given one ends here.
+RUN --network=none test "${SOURCE_DATE_EPOCH:-0}" -gt 0 && export SOURCE_DATE_EPOCH \
+ && cargo build --release --locked --offline --target x86_64-unknown-linux-musl --package tl-enclave-kernel --bin tl-enclave-kernel \
  && install -D -m 0555 target/x86_64-unknown-linux-musl/release/tl-enclave-kernel /out/tl-enclave-kernel
 # A tag could name another image tomorrow, with other ENV values and labels, which this image inherits. Checked in this stage, because
 # the worker image must not be what checks itself, and the final stage copies from here. After the build, so its environment has no part in it.
@@ -43,22 +46,18 @@ ARG TL_ROOTS_SHA256
 USER 0:0
 COPY --from=build /out/tl-enclave-kernel /opt/tl/tl-enclave-kernel
 COPY --chmod=0444 stub/box_stub.py /opt/tl/box_stub.py
-# In a folder of its own: the orchestrator sees the whole folder that its entry is in.
-COPY --chmod=0555 orchestrator/orchestrator.py /opt/tl-orchestrator/orchestrator.py
-COPY --from=pins --chmod=0444 closed-pins.json /opt/tl-orchestrator/closed-pins.json
 # Stops the build if something is missing that `main.rs` names or that has no default, or if the worker image still sets a hash that only
 # the compiled pins may set. An inherited ENV can be overwritten here but not removed.
-RUN --network=none test -z "${TL_WEIGHTS_HASH+set}${TL_RUNTIME_MANIFEST_HASH+set}" && test -n "${TL_ROOTS_SHA256}" && test -s /etc/ssl/certs/ca-certificates.crt \
+RUN --network=none test -z "${TL_WEIGHTS_HASH+set}${TL_RUNTIME_MANIFEST_HASH+set}" && test -n "${TL_ROOTS_SHA256}" \
  && test -x /usr/bin/python3 && test -x /usr/local/bin/vllm \
  && test -d /app/tee_platform/src && test -d /opt/threadline/tee && test -d /opt/threadline/perimeter-deps && test -d /opt/threadline/dial_render \
  && BOX_PY="$(readlink -f /usr/bin/python3)" && test -x "${BOX_PY}" && case "${BOX_PY}" in /usr/*) ;; *) exit 1 ;; esac \
  && "${BOX_PY}" -I -c "import importlib.util, sys; sys.path.extend(['/app/tee_platform/src', '/opt/threadline', '/opt/threadline/tee', '/opt/threadline/perimeter-deps', '/opt/threadline/dial_render']); import httpx, pydantic, cryptography, gen_perimeter.runner, tee_platform.perimeter.model_link, tee_platform.perimeter.stage_telemetry, tee_platform.perimeter.supervisor; bad = [m for m in ('closed_box',) if importlib.util.find_spec(m) is not None]; assert not bad, f'closed packages baked into worker base: {bad}'" \
- && printf 'tl-orchestrator:x:10000:\ntl-vllm-sock:x:10102:\ntl-box:x:10010:\n' >> /etc/group \
- && printf 'tl-orchestrator:x:10000:10000::/tmp:/usr/sbin/nologin\ntl-vllm:x:10002:10102::/tmp:/usr/sbin/nologin\ntl-box:x:10010:10010::/tmp:/usr/sbin/nologin\n' >> /etc/passwd \
- && printf 'tl-orchestrator:!:0:0:99999:7:::\ntl-vllm:!:0:0:99999:7:::\ntl-box:!:0:0:99999:7:::\n' >> /etc/shadow \
+ && printf 'tl-vllm-sock:x:10102:\ntl-box:x:10010:\n' >> /etc/group \
+ && printf 'tl-vllm:x:10002:10102::/tmp:/usr/sbin/nologin\ntl-box:x:10010:10010::/tmp:/usr/sbin/nologin\n' >> /etc/passwd \
+ && printf 'tl-vllm:!:0:0:99999:7:::\ntl-box:!:0:0:99999:7:::\n' >> /etc/shadow \
  && rm -rf /opt/tl-artifacts && install -d -m 0755 /opt/tl-artifacts /opt/tl-run
-ENV TL_ROOTS_SHA256=${TL_ROOTS_SHA256} \
-    TL_ORCHESTRATOR_ENTRY=/opt/tl-orchestrator/orchestrator.py
+ENV TL_ROOTS_SHA256=${TL_ROOTS_SHA256}
 # Every launch policy that this repository knows of is written out, because one that is left out is inherited from the worker image. The
 # kernel makes its sandboxes in user namespaces, so it needs no added capability and no cgroup mount. Both folders must be tmpfs, mounted at
 # launch; the kernel does not start on anything else.

@@ -1,22 +1,27 @@
 //! What the end-to-end tests share: the client through its C ABI, the servers around a job, and a
-//! worker VM. A test brings the closed side as [`Closed`] and the inputs of each job as [`Bundles`].
+//! worker VM, which finds its job by itself. A test brings the closed side as [`Closed`] and the inputs
+//! of each job as [`Bundles`].
 //! Its root must name `tl_enclave_kernel::json_out`, which the test kit looks for there.
 #![allow(dead_code)] // each test file uses its own part
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tl_enclave_kernel::artifacts::{ArtifactHashes, ArtifactPin, CLOSED_CODE, RUNTIME_MANIFEST};
-use tl_enclave_kernel::control::{recv_frame, send_frame, JobReply};
+use tl_enclave_kernel::drive::{self, Machine};
+use tl_enclave_kernel::gcp::Cloud;
 use tl_enclave_kernel::http1::{fetch_launcher_pki_token, read_head};
-use tl_enclave_kernel::job::{AttestRequest, EnclaveKernel, KernelConfig, RunRequest, UdsLauncher};
+use tl_enclave_kernel::jail::UID_BOX;
+use tl_enclave_kernel::job::{BoxExecutor, EnclaveKernel, KernelConfig, UdsLauncher};
 use tl_enclave_kernel::live::{box_program, vllm_program, LiveBox};
 use tl_ffi::*;
 use tl_key_broker::http::Server;
@@ -28,18 +33,24 @@ use tl_tee_core::json::Obj;
 use tl_tee_core::stream::MEMBER_CHUNK_BYTES;
 use tl_tee_core::trust::TrustDocs;
 use tl_tee_core::wire::{
-    decode_message, encode_message, Fields, JobBinding, KeyBundle, MemberCipherMeta, Release,
-    ReleaseRequest, BROKER_AUDIENCE_V4, PARK_ACK_V4, WORKER_AUDIENCE_V4,
+    decode_message, encode_message, Fields, JobBinding, KeyBundle, MemberCipherMeta,
+    BROKER_AUDIENCE_V4, PARK_ACK_V4, WORKER_AUDIENCE_V4,
 };
 use zeroize::Zeroizing;
 
+pub mod cloud;
+use cloud::{Reply, Routes};
 #[path = "../../../tl-tee-core/tests/testkit/mod.rs"]
 pub mod testkit;
 use testkit::{end_answer, text, worker_image, worker_policy, JsonOut, World, NOW};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
-const TENANT_SEED: [u8; 32] = [7; 32];
+/// Every pause is counted in these. No limit on a wait is shorter than in a real VM.
+const SECOND: Duration = Duration::from_millis(5);
+pub const TENANT_SEED: [u8; 32] = [7; 32];
 const CLIENT_SECRET: [u8; 32] = [5; 32];
+
+const RELAY: &str = "relay";
 
 /// The folder of the Python stand-ins.
 pub const E2E: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/e2e");
@@ -106,15 +117,15 @@ pub type CollectRequest = ((Trust, Lists), (ParkedFields, (DocFields, [u8; 32]))
 
 /// What the client remembers about a parked job.
 pub struct Parked {
-    binding: JobBinding,
-    grant_digest: String,
+    pub binding: JobBinding,
+    pub grant_digest: String,
     pub broker_pub: [u8; 32],
     broker_image: String,
     policy_sha256: String,
     weights: String,
-    input_manifest: Vec<u8>,
+    pub input_manifest: Vec<u8>,
     /// Encrypted.
-    bundles: Bundles,
+    pub bundles: Bundles,
 }
 
 /// Encrypts one input. Returns it with its key and metadata.
@@ -236,7 +247,7 @@ impl Rig {
         );
         let docs = (
             (vm.receipt.clone(), vm.worker_jwt.clone()),
-            (vm.reply.manifest.clone(), vm.reply.wrapped_keys.clone()),
+            (vm.manifest.clone(), vm.wrapped_keys.clone()),
         );
         (
             (self.trust(), Lists::default()),
@@ -311,10 +322,12 @@ pub fn open_member(
 
 // ---- The servers around the job --------------------------------------------------------------
 
+const WEIGHTS: &str = "weights/base/model.safetensors";
+
 /// Everything outside the worker VMs, and a folder that disappears at the end.
 pub struct Rig {
     pub world: Arc<World>,
-    server: Server,
+    server: Arc<Server>,
     dir: PathBuf,
     pub pins: Vec<ArtifactPin>,
     files: BTreeMap<&'static str, Vec<u8>>,
@@ -379,10 +392,18 @@ impl Rig {
         let dir = PathBuf::from(format!("/tmp/tl-e2e-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
+        let (code, weights) = (closed.code, b"weights".to_vec());
+        let closed_pins = format!(
+            r#"{{"closed_code":{{"sha256":"{}","size":{}}},"weights":{{"files":[{{"path":"base/model.safetensors","sha256":"{}","size":{}}}]}}}}"#,
+            sha256_hex(&code),
+            code.len(),
+            sha256_hex(&weights),
+            weights.len(),
+        );
         let files = BTreeMap::from([
-            (CLOSED_CODE, closed.code),
-            (RUNTIME_MANIFEST, b"{}".to_vec()),
-            ("weights/base/model.safetensors", b"weights".to_vec()),
+            (CLOSED_CODE, code),
+            (RUNTIME_MANIFEST, closed_pins.into_bytes()),
+            (WEIGHTS, weights),
         ]);
         let pins = files.iter().map(|(rel_path, data)| ArtifactPin {
             rel_path,
@@ -405,7 +426,7 @@ impl Rig {
         broker.refresh_boot_token(jwt.unwrap(), NOW);
         signer.join().unwrap();
         Self {
-            server: Server::new(Arc::new(broker), "relay".into()),
+            server: Arc::new(Server::new(Arc::new(broker), RELAY.into())),
             world,
             dir,
             pins,
@@ -426,7 +447,7 @@ impl Rig {
         let head = ParsedHead {
             method: method.into(),
             target: target.into(),
-            headers: [("x-broker-relay-token".into(), "relay".into())].into(),
+            headers: [("x-broker-relay-token".into(), RELAY.into())].into(),
             content_len: body.len(),
         };
         let (status, body) = self.server.handle(&head, &body, NOW);
@@ -445,30 +466,132 @@ impl Rig {
     }
 }
 
+// ---- What a worker VM finds in the cloud -----------------------------------------------------
+
+/// The folders of the bucket that the artifacts, and a job of its own, are in.
+const PINNED: &str = "bucket/pinned";
+const JOB: &str = "bucket/job";
+
+impl Rig {
+    /// The broker's own server, as a VM reaches it. A scheduler, which has the relay token, adds it.
+    fn broker(&self, relayed: bool) -> Routes {
+        let server = Arc::clone(&self.server);
+        Box::new(move |asked| {
+            let mut head = ParsedHead {
+                method: asked.method.clone(),
+                target: asked.target.clone(),
+                headers: asked.headers.clone(),
+                content_len: asked.body.len(),
+            };
+            if relayed {
+                let token = ("x-broker-relay-token".into(), RELAY.into());
+                head.headers.extend([token]);
+            }
+            let (status, body) = server.handle(&head, &asked.body, NOW);
+            Reply::new(status, body)
+        })
+    }
+
+    /// Fills the bucket: the artifacts, and the trust documents in `folder`.
+    fn fill(&self, far: &cloud::Cloud, folder: &str) {
+        let docs = &self.world.docs;
+        for (name, doc) in [
+            ("roots-v1.json", &docs.roots),
+            ("worker-policy.json", &docs.policy),
+            ("worker-policy.rekor.json", &docs.policy_rekor),
+            ("broker-release.json", &docs.broker_release),
+            ("broker-release.rekor.json", &docs.broker_rekor),
+        ] {
+            far.put(&format!("{folder}/trust/{name}"), doc.clone());
+        }
+        let (code, weights) = (&self.files[CLOSED_CODE], &self.files[WEIGHTS]);
+        let object = format!("{PINNED}/closed-code/{}.tar", sha256_hex(code));
+        far.put(&object, code.clone());
+        let object = format!("{PINNED}/weights/{}", sha256_hex(weights));
+        far.put(&object, weights.clone());
+    }
+
+    /// The cloud of a VM that is made for one job, and the job's broker beside it.
+    pub fn single(&self, job: &str, parked: &Parked) -> (cloud::Cloud, cloud::Server) {
+        let far = cloud::Cloud::new(Box::new(|_| Reply::new(404, "")));
+        let broker = cloud::serve(None, self.broker(false));
+        let url = broker.addr;
+        let names: Vec<_> = parked
+            .bundles
+            .iter()
+            .map(|(n, _)| format!("{n:?}"))
+            .collect();
+        let names = names.join(",");
+        let spec = format!(
+            r#"{{"job_id":"{job}","batch_id":"batch-1","attempt_id":"attempt-1","broker_url":"http://{url}","job_gcs_prefix":"gs://{JOB}","artifacts_gcs_prefix":"gs://{PINNED}/","bundle_names":[{names}],"deadline_secs":60,"min_policy_version":5,"min_broker_release_version":1}}"#
+        );
+        far.set_attribute("tl-job", &spec);
+        far.set_attribute("tl-relay-token", RELAY);
+        self.fill(&far, JOB);
+        far.put(
+            &format!("{JOB}/inputs/manifest.bin"),
+            parked.input_manifest.clone(),
+        );
+        for (name, sealed) in &parked.bundles {
+            far.put(&format!("{JOB}/inputs/{name}.bin"), sealed.clone());
+        }
+        (far, broker)
+    }
+
+    /// The cloud of a VM of the scheduler, whose queue has the job `job-1`.
+    pub fn scheduled(&self, parked: &Parked) -> (cloud::Cloud, Arc<cloud::Scheduler>) {
+        assert_eq!(
+            parked.binding.job_id, "job-1",
+            "the stand-in knows no other"
+        );
+        let bundles = parked.bundles.iter().map(|(n, b)| (n.as_str(), &b[..]));
+        let bundles: Vec<_> = [("manifest.bin", &parked.input_manifest[..])]
+            .into_iter()
+            .chain(bundles)
+            .collect();
+        let names: Vec<_> = bundles[1..].iter().map(|(n, _)| format!("{n:?}")).collect();
+        let claim = cloud::claim(&format!("[{}]", names.join(",")));
+        let scheduler = cloud::Scheduler::new(&[&claim], &bundles);
+        let far = cloud::Cloud::new(scheduler.routes(self.broker(true)));
+        far.set_attribute("tl-scheduler-url", cloud::SCHEDULER_URL);
+        far.set_attribute("tl-worker-id", "worker-1");
+        far.set_attribute("tl-artifacts-gcs-prefix", &format!("gs://{PINNED}"));
+        self.fill(&far, PINNED);
+        (far, scheduler)
+    }
+}
+
+/// What a VM for one job wrote, by its name under `outputs/`.
+pub fn outputs(far: &cloud::Cloud) -> BTreeMap<String, Vec<u8>> {
+    far.objects(&format!("{JOB}/outputs/"))
+}
+
 // ---- A worker VM -----------------------------------------------------------------------------
 
-/// What a finished VM leaves with the orchestrator.
+/// What a finished VM leaves for the client.
 pub struct Finished {
-    reply: JobReply,
+    pub manifest: Vec<u8>,
+    pub wrapped_keys: Vec<u8>,
     /// Encrypted.
     pub members: BTreeMap<String, Vec<u8>>,
     pub receipt: Vec<u8>,
-    worker_jwt: String,
+    pub worker_jwt: String,
     /// What the stand-in for vLLM wrote beside its socket about the questions it got, if it does.
     pub asked: Vec<u8>,
 }
 
-/// The orchestrator's end of the control channel.
-struct Orchestrator(UnixStream);
-
-impl Orchestrator {
-    /// Sends a request and returns the answer's bytes and files.
-    fn ask(&self, request: &(impl Fields + Clone), files: &[File]) -> (Vec<u8>, Vec<File>) {
-        send_frame(&self.0, &encode_message(request).unwrap(), files).unwrap();
-        let (answer, files) = recv_frame(&self.0).unwrap();
-        let (code, body): (String, Vec<u8>) = decode_message(&answer).unwrap();
-        assert_eq!(code, "");
-        (body, files)
+impl Finished {
+    /// From everything that was uploaded: four papers, and nothing else but the members.
+    pub fn new(mut files: BTreeMap<String, Vec<u8>>) -> Self {
+        let mut take = |name| files.remove(name).unwrap_or_else(|| panic!("no {name}"));
+        Self {
+            manifest: take("manifest.bin"),
+            wrapped_keys: take("wrapped_keys.bin"),
+            receipt: take("receipt.bin"),
+            worker_jwt: String::from_utf8(take("worker.jwt")).unwrap(),
+            members: files,
+            asked: vec![],
+        }
     }
 }
 
@@ -481,119 +604,152 @@ pub fn python() -> String {
     String::from_utf8(found.stdout).unwrap().trim().into()
 }
 
-/// Boots a VM and drives it over its control channel, as an orchestrator would: it hands over the
-/// artifacts, attests for `job`, collects the keys from the broker, and runs the job.
-pub fn run_vm(
-    rig: &Rig,
-    instance: &str,
-    job: &str,
-    parked: &Parked,
-) -> Result<Finished, (u16, String)> {
-    let dir = rig.dir.join(instance.to_string() + job);
-    std::fs::create_dir(&dir).unwrap();
-    let (artifacts_dir, job_dir) = (dir.join("artifacts"), dir.join("slot"));
-    let stub = format!("{E2E}/stub_without_seccomp.py");
-    let import_paths: Vec<&str> = rig.import_paths.iter().map(String::as_str).collect();
-    let (python, pins, vllm_uds) = (python(), &rig.pins, dir.join("vllm.sock"));
-    let asked = dir.join("vllm.sock.asked");
-    let vllm_api_key = Zeroizing::new(format!("key-of-{instance}"));
-    let boxed = box_program(
-        [&python, &stub],
-        &import_paths,
-        &artifacts_dir,
-        &job_dir,
-        pins,
-        Box::new(|| Ok(())),
-    );
-    let path = Path::new(&python).parent().unwrap().display();
-    let vllm = vllm_program(
-        &rig.vllm,
-        &artifacts_dir,
-        &vllm_uds,
-        &vllm_api_key,
-        &[format!("PATH={path}:/usr/bin:/bin")],
-        Box::new(|| Ok(())),
-    );
-    let (link, box_end) = UnixStream::pair().unwrap();
-    let nothing = File::open("/dev/null").unwrap();
-    let live = LiveBox {
-        vllm: vllm.unwrap().park(nothing.into()).unwrap(),
-        vllm_uds,
-        vllm_api_key,
-        cache_salt: "salt".into(),
-        boxed: boxed.unwrap().park(box_end.into()).unwrap(),
-        link,
-    };
-    let socket = dir.join("launcher.sock");
-    let signer = launcher(&rig.world, &socket, instance);
-    let cfg = KernelConfig {
-        artifacts_dir,
-        job_dir: job_dir.clone(),
-        roots_sha256: rig.world.roots_sha256.clone(),
-        hashes: ArtifactHashes::of(pins).unwrap(),
-        pins: pins.clone(),
-        clock: || Ok(NOW),
-    };
-    let mut kernel = EnclaveKernel::new(live, UdsLauncher(socket), cfg).unwrap();
-    let (orch, control) = UnixStream::pair().unwrap();
-    let pid1 = std::thread::spawn(move || kernel.serve(&control));
-    let orch = Orchestrator(orch);
-    // One name for each file: a new one is written for every descriptor.
-    let passed = |content: &Vec<u8>| {
-        let path = dir.join("passed");
-        std::fs::write(&path, content).unwrap();
-        let file = File::open(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        file
-    };
+/// The real box, except that it runs as the user who runs the tests, who must then keep its files.
+struct SameUserBox(LiveBox);
 
-    let names: Vec<String> = rig.files.keys().map(|name| name.to_string()).collect();
-    let files: Vec<_> = rig.files.values().map(passed).collect();
-    let (nonce, _) = orch.ask(&names, &files);
+impl BoxExecutor for SameUserBox {
+    fn start_model(&mut self) -> Result<(), &'static str> {
+        self.0.start_model()
+    }
 
-    let attest = AttestRequest {
-        job_id: job.into(),
-        docs: rig.world.docs.clone(),
-        evidence: rig.attest(&nonce.try_into().unwrap()),
+    fn run_box(&mut self, deadline: Duration, cancelled: &AtomicBool) -> Result<(), &'static str> {
+        self.0.run_box(deadline, cancelled)
+    }
+
+    fn stop_model(&mut self) -> Result<(), &'static str> {
+        self.0.stop_model()
+    }
+
+    fn box_uid(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// A VM that has started both programs' processes and not yet looked for its job.
+pub struct Vm {
+    kernel: EnclaveKernel<SameUserBox, UdsLauncher>,
+    /// Whose folder is this, with everything that the VM keeps in memory.
+    dir: PathBuf,
+    /// Where the job's files are while it runs.
+    pub job_dir: PathBuf,
+    manifest: Vec<u8>,
+    /// Of the box and the model server.
+    pids: [i32; 2],
+    launcher: std::thread::JoinHandle<()>,
+}
+
+/// Whether there is a process with this id.
+pub fn is_running(pid: i32) -> bool {
+    let mut kill = Command::new("/bin/kill");
+    let asked = kill.args(["-0", &pid.to_string()]).output();
+    asked.unwrap().status.success()
+}
+
+impl Vm {
+    pub fn boot(rig: &Rig, instance: &str, job: &str) -> Self {
+        let dir = rig.dir.join(instance.to_string() + job);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("scratch")).unwrap();
+        let (artifacts_dir, job_dir) = (dir.join("artifacts"), dir.join("slot"));
+        let stub = format!("{E2E}/stub_without_seccomp.py");
+        let import_paths: Vec<&str> = rig.import_paths.iter().map(String::as_str).collect();
+        let (python, pins, vllm_uds) = (python(), &rig.pins, dir.join("vllm.sock"));
+        let vllm_api_key = Zeroizing::new(format!("key-of-{instance}"));
+        let boxed = box_program(
+            [&python, &stub],
+            &import_paths,
+            &artifacts_dir,
+            &job_dir,
+            pins,
+            Box::new(|| Ok(())),
+        );
+        let path = Path::new(&python).parent().unwrap().display();
+        let vllm = vllm_program(
+            &rig.vllm,
+            &artifacts_dir,
+            &vllm_uds,
+            &vllm_api_key,
+            &[format!("PATH={path}:/usr/bin:/bin")],
+            Box::new(|| Ok(())),
+        );
+        let (link, box_end) = UnixStream::pair().unwrap();
+        let nothing = File::open("/dev/null").unwrap();
+        let live = LiveBox {
+            vllm: vllm.unwrap().park(nothing.into()).unwrap(),
+            vllm_uds,
+            vllm_api_key,
+            cache_salt: "salt".into(),
+            boxed: boxed.unwrap().park(box_end.into()).unwrap(),
+            link,
+        };
+        let socket = dir.join("launcher.sock");
+        let launcher = launcher(&rig.world, &socket, instance);
+        let cfg = KernelConfig {
+            artifacts_dir,
+            job_dir: job_dir.clone(),
+            roots_sha256: rig.world.roots_sha256.clone(),
+            hashes: ArtifactHashes::of(pins).unwrap(),
+            pins: pins.clone(),
+            clock: || Ok(NOW),
+        };
+        // What `main.rs` runs always gives the files away.
+        assert_eq!(live.box_uid(), Some(UID_BOX));
+        let pids = [live.boxed.pid(), live.vllm.pid()];
+        Self {
+            kernel: EnclaveKernel::new(SameUserBox(live), UdsLauncher(socket), cfg).unwrap(),
+            dir,
+            job_dir,
+            manifest: rig.files[RUNTIME_MANIFEST].clone(),
+            pids,
+            launcher,
+        }
+    }
+
+    /// Does what PID 1 does after it started: everything until the VM's end. However the job ended,
+    /// neither a program nor a file of it may be left.
+    pub fn drive(&mut self, far: &cloud::Cloud) -> Result<(), String> {
+        let front = SocketAddr::from(far.front.addr);
+        let near = Cloud::loopback(far.metadata.addr, front, &[&far.root], SECOND).unwrap();
+        let scratch = self.dir.join("scratch");
+        let machine = Machine {
+            cloud: &near,
+            manifest: &self.manifest,
+            scratch: &scratch,
+        };
+        let ended = drive::run(&mut self.kernel, &machine);
+        assert!(!self.job_dir.exists() && !self.dir.join("vllm.sock").exists());
+        assert!(!self.pids.into_iter().any(is_running), "a program survived");
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        ended
+    }
+
+    /// What the stand-in for vLLM wrote beside its socket.
+    fn asked(self) -> Vec<u8> {
+        self.launcher.join().unwrap();
+        std::fs::read(self.dir.join("vllm.sock.asked")).unwrap_or_default()
+    }
+}
+
+/// Boots a VM that was made for `job` and lets it run to its end. The error is what it reported.
+pub fn run_vm(rig: &Rig, instance: &str, job: &str, parked: &Parked) -> Result<Finished, String> {
+    let (far, _broker) = rig.single(job, parked);
+    let mut vm = Vm::boot(rig, instance, job);
+    vm.drive(&far)?;
+    let mut made = outputs(&far);
+    let mut done = Obj::parse_strict(&made.remove("done.json").unwrap()).unwrap();
+    assert!(made.remove("status.json").is_some());
+    assert_eq!(done.take::<String>("code").unwrap(), "");
+    assert!(done.take::<bool>("wiped").unwrap());
+    let sig: Vec<u8> = done.take("slot_done_sig_b64").unwrap();
+    assert_eq!(sig.len(), 64);
+    let short = |(name, data): (String, Vec<u8>)| match name.strip_prefix("members/") {
+        Some(member) => (member.to_string(), data),
+        None => (name, data),
     };
-    let (request, _) = orch.ask(&attest, &[]);
-    signer.join().unwrap();
-    // The orchestrator needs to understand neither the request nor the answer that it passes on.
-    let release = rig.http("POST", "/release", request.clone())?;
-    let names = parked.bundles.iter().map(|(name, _)| name.clone());
-    let files: Vec<_> = parked.bundles.iter().map(|(_, b)| passed(b)).collect();
-    let run = RunRequest {
-        batch_id: "batch-1".into(),
-        attempt_id: "attempt-1".into(),
-        release: release.clone(),
-        input_manifest: parked.input_manifest.clone(),
-        bundle_names: names.collect(),
-        deadline_secs: 60,
-    };
-    let (reply, files) = orch.ask(&run, &files);
-    let reply: JobReply = decode_message(&reply).unwrap();
-    assert_eq!(reply.error_code, "");
-    assert!(reply.wiped && reply.slot_done_sig.len() == 64);
-    assert!(!job_dir.exists());
-    assert_eq!(reply.member_names.len(), files.len());
-    let members = reply.member_names.iter().zip(files);
-    let members = members.map(|(name, mut file)| {
-        let mut ciphertext = Vec::new();
-        file.read_to_end(&mut ciphertext).unwrap();
-        (name.clone(), ciphertext)
-    });
-    let members = members.collect();
-    drop(orch);
-    assert_eq!(pid1.join().unwrap(), Ok(()));
-    let (release, request): (Release, ReleaseRequest) = (
-        decode_message(&release).unwrap(),
-        decode_message(&request).unwrap(),
-    );
-    Ok(Finished {
-        reply,
-        members,
-        receipt: release.receipt,
-        worker_jwt: request.worker_jwt,
-        asked: std::fs::read(asked).unwrap_or_default(),
-    })
+    let mut finished = Finished::new(made.into_iter().map(short).collect());
+    let mut members: Vec<String> = done.take("members").unwrap();
+    members.sort();
+    assert!(finished.members.keys().eq(&members));
+    finished.asked = vm.asked();
+    Ok(finished)
 }

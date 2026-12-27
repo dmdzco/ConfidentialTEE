@@ -9,7 +9,7 @@ spec.loader.exec_module(stub)
 
 
 def check_filter_only(bpf: bytes) -> None:
-    assert len(bpf) == 327 * 8, "the kernel must send the compiled filter"
+    assert len(bpf) == 323 * 8, "the kernel must send the compiled filter"
 
 
 stub.install_seccomp_bpf = check_filter_only

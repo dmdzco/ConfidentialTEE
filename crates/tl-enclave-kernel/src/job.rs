@@ -7,12 +7,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::{fchown, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ring::signature::Ed25519KeyPair;
 use tl_tee_core::attest::{
     verify_cs_pki_jwt, AttestationExpectation, AttestationRole, BrokerEvidence, TimeCheck,
-    VerifiedAttestation,
+    VerifiedAttestation, MAX_CLOCK_SKEW_SECS, MAX_HISTORICAL_WINDOW_SECS,
 };
 use tl_tee_core::crypto::{
     ed25519_generate, ed25519_sign, hpke_seal, random_bytes, sha256, sha256_hex, HpkeKey,
@@ -22,10 +24,10 @@ use tl_tee_core::json::{JsonValue, Obj};
 use tl_tee_core::stream::{ChunkScope, MemberOpener, MemberSealer, MEMBER_CHUNK_BYTES};
 use tl_tee_core::trust::TrustDocs;
 use tl_tee_core::wire::{
-    decode_message, encode_message, lists_weights, validate_id, Codec, Document, Fields,
-    InputManifestV4, JobBinding, KeyBundle, MemberCipherMeta, Release, ReleaseEnvelopeV4,
-    ReleaseReceiptV4, ReleaseRequest, ResultManifestV4, WorkerClaim, HPKE_INFO_RELEASE_V4,
-    HPKE_INFO_RESULT_V4, WORKER_AUDIENCE_V4,
+    decode_message, encode_message, lists_weights, validate_id, Document, InputManifestV4,
+    JobBinding, KeyBundle, MemberCipherMeta, Release, ReleaseEnvelopeV4, ReleaseReceiptV4,
+    ReleaseRequest, ResultManifestV4, WorkerClaim, HPKE_INFO_RELEASE_V4, HPKE_INFO_RESULT_V4,
+    WORKER_AUDIENCE_V4,
 };
 use tl_tee_core::CoreResult;
 use zeroize::Zeroizing;
@@ -35,13 +37,15 @@ use crate::artifacts::{
     ArtifactPin, ArtifactSnapshot,
 };
 use crate::ensure;
-use crate::http1::fetch_launcher_pki_token;
 use crate::jail::UID_BOX;
 use crate::json_out::JsonOut;
+use crate::uds_connect::ask_launcher;
 
 const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAIM_TTL: Duration = Duration::from_secs(900);
-const MAX_JOB_SECS: u64 = 86_100;
+/// What must be left of it when the broker is asked for the keys: as long as one request may take.
+const RELEASE_MARGIN: Duration = Duration::from_secs(120);
+pub const MAX_JOB_SECS: u64 = 86_100;
 const SEALED_CHUNK_BYTES: usize = MEMBER_CHUNK_BYTES + AEAD_TAG_LEN;
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 const SLOT_DONE_DOMAIN: &[u8] = b"threadline/worker-slot-done/v1\0";
@@ -57,8 +61,11 @@ const OPTIONAL_OUTPUTS: [&str; 3] = ["graph-state.json", "answers.bin", "box_tel
 pub trait BoxExecutor {
     /// Starts the model server and returns once it has answered a request.
     fn start_model(&mut self) -> Result<(), &'static str>;
-    /// Runs the closed code on [`JOB_FOLDERS`].
-    fn run_box(&mut self, deadline: Duration) -> Result<(), &'static str>;
+    /// Runs the closed code on [`JOB_FOLDERS`]. Ends it as soon as `cancelled` is set.
+    fn run_box(&mut self, deadline: Duration, cancelled: &AtomicBool) -> Result<(), &'static str>;
+    /// Ends both programs, whatever they are doing, and all that they started. Neither can run again.
+    /// Fails if a process of theirs is still there.
+    fn stop_model(&mut self) -> Result<(), &'static str>;
     /// The user that must own the job's files on Linux. Only tests, whose box runs as the current
     /// user, say `None`.
     fn box_uid(&self) -> Option<u32> {
@@ -74,8 +81,27 @@ pub struct UdsLauncher(pub PathBuf);
 
 impl LauncherClient for UdsLauncher {
     fn mint_token(&self, audience: &str, nonces: &[String]) -> Result<String, &'static str> {
-        fetch_launcher_pki_token(&self.0, audience, nonces, LAUNCHER_TIMEOUT)
+        launcher_token(&self.0, audience, nonces, LAUNCHER_TIMEOUT)
     }
+}
+
+/// Asks the Confidential Space launcher for a PKI token over `nonces`, as the broker does, but here
+/// `timeout` also bounds the connect: a launcher that accepts nobody must not hold the job. Neither the
+/// audience nor a nonce, which is hex, holds a character that JSON escapes.
+fn launcher_token(
+    uds: &Path,
+    audience: &str,
+    nonces: &[String],
+    timeout: Duration,
+) -> Result<String, &'static str> {
+    let nonces = nonces.join(r#"",""#);
+    let body = format!(r#"{{"audience":"{audience}","nonces":["{nonces}"],"token_type":"PKI"}}"#);
+    let answer = ask_launcher(uds, "/v1/token", body.as_bytes(), timeout)?;
+    let token = answer.trim();
+    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let is_part = |part: &str| !part.is_empty() && part.bytes().all(is_b64url);
+    let shaped = token.split('.').count() == 3 && token.split('.').all(is_part);
+    ensure(shaped, "launcher_malformed_jwt").map(|()| token.into())
 }
 
 pub struct KernelConfig {
@@ -85,7 +111,7 @@ pub struct KernelConfig {
     pub roots_sha256: String,
     pub hashes: ArtifactHashes,
     pub pins: Vec<ArtifactPin>,
-    /// Seconds since 1970. The VM uses `now_unix_checked`; tests have fixed dates.
+    /// Seconds since 1970. The VM uses `clock::now_since_build`; tests have fixed dates.
     pub clock: fn() -> Result<i64, &'static str>,
 }
 
@@ -98,15 +124,7 @@ pub struct AttestRequest {
     pub evidence: Vec<u8>,
 }
 
-impl Fields for AttestRequest {
-    fn fields(&mut self, c: &mut Codec<'_>) -> CoreResult<()> {
-        self.job_id.fields(c)?;
-        self.docs.fields(c)?;
-        self.evidence.fields(c)
-    }
-}
-
-/// What the orchestrator brings from the broker and from storage. None of it is trusted.
+/// What comes from the broker, from storage and with the job. None of it is trusted.
 #[derive(Clone, Default)]
 pub struct RunRequest {
     pub batch_id: String,
@@ -114,20 +132,7 @@ pub struct RunRequest {
     /// The broker's answer to `/release`, as it came: a [`Release`].
     pub release: Vec<u8>,
     pub input_manifest: Vec<u8>,
-    /// The names of the encrypted bundles that come with the request, in their order.
-    pub bundle_names: Vec<String>,
     pub deadline_secs: u64,
-}
-
-impl Fields for RunRequest {
-    fn fields(&mut self, c: &mut Codec<'_>) -> CoreResult<()> {
-        self.batch_id.fields(c)?;
-        self.attempt_id.fields(c)?;
-        self.release.fields(c)?;
-        self.input_manifest.fields(c)?;
-        self.bundle_names.fields(c)?;
-        self.deadline_secs.fields(c)
-    }
 }
 
 /// An encrypted output file: chunks of [`MEMBER_CHUNK_BYTES`], each followed by its tag. The file
@@ -153,9 +158,12 @@ pub struct JobOutcome {
     pub wiped: bool,
 }
 
-/// The VM's right to one job. [`EnclaveKernel::load`] makes the only one, since its artifacts folder
-/// must be empty, and each step uses up what the step before gave. So nothing runs or is signed
-/// twice, and no step can be skipped.
+/// The pinned files are in place. [`EnclaveKernel::stage`] makes the only one, since its artifacts
+/// folder must be empty, and each step from here to the job uses up what the step before gave. So
+/// nothing runs or is signed twice, and no step can be skipped.
+pub struct Staged(ArtifactSnapshot);
+
+/// The VM's right to one job: the model works on the pinned files.
 pub struct Claim {
     nonce: [u8; 32],
     since: Instant,
@@ -181,8 +189,29 @@ pub struct Attested {
     token: VerifiedAttestation,
 }
 
+impl Attested {
+    /// Fails if the job could hardly begin in time any more. The broker gives this VM the keys only once, and
+    /// counts it against the grant, so it is not asked for them then.
+    pub fn check_time_left(&self) -> Result<(), &'static str> {
+        let left = CLAIM_TTL.saturating_sub(self.since.elapsed());
+        ensure(left >= RELEASE_MARGIN, "claim_expired")
+    }
+}
+
+/// When a token must have been issued to be `max_age` old at most by a clock that says `now`. Only a clock
+/// that is far behind makes the end of it matter.
+fn issue_window(now: i64, max_age: i64) -> TimeCheck {
+    let from = now.saturating_sub(max_age);
+    let to = from.saturating_add(MAX_HISTORICAL_WINDOW_SECS);
+    TimeCheck::Issued { from, to }
+}
+
+fn is_clock_behind(now: i64, issued: i64) -> bool {
+    now.saturating_add(MAX_CLOCK_SKEW_SECS) < issued
+}
+
 pub struct EnclaveKernel<B, L> {
-    box_exec: B,
+    pub(crate) box_exec: B,
     launcher: L,
     pub(crate) cfg: KernelConfig,
     boot_key: Ed25519KeyPair,
@@ -203,22 +232,49 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         })
     }
 
-    /// Copies the pinned files in, checking each one's hash, and starts the model server on them.
-    /// The model must answer before there is a claim, so that no job is taken that could not run.
-    pub fn load<R: Read>(
-        &mut self,
-        files: impl IntoIterator<Item = (String, R)>,
-    ) -> Result<Claim, &'static str> {
+    /// Copies the pinned files in, `threads` at a time, and checks each one's hash as it comes. `open`
+    /// says where a file comes from. The first failure ends it: no other file is begun. PID 1 must
+    /// have forked its children already.
+    pub fn stage<R: Read>(
+        &self,
+        threads: usize,
+        open: impl Fn(&ArtifactPin) -> Result<R, &'static str> + Sync,
+    ) -> Result<Staged, &'static str> {
         let (dir, pins) = (&self.cfg.artifacts_dir, &self.cfg.pins);
         fs::create_dir_all(dir).map_err(|_| "artifacts_mkdir")?;
         // From here on only this function writes to the folder, so no link in it can lead elsewhere.
         let empty = fs::read_dir(dir).is_ok_and(|mut found| found.next().is_none());
         ensure(empty, "artifacts_folder_not_empty")?;
-        for (name, reader) in files {
-            let pin = pins.iter().find(|p| p.rel_path == name);
-            stage_verified_stream(dir, pin.ok_or("unknown_artifact_pin")?, reader)?;
-        }
-        self.snapshot = finalize_and_snapshot(dir, pins)?;
+        // The largest first, so that none of them is left for the end with one thread on it.
+        let mut order: Vec<_> = pins.iter().collect();
+        order.sort_by_key(|pin| std::cmp::Reverse(pin.size));
+        let (next, failed) = (AtomicUsize::new(0), Mutex::new(None));
+        let failure = || failed.lock().unwrap_or_else(PoisonError::into_inner);
+        let work = || {
+            while failure().is_none() {
+                let Some(pin) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return;
+                };
+                let staged = open(pin).and_then(|file| stage_verified_stream(dir, pin, file));
+                if let Err(code) = staged {
+                    failure().get_or_insert(code);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(work);
+            }
+        });
+        let failed = failure().take();
+        failed.map_or(Ok(()), Err)?;
+        finalize_and_snapshot(dir, pins).map(Staged)
+    }
+
+    /// Starts the model server on the staged files. It must answer before there is a claim, so that no
+    /// job is taken that could not run.
+    pub fn load(&mut self, staged: Staged) -> Result<Claim, &'static str> {
+        self.snapshot = staged.0;
         self.box_exec.start_model()?;
         let nonce = random_bytes().map_err(|_| "rng_failed")?;
         let since = Instant::now();
@@ -259,14 +315,26 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         let nonces = nonces.map_err(|_| "invalid_claim")?;
         let jwt = self.launcher.mint_token(WORKER_AUDIENCE_V4, &nonces)?;
         let max_age = CLAIM_TTL.as_secs() as i64;
-        let expected = AttestationExpectation {
-            role: AttestationRole::Worker,
-            workload: &trust.worker_policy.workload,
-            eat_nonces: &nonces,
-            time_check: TimeCheck::Live { now, max_age },
+        let check = |time_check| {
+            let expected = AttestationExpectation {
+                role: AttestationRole::Worker,
+                workload: &trust.worker_policy.workload,
+                eat_nonces: &nonces,
+                time_check,
+            };
+            let token = verify_cs_pki_jwt(&jwt, &trust.roots.cs_anchors, &expected);
+            token.map_err(|_| "own_token_refused")
         };
-        let token = verify_cs_pki_jwt(&jwt, &trust.roots.cs_anchors, &expected);
-        let token = token.map_err(|_| "own_token_refused")?;
+        // Google has just signed this token, and with it what time it is. A clock that is behind that
+        // would take documents that have expired; one that is a month behind fails here already.
+        let issued = check(issue_window(now, max_age))?.iat;
+        ensure(!is_clock_behind(now, issued), "clock_behind_attestation")?;
+        let now = now.max(issued);
+        let token = check(TimeCheck::Live { now, max_age })?;
+        let trust = request.docs.verify(&self.cfg.roots_sha256, now);
+        let trust = trust.map_err(|_| "broker_not_trusted")?;
+        let broker = evidence.verify(&trust, &claim.nonce, now);
+        broker.map_err(|_| "broker_not_trusted")?;
         let release = encode_message(&ReleaseRequest {
             job_id: job_id.clone(),
             challenge_id: challenge.challenge_id,
@@ -287,18 +355,19 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
     }
 
     /// Runs the job and wipes its folder, whatever happens. `bundles` are the encrypted bundles, each
-    /// with its name.
+    /// with its name. Once `cancelled` is set the box is killed, and the job has failed.
     pub fn run_job<R: Read>(
         &mut self,
         attested: Attested,
         request: &RunRequest,
         bundles: Vec<(String, R)>,
+        cancelled: &AtomicBool,
     ) -> JobOutcome {
         let ids_ok = [&request.batch_id, &request.attempt_id].map(|id| validate_id(id).is_ok());
         let ids_ok = ids_ok == [true; 2];
         let slot = [&attested.job_id, &attested.token.instance_id].map(String::clone);
         let result = ensure(ids_ok, "invalid_id");
-        let result = result.and_then(|()| self.run_attested(attested, request, bundles));
+        let result = result.and_then(|()| self.run_attested(attested, request, bundles, cancelled));
         let wiped = self.wipe();
         let result = result.and_then(|ok| ensure(wiped, "slot_scrub_failed").map(|()| ok));
         let outcome = result.as_ref().map_or("failed", |_| "completed");
@@ -315,6 +384,7 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         attested: Attested,
         request: &RunRequest,
         bundles: Vec<(String, R)>,
+        cancelled: &AtomicBool,
     ) -> Result<SealedJobResult, &'static str> {
         let deadline_ok = (1..=MAX_JOB_SECS).contains(&request.deadline_secs);
         ensure(deadline_ok, "invalid_deadline")?;
@@ -325,8 +395,16 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
 
         let started = Instant::now();
         let deadline = Duration::from_secs(request.deadline_secs);
-        self.box_exec.run_box(deadline)?;
+        let ran = self.box_exec.run_box(deadline, cancelled);
         let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        // From here on nobody but PID 1 runs. The model server has read every prompt, and nothing that
+        // it still did could be told from the job's own results.
+        self.box_exec.stop_model()?;
+        ran?;
+        // What was opened goes before anything is sealed; only the results are still needed.
+        let mut opened = JOB_FOLDERS.into_iter().filter(|name| *name != "out");
+        let gone = opened.all(|name| wipe_dir(&self.cfg.job_dir.join(name)));
+        ensure(gone, "slot_scrub_failed")?;
         let telemetry = Obj::default()
             .i("box_elapsed_ms", elapsed)
             .val("fresh_vm", JsonValue::Bool(true));
@@ -500,6 +578,12 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
     pub fn wipe(&self) -> bool {
         wipe_dir(&self.cfg.job_dir)
     }
+
+    /// Ends the model server and the box. [`EnclaveKernel::run_job`] has done so before it returns, and
+    /// this does it for a job that never came so far.
+    pub fn stop_model(&mut self) -> Result<(), &'static str> {
+        self.box_exec.stop_model()
+    }
 }
 
 /// Authenticates the broker's receipt first; only then does the sealed envelope, which anyone could
@@ -564,7 +648,7 @@ fn give_to_box(file: &File, uid: Option<u32>) -> Result<(), &'static str> {
 
 /// Deletes one folder. Tries for two seconds: the last processes of a box that was killed at its deadline need a moment
 /// to die, and until then may still add a file to a folder that is being emptied.
-fn wipe_dir(dir: &Path) -> bool {
+pub(crate) fn wipe_dir(dir: &Path) -> bool {
     let gone = || matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == ErrorKind::NotFound);
     for _ in 0..WIPE_TRIES {
         if gone() || (remove_tree(dir).is_ok() && gone()) {
@@ -643,14 +727,20 @@ pub(crate) mod tests {
     pub(crate) struct Rig {
         pub world: Arc<World>,
         broker: BrokerState,
-        root: PathBuf,
+        pub root: PathBuf,
+        /// How often the broker was asked for the keys.
+        pub releases: AtomicUsize,
     }
 
     impl Rig {
         pub(crate) fn new(name: &str) -> Self {
+            Self::of(name, World::new())
+        }
+
+        fn of(name: &str, world: World) -> Self {
             let root = std::env::temp_dir().join(format!("tl-job-{name}-{}", std::process::id()));
             remove(&root);
-            let world = Arc::new(World::new());
+            let world = Arc::new(world);
             let trust = world.verify();
             let cfg = BrokerConfig::default();
             let broker = BrokerState::new(cfg, trust.roots, trust.worker_policy).unwrap();
@@ -661,16 +751,8 @@ pub(crate) mod tests {
                 world,
                 broker,
                 root,
+                releases: AtomicUsize::new(0),
             }
-        }
-
-        /// An open file with this content and no name.
-        pub(crate) fn file(&self, content: &[u8]) -> File {
-            let path = self.root.join("passed");
-            fs::write(&path, content).unwrap();
-            let file = File::open(&path).unwrap();
-            fs::remove_file(&path).unwrap();
-            file
         }
 
         /// The broker's answer to `/attest`.
@@ -680,6 +762,7 @@ pub(crate) mod tests {
 
         /// The broker's answer to `/release`.
         pub(crate) fn release(&self, request: &[u8]) -> Vec<u8> {
+            self.releases.fetch_add(1, Ordering::SeqCst);
             let request = decode_message(request).unwrap();
             self.broker.release(&request, NOW).unwrap()
         }
@@ -754,16 +837,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// Stands in for the box: runs a function on the job folder. The last field is its `box_uid`.
-    pub(crate) struct FnBox(fn(&Path) -> Result<(), &'static str>, PathBuf, Option<u32>);
+    /// Stands in for the box: runs a function on the job folder. The third field is its `box_uid`, the
+    /// fourth says that it was stopped, and the last what stopping it answers.
+    pub(crate) struct FnBox(
+        BoxFn,
+        PathBuf,
+        Option<u32>,
+        pub bool,
+        pub Result<(), &'static str>,
+    );
+    type BoxFn = fn(&Path, &AtomicBool) -> Result<(), &'static str>;
 
     impl BoxExecutor for FnBox {
         fn start_model(&mut self) -> Result<(), &'static str> {
             Ok(())
         }
 
-        fn run_box(&mut self, _: Duration) -> Result<(), &'static str> {
-            (self.0)(&self.1)
+        fn run_box(&mut self, _: Duration, cancelled: &AtomicBool) -> Result<(), &'static str> {
+            assert!(!self.3, "it was stopped");
+            (self.0)(&self.1, cancelled)
+        }
+
+        fn stop_model(&mut self) -> Result<(), &'static str> {
+            self.3 = true;
+            self.4
         }
 
         fn box_uid(&self) -> Option<u32> {
@@ -776,7 +873,7 @@ pub(crate) mod tests {
     /// A kernel whose box checks its input and leaves a graph. The one file it pins is
     /// [`RUNTIME_MANIFEST`], with the content `{}`.
     pub(crate) fn good_kernel(rig: &Rig) -> TestKernel {
-        kernel(rig, |job| {
+        kernel(rig, |job, _| {
             assert_eq!(fs::read(job.join("in/b0.bin")).unwrap(), b"messages");
             let item = fs::read(job.join("in/job.json")).unwrap();
             let tenant = sha256_hex(&tenant().1);
@@ -787,7 +884,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn kernel(rig: &Rig, run: fn(&Path) -> Result<(), &'static str>) -> TestKernel {
+    pub(crate) fn kernel(rig: &Rig, run: BoxFn) -> TestKernel {
         let manifest = b"{}";
         let pins = vec![ArtifactPin {
             rel_path: RUNTIME_MANIFEST,
@@ -808,12 +905,22 @@ pub(crate) mod tests {
         };
         let launcher = Launcher(Arc::clone(&rig.world), NOW);
         // The function runs as the current user, who must then keep the job's files.
-        EnclaveKernel::new(FnBox(run, job_dir, None), launcher, cfg).unwrap()
+        let boxed = FnBox(run, job_dir, None, false, Ok(()));
+        EnclaveKernel::new(boxed, launcher, cfg).unwrap()
+    }
+
+    /// Pins one more file.
+    pub(crate) fn pin(kernel: &mut TestKernel, rel_path: &'static str, content: &[u8]) {
+        kernel.cfg.pins.push(ArtifactPin {
+            rel_path,
+            size: content.len() as u64,
+            sha256: sha256(content),
+        });
     }
 
     fn load(kernel: &mut TestKernel) -> Claim {
-        let manifest = (RUNTIME_MANIFEST.to_string(), &b"{}"[..]);
-        kernel.load([manifest]).unwrap()
+        let staged = kernel.stage(1, |_| Ok(&b"{}"[..])).unwrap();
+        kernel.load(staged).unwrap()
     }
 
     fn attest_request(rig: &Rig, claim: &Claim) -> AttestRequest {
@@ -835,7 +942,7 @@ pub(crate) mod tests {
         (bundle, manifest.to_vec(), key)
     }
 
-    /// Everything an honest orchestrator would hand to `run_job`.
+    /// Everything that an honest network would bring for `run_job`.
     struct Delivery {
         attested: Attested,
         release: Release,
@@ -850,11 +957,11 @@ pub(crate) mod tests {
                 attempt_id: "attempt-1".into(),
                 release: encode_message(&self.release).unwrap().to_vec(),
                 input_manifest: self.manifest,
-                bundle_names: vec![],
                 deadline_secs: 60,
             };
             let bundles = names.iter().map(|n| (n.to_string(), &self.bundle[..]));
-            kernel.run_job(self.attested, &request, bundles.collect())
+            let cancelled = AtomicBool::new(false);
+            kernel.run_job(self.attested, &request, bundles.collect(), &cancelled)
         }
     }
 
@@ -890,6 +997,7 @@ pub(crate) mod tests {
         let done = delivery.run(&mut kernel, &["b0"]);
         let sealed = done.result.unwrap();
         assert!(done.wiped && !rig.root.join("job").exists());
+        assert!(kernel.box_exec.3, "the model was stopped");
         let names: Vec<_> = sealed.members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["graph.db", "kernel_telemetry.json"]);
         assert_ne!(bundle, b"messages");
@@ -899,9 +1007,84 @@ pub(crate) mod tests {
         check_slot_done(&kernel, done.slot_done_sig, "completed");
 
         // The first claim is used up, and there is never another one.
-        let manifest = (RUNTIME_MANIFEST.to_string(), &b"{}"[..]);
-        let again = kernel.load([manifest]);
+        let again = kernel.stage(1, |_| Ok(&b"{}"[..]));
         assert_eq!(again.err(), Some("artifacts_folder_not_empty"));
+    }
+
+    /// Files come in through several threads at once, and none is begun after a failure.
+    #[test]
+    fn staging_takes_every_pinned_file_or_stops_at_the_first_bad_one() {
+        let data = |i: usize| vec![i as u8; 1000 + i];
+        let names: Vec<&str> = (0..40).map(|i| &*format!("weights/{i}").leak()).collect();
+        let index = |pin: &ArtifactPin| names.iter().position(|n| *n == pin.rel_path).unwrap();
+        let pins = names.iter().enumerate().map(|(i, rel_path)| ArtifactPin {
+            rel_path,
+            size: data(i).len() as u64,
+            sha256: sha256(&data(i)),
+        });
+        let pins: Vec<_> = pins.collect();
+        for threads in [1, 8] {
+            let rig = Rig::new(&format!("stage-{threads}"));
+            let mut kernel = good_kernel(&rig);
+            kernel.cfg.pins = pins.clone();
+            let order = Mutex::new(vec![]);
+            let staged = kernel.stage(threads, |pin| {
+                order.lock().unwrap().push(index(pin));
+                Ok(io::Cursor::new(data(index(pin))))
+            });
+            assert_eq!(staged.unwrap().0.len(), 40);
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(fs::read(rig.root.join("art").join(name)).unwrap(), data(i));
+            }
+            let mut order = order.into_inner().unwrap();
+            assert_eq!(order[0], 39, "the largest first");
+            order.sort();
+            assert!(order.into_iter().eq(0..40), "each once");
+            let _ = fs::set_permissions(
+                rig.root.join("art/weights"),
+                fs::Permissions::from_mode(0o700),
+            );
+        }
+        for (bad, want) in [(true, "artifact_sha256_mismatch"), (false, "cannot_open")] {
+            let rig = Rig::new(&format!("stage-bad-{bad}"));
+            let mut kernel = good_kernel(&rig);
+            kernel.cfg.pins = pins.clone();
+            let opened = AtomicUsize::new(0);
+            let staged = kernel.stage(1, |pin| {
+                opened.fetch_add(1, Ordering::Relaxed);
+                let mut data = data(index(pin));
+                if index(pin) == 38 {
+                    data[0] ^= 1;
+                    ensure(bad, "cannot_open")?;
+                }
+                Ok(io::Cursor::new(data))
+            });
+            assert_eq!(staged.err(), Some(want));
+            assert_eq!(opened.into_inner(), 2, "nothing is begun after it");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_job_has_failed_and_leaves_nothing() {
+        let rig = Rig::new("cancelled");
+        let mut kernel = kernel(&rig, |job, cancelled| {
+            fs::write(job.join("out/graph.db"), b"graph").unwrap();
+            ensure(!cancelled.load(Ordering::Acquire), "job_cancelled")
+        });
+        let delivery = deliver(&rig, &mut kernel);
+        let request = RunRequest {
+            batch_id: "batch-1".into(),
+            attempt_id: "attempt-1".into(),
+            release: encode_message(&delivery.release).unwrap().to_vec(),
+            input_manifest: delivery.manifest,
+            deadline_secs: 60,
+        };
+        let bundles = vec![("b0".to_string(), &delivery.bundle[..])];
+        let cancelled = AtomicBool::new(true);
+        let done = kernel.run_job(delivery.attested, &request, bundles, &cancelled);
+        assert_eq!(done.result.err(), Some("job_cancelled"));
+        assert!(done.wiped && !rig.root.join("job").exists());
+        check_slot_done(&kernel, done.slot_done_sig, "failed");
     }
 
     #[test]
@@ -928,7 +1111,7 @@ pub(crate) mod tests {
         ];
         for (tamper, names, want) in cases {
             let rig = Rig::new("tamper");
-            let mut kernel = kernel(&rig, |_| panic!("the box must not run"));
+            let mut kernel = kernel(&rig, |_, _| panic!("the box must not run"));
             let mut delivery = deliver(&rig, &mut kernel);
             tamper(&mut delivery);
             let done = delivery.run(&mut kernel, names);
@@ -945,7 +1128,7 @@ pub(crate) mod tests {
     fn an_envelope_that_the_broker_did_not_sign_is_refused() {
         for signer in [&ed25519_generate().unwrap().0, &tenant().0] {
             let rig = Rig::new("envelope");
-            let mut kernel = kernel(&rig, |_| panic!("the box must not run"));
+            let mut kernel = kernel(&rig, |_, _| panic!("the box must not run"));
             let mut delivery = deliver(&rig, &mut kernel);
             let broker_pub = &delivery.attested.broker_pub;
             let receipt = &delivery.release.receipt;
@@ -985,7 +1168,7 @@ pub(crate) mod tests {
         ];
         for change in changes {
             let rig = Rig::new("other-instance");
-            let mut kernel = kernel(&rig, |_| panic!("the box must not run"));
+            let mut kernel = kernel(&rig, |_, _| panic!("the box must not run"));
             let mut delivery = deliver(&rig, &mut kernel);
             change(&mut delivery.attested);
             let done = delivery.run(&mut kernel, &["b0"]);
@@ -1027,11 +1210,201 @@ pub(crate) mod tests {
         assert_eq!(refused.err(), Some("own_token_refused"));
     }
 
+    /// BU-08: release builds check for overflow, and a panic there would end PID 1.
+    #[test]
+    fn no_clock_makes_the_time_checks_overflow() {
+        let window = |now| match issue_window(now, 900) {
+            TimeCheck::Issued { from, to } => (from, to),
+            _ => panic!("another check"),
+        };
+        assert_eq!(
+            window(NOW),
+            (NOW - 900, NOW - 900 + MAX_HISTORICAL_WINDOW_SECS)
+        );
+        for now in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
+            let (from, to) = window(now);
+            assert!(from <= now && from < to, "{now}");
+            assert!(!is_clock_behind(now, now), "{now}");
+        }
+        assert!(is_clock_behind(i64::MIN, i64::MAX));
+        assert!(!is_clock_behind(i64::MAX, i64::MIN));
+    }
+
+    /// DC-AUD-03: keys that come too late for the job are spent for nothing.
+    #[test]
+    fn a_claim_that_is_nearly_over_is_not_worth_a_release() {
+        let rig = Rig::new("late");
+        let mut kernel = good_kernel(&rig);
+        rig.park();
+        let claim = load(&mut kernel);
+        let request = attest_request(&rig, &claim);
+        let (_, mut attested) = kernel.attest(claim, &request).unwrap();
+        assert_eq!(attested.check_time_left(), Ok(()));
+        let ago = |secs| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        for (secs, want) in [
+            (700, Ok(())),
+            (781, Err("claim_expired")),
+            (5000, Err("claim_expired")),
+        ] {
+            attested.since = ago(secs);
+            assert_eq!(attested.check_time_left(), want, "{secs}");
+        }
+    }
+
+    /// H3: the launcher of `http1` waited without a limit for a place in a full queue.
+    #[test]
+    fn a_launcher_that_does_not_answer_cannot_hold_the_job() {
+        use std::os::unix::net::UnixListener;
+        const SHORT: Duration = Duration::from_millis(300);
+        let dir = std::env::temp_dir().join(format!("tl-launcher-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("up.sock");
+        let nonces = ["aa".to_string(), "bb".to_string()];
+        let mint = |timeout| launcher_token(&path, "aud", &nonces, timeout);
+        let listener = UnixListener::bind(&path).unwrap();
+        let started = Instant::now();
+        // Its place in the queue is free, but nobody answers.
+        assert_eq!(mint(SHORT), Err("uds_read"));
+        let queued = crate::uds_connect::fill_queue(&listener, &path);
+        assert_eq!(mint(SHORT), Err("uds_connect"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop((queued, listener));
+
+        for (answer, want) in [
+            ("HTTP/1.0 200 OK\r\n\r\naa.b-_.cc\n", Ok("aa.b-_.cc".into())),
+            (
+                "HTTP/1.0 200 OK\r\n\r\naa.bb",
+                Err("launcher_malformed_jwt"),
+            ),
+            ("HTTP/1.0 200 OK\r\n\r\na..c", Err("launcher_malformed_jwt")),
+            (
+                "HTTP/1.0 200 OK\r\n\r\na.b.c d",
+                Err("launcher_malformed_jwt"),
+            ),
+            ("HTTP/1.0 500 X\r\n\r\na.b.c", Err("uds_non_200")),
+        ] {
+            fs::remove_file(&path).unwrap();
+            let listener = UnixListener::bind(&path).unwrap();
+            let asked = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut asked, mut byte) = (vec![], [0]);
+                while !asked.ends_with(b"}") {
+                    stream.read_exact(&mut byte).unwrap();
+                    asked.push(byte[0]);
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+                // macOS sets no more limits on a socket whose other end is closed already.
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+                let _ = stream.read(&mut byte);
+                String::from_utf8(asked).unwrap()
+            });
+            assert_eq!(mint(Duration::from_secs(20)), want, "{answer}");
+            let asked = asked.join().unwrap();
+            let (head, body) = asked.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /v1/token HTTP/1.0\r\nHost: localhost\r\n"));
+            assert!(!head.contains("Authorization"));
+            assert_eq!(
+                body,
+                r#"{"audience":"aud","nonces":["aa","bb"],"token_type":"PKI"}"#
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// RT1-16: the host sets the VM's clock, but not the time in Google's token.
+    #[test]
+    fn a_clock_behind_googles_token_keeps_no_expired_document_alive() {
+        let run_out = |at: i64| World::with_policy(&policy_until(at));
+        let behind = "clock_behind_attestation";
+        for (world, issued, want) in [
+            // A minute is what two honest clocks may differ by.
+            (World::new(), NOW + 60, None),
+            (World::new(), NOW + 61, Some(behind)),
+            (World::new(), NOW + 86_400, Some(behind)),
+            (World::new(), NOW + 31 * 86_400, Some("own_token_refused")),
+            (World::new(), NOW - 900, None),
+            (World::new(), NOW - 961, Some("own_token_refused")),
+            // Good by the VM's clock, and over by Google's.
+            (run_out(NOW + 30), NOW, None),
+            (run_out(NOW + 30), NOW + 29, None),
+            (run_out(NOW + 30), NOW + 30, Some("broker_not_trusted")),
+        ] {
+            let rig = Rig::of("clock", world);
+            let mut kernel = good_kernel(&rig);
+            kernel.launcher.1 = issued;
+            let claim = load(&mut kernel);
+            let request = attest_request(&rig, &claim);
+            let attested = kernel.attest(claim, &request);
+            assert_eq!(attested.err(), want, "issued at NOW + {}", issued - NOW);
+        }
+    }
+
+    /// The usual policy, but good only until `at`.
+    fn policy_until(at: i64) -> Obj {
+        let mut policy = crate::testkit::worker_policy(5);
+        policy.0.insert("expires_at".into(), JsonValue::Int(at));
+        policy
+    }
+
+    /// RT1-04, RT1-11: first every program ends, then the inputs go, and only then is anything sealed.
+    /// The box here leaves no graph, so whichever step comes too late cannot give its own code.
+    #[test]
+    fn nothing_is_sealed_while_a_program_or_an_opened_input_is_left() {
+        let rig = Rig::new("survivor");
+        let mut kernel = kernel(&rig, |_, _| Ok(()));
+        kernel.box_exec.4 = Err("model_process_remained");
+        let done = deliver(&rig, &mut kernel).run(&mut kernel, &["b0"]);
+        assert_eq!(done.result.err(), Some("model_process_remained"));
+        assert!(done.wiped);
+        check_slot_done(&kernel, done.slot_done_sig, "failed");
+
+        // Side by side, since PID 1 tries for some time to empty such a folder.
+        let unwiped = |folder: &str| {
+            let rig = Rig::new(&format!("order-{folder}"));
+            let mut kernel = good_kernel(&rig);
+            let job = rig.root.join("job");
+            for name in JOB_FOLDERS {
+                fs::create_dir_all(job.join(name)).unwrap();
+            }
+            // Nobody can empty this one until the test ends.
+            fs::write(job.join(folder).join("left"), b"x").unwrap();
+            let mode = |mode| {
+                let mode = fs::Permissions::from_mode(mode);
+                fs::set_permissions(job.join(folder), mode).unwrap();
+            };
+            let delivery = deliver(&rig, &mut kernel);
+            kernel.box_exec.0 = |_, _| Ok(());
+            if folder == "in" {
+                // PID 1 itself writes there first.
+                kernel.box_exec.0 = |job, _| {
+                    let closed = fs::Permissions::from_mode(0o500);
+                    fs::set_permissions(job.join("in"), closed).map_err(|_| "chmod")
+                };
+            } else {
+                mode(0o500);
+            }
+            let done = delivery.run(&mut kernel, &["b0"]);
+            assert_eq!(done.result.err(), Some("slot_scrub_failed"), "{folder}");
+            assert!(kernel.box_exec.3 && !done.wiped);
+            mode(0o700);
+        };
+        std::thread::scope(|scope| {
+            for folder in ["in", "work", "uploads"] {
+                scope.spawn(move || unwiped(folder));
+            }
+        });
+    }
+
     /// With the user that every real box has, a kernel that may not give files away must fail.
     #[test]
     fn a_job_fails_if_its_files_cannot_be_given_to_the_boxs_user() {
         let rig = Rig::new("give");
-        let mut kernel = kernel(&rig, |_| Ok(()));
+        let mut kernel = kernel(&rig, |_, _| Ok(()));
         kernel.box_exec.2 = Some(UID_BOX);
         let done = deliver(&rig, &mut kernel).run(&mut kernel, &["b0"]);
         // Elsewhere nothing is given away, so this box runs, and leaves no graph.
@@ -1049,7 +1422,7 @@ pub(crate) mod tests {
     #[test]
     fn wiping_tries_again_while_the_box_is_still_ending() {
         let rig = Rig::new("wipe");
-        let mut kernel = kernel(&rig, |job| {
+        let mut kernel = kernel(&rig, |job, _| {
             let out = job.join("out");
             fs::write(out.join("late"), b"x").unwrap();
             let mode = |mode| fs::set_permissions(&out, fs::Permissions::from_mode(mode));
@@ -1139,26 +1512,26 @@ pub(crate) mod tests {
 
     #[test]
     fn a_box_cannot_pass_off_links_pipes_or_missing_files_as_results() {
-        type Case = (fn(&Path) -> Result<(), &'static str>, &'static str);
+        type Case = (BoxFn, &'static str);
         let cases: [Case; 5] = [
-            (|_| Ok(()), "output_open_failed"),
+            (|_, _| Ok(()), "output_open_failed"),
             (
-                |_| Err("program_deadline_exceeded"),
+                |_, _| Err("program_deadline_exceeded"),
                 "program_deadline_exceeded",
             ),
             (
-                |job| {
+                |job, _| {
                     let link = std::os::unix::fs::symlink;
                     link("/etc/hosts", job.join("out/graph.db")).map_err(|_| "link")
                 },
                 "output_open_failed",
             ),
             (
-                |job| fs::create_dir(job.join("out/graph.db")).map_err(|_| "mkdir"),
+                |job, _| fs::create_dir(job.join("out/graph.db")).map_err(|_| "mkdir"),
                 "output_not_a_small_file",
             ),
             (
-                |job| {
+                |job, _| {
                     let mut mkfifo = std::process::Command::new("mkfifo");
                     let made = mkfifo.arg(job.join("out/graph.db")).status();
                     made.map(drop).map_err(|_| "mkfifo")

@@ -5,6 +5,7 @@
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use tl_tee_core::hex_encode;
@@ -13,13 +14,13 @@ use zeroize::Zeroizing;
 
 use crate::artifacts::{ArtifactPin, CLOSED_CODE, RUNTIME_MANIFEST, WEIGHTS_DIR};
 use crate::ensure;
-use crate::http1::uds_roundtrip;
-use crate::jail::{build_box_filter, encode_bpf_bytes};
+use crate::jail::{build_box_filter, encode_bpf_bytes, UID_BOX, UID_VLLM};
 use crate::job::BoxExecutor;
 use crate::json_out::JsonOut;
 use crate::model_link::next_connection;
 use crate::proxy::{SingleTenantProxy, MAX_CONCURRENT_REQUESTS, PROFILE_VLLM};
-use crate::spawn::{Child, Confine, End, Program, CONFIG_FD, PEER_FD};
+use crate::spawn::{end_every_program, Child, Confine, End, Program, CONFIG_FD, PEER_FD};
+use crate::uds_connect::ask_model;
 
 const MODEL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the model may take to load, as in `gen_perimeter/batch_supervisor.py`.
@@ -107,19 +108,32 @@ impl BoxExecutor for LiveBox {
         }
     }
 
-    fn run_box(&mut self, deadline: Duration) -> Result<(), &'static str> {
+    fn run_box(&mut self, deadline: Duration, cancelled: &AtomicBool) -> Result<(), &'static str> {
         let (key, salt) = (self.vllm_api_key.clone(), self.cache_salt.clone());
         let proxy = SingleTenantProxy::new(self.vllm_uds.clone(), key, salt);
         let link = &self.link;
         std::thread::scope(|scope| {
             scope.spawn(|| proxy.serve(|| next_connection(link)));
-            let result = self.boxed.run(deadline);
+            let result = self.boxed.run_cancelable(deadline, cancelled);
             // The box is gone. Whatever it still had open to the model ends here. The first call
             // fails only if the box's end is closed already, which ends the link as well.
             let _ = link.shutdown(Shutdown::Both);
             proxy.stop();
             result
         })
+    }
+
+    fn stop_model(&mut self) -> Result<(), &'static str> {
+        // One that holds on for a while, inside a call to the GPU's driver, gets longer in the next step.
+        let _ = (self.boxed.kill_and_reap(), self.vllm.kill_and_reap());
+        // vLLM's workers may have left its process group.
+        let ended = end_every_program(&[UID_VLLM, UID_BOX]);
+        // Its folder is PID 1's, so the name leads nowhere else. It is missing if vLLM never got ready.
+        let _ = std::fs::remove_file(&self.vllm_uds);
+        ended?;
+        // Does nothing if both were reaped above.
+        self.boxed.kill_and_reap()?;
+        self.vllm.kill_and_reap()
     }
 }
 
@@ -217,9 +231,8 @@ fn end_code(end: Option<End>) -> &'static str {
 
 /// Asks vLLM for its health, then for one short completion.
 fn check_model(uds: &Path, api_key: &str) -> Result<(), &'static str> {
-    let ask = |method, path, body: &[u8]| {
-        uds_roundtrip(uds, method, path, Some(api_key), body, MODEL_TIMEOUT)
-    };
+    let ask =
+        |method, path, body: &[u8]| ask_model(uds, (method, path), api_key, body, MODEL_TIMEOUT);
     ask("GET", "/health", &[])?;
     let message = Obj::default().s("role", "user").s("content", "ok");
     let messages = JsonValue::Array(vec![JsonValue::Object(message.0)]);
@@ -274,6 +287,44 @@ mod tests {
         ] {
             assert_eq!(start(script, Box::new(|| Ok(()))), Err(want), "{script}");
         }
+    }
+
+    #[test]
+    fn stopping_the_model_ends_both_programs_and_removes_the_socket() {
+        let dir = std::env::temp_dir().join(format!("tl-vllm-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let uds = dir.join("vllm.sock");
+        let _listener = UnixListener::bind(&uds).unwrap();
+        let program = |script| {
+            let program =
+                Program::new(&["/bin/sh", "-c", script], &[], vec![], Box::new(|| Ok(())));
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            ours.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            (program.unwrap().park(theirs.into()).unwrap(), ours)
+        };
+        let (mut vllm, mut vllm_end) = program("sleep 60 & echo >&3; sleep 60");
+        let (boxed, mut box_end) = program("exit 0");
+        vllm.start().unwrap();
+        vllm_end.read_exact(&mut [0]).unwrap();
+        let mut live = LiveBox {
+            vllm,
+            vllm_uds: uds.clone(),
+            vllm_api_key: Zeroizing::default(),
+            cache_salt: String::new(),
+            boxed,
+            link: UnixStream::pair().unwrap().0,
+        };
+        for _ in 0..2 {
+            assert_eq!(live.stop_model(), Ok(()));
+            assert!(live.vllm.has_ended() && live.boxed.has_ended() && !uds.exists());
+        }
+        // Neither they nor anything they started holds its socket any more.
+        for end in [&mut vllm_end, &mut box_end] {
+            assert_eq!(end.read(&mut [0]).unwrap(), 0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

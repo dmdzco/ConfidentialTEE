@@ -9,6 +9,8 @@ description = "PID 1 of the single-job worker VM: attest, open, sandbox, seal, w
 [dependencies]
 libc.workspace = true
 ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 tl-tee-core.workspace = true
 zeroize.workspace = true
 
@@ -18,6 +20,5 @@ tl-tee-core.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-rustls-pki-types.workspace = true
 tl-ffi.workspace = true
 tl-key-broker.workspace = true

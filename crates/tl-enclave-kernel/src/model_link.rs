@@ -35,7 +35,7 @@ pub fn next_connection(mut link: &UnixStream) -> Option<io::Result<UnixStream>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fd_pass::recv_with_fds;
+    use crate::fd_pass::tests::recv_with_fds;
     use std::thread;
 
     /// Asks as the closed code does. The answer to a real asker must be waited for elsewhere.

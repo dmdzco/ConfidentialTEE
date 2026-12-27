@@ -2,6 +2,7 @@
 import json
 import os
 import socket
+import time
 
 
 def dial(link):
@@ -32,6 +33,10 @@ def run_boxed_job(*, batch_root, item, model_link_fd, proxy_auth_token, per_job_
     job = batch_root / item["job_id"]
     messages = (job / "in" / "b0.bin").read_bytes()
     (job / "uploads" / "upload-0000-b0.jsonl").write_bytes(messages)
+    if messages == b"wait":                       # for the test that cancels it
+        (job / "work" / "new").write_text(str(os.getpid()))
+        (job / "work" / "new").rename(job / "work" / "pid")
+        time.sleep(60)
     with socket.socket(fileno=model_link_fd) as link:
         assert ask(link, "GET", "/metrics")[0] == 403
         assert ask(link, "POST", "/v1/chat/completions", {**CHAT, "stream": True})[0] == 403

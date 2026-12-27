@@ -16,6 +16,8 @@ license = "Apache-2.0"
 [workspace.dependencies]
 libc = "0.2"
 ring = "0.17"
+# TLS 1.3 to Google from PID 1. `ring` is the only provider, and no root store comes with it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
@@ -27,8 +29,8 @@ tl-tee-core = { path = "crates/tl-tee-core" }
 tl-ffi = { path = "crates/tl-ffi" }
 tl-key-broker = { path = "crates/tl-key-broker" }
 
-# `tl-ffi` catches panics at the C boundary, so the workspace unwinds. The broker and kernel
-# binaries keep their fail-stop behaviour by aborting from a panic hook.
+# `tl-ffi` catches panics at the C boundary, so the workspace unwinds. The broker
+# aborts from a panic hook instead, and the kernel leaves with a fixed code (`fatal.rs`).
 [profile.release]
 codegen-units = 1
 lto = true

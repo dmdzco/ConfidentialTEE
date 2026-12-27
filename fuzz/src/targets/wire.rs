@@ -173,7 +173,7 @@ const MANIFEST: S = S::Seq(&[
     S::Text(digest),
     S::Text(weights),
     HASH,
-    S::Map(&META, id, 1, usize::MAX),
+    S::Map(&META, id, 1, 128),
 ]);
 
 pub struct Kind {

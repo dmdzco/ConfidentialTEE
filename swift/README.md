@@ -10,7 +10,7 @@ streams, and keeps the client's key and its anti-rollback state.
 | --- | --- |
 | `Sources/CThreadlineFFI` | Includes the header by path and links `../target/release/libtl_ffi.a`. Declares nothing |
 | `TLCoreBridge.swift` | `TLCoreBridge` (trust, nonce, grant, cancel, the broker's answers, receipt, chain), `TLSealer`, `TLOpener`, `TLCoreError`, and the writer and reader for v4 messages |
-| `SecretBytes.swift` | Memory for keys, overwritten before it is freed |
+| `SecretBytes.swift` | Memory for keys, locked out of swap and overwritten before it is freed |
 | `TEEKeyStoreV3.swift` | The client export key: Data Protection Keychain, wrapped by the Secure Enclave when there is one |
 | `MonotonicSeqStoreV3.swift` | Per tenant, in one Keychain item: the last accepted result, the oldest acceptable releases, all known revocations |
 | `LockDirectory.swift` | A private folder of empty lock files, for one writer at a time across threads and processes |
@@ -40,21 +40,40 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
 
 | Command | What it does |
 | --- | --- |
-| `tenant` | Makes the test keys if there are none, and prints the tenant id that `park` must be given |
-| `park` | Checks the trust documents and the broker, seals each `--input` as one bundle, parks the keys and checks the broker's signed answer. Writes the sealed files and `park_state.json` |
-| `collect` | Checks the receipt, the manifest and the chain, and puts every file into `--decrypt-dir`, or none |
+| `tenant` | Makes the test keys if there are none, and prints the tenant id that `park` must be given. A tenant made here starts with an empty floor |
+| `park` | Checks the trust documents and the broker, seals each `--input` as one bundle, parks the keys and checks the broker's signed answer. Writes the sealed files and `park_state.json` into `--out-dir`, which must be empty or missing |
+| `collect` | Checks the receipt, the manifest and the chain, and puts every file into `--decrypt-dir`, or none. Makes no keys: without the ones that the job was parked with it is `keys_missing` |
 
 - **It keeps its keys in files, so it is not for customers.** The folders are `0700` and the files `0600`.
 - It prints one line of JSON with counts, hashes and ids, and an error is one fixed code. No path, message or key.
 - `--rekor-proof` is given twice: first the policy's proof, then the broker release's.
 - An input must be an upload as the app makes it. The tool does not look inside.
-- **`park` can be repeated when its answer was lost.** It writes `park_state.json.pending`, with the job and the exact
-  request, before it asks the broker, and renames it to `park_state.json` once the broker's answer is verified. The
-  same command then sends the same request, and the broker gives the same answer for an hour. A pending file
-  of another job, or one whose grant has ended, is an error and stays. Take a new `--out-dir` for another job.
-- **`collect` can be repeated too.** It opens all files in a hidden folder next to `--decrypt-dir`, records the
-  result, and then renames that folder to `--decrypt-dir`, which must be empty or missing. A crash can
-  leave the hidden folder behind, with plain text in it. The next `collect` to the same place removes it.
+- **A key file is whole or not there.** It is written under another name and renamed, and never over an existing one, so
+  commands that start together get the same keys. A damaged key is an error and is never replaced.
+- **`park` can be repeated, wherever it stopped.** It seals into a staging folder, adds `park_state.json.pending` with the job,
+  the exact request and the hash of every sealed file, and renames all of it to `--out-dir` in one step. Only then
+  does it ask the broker to take the job. Before that step `--out-dir` stays as it was, and the same command starts afresh.
+  After it, the same command checks the sealed files (`sealed_file_damaged`) and sends the same request, and the broker
+  gives the same answer for an hour. Once that is verified the file becomes `park_state.json`, and the same command
+  only prints its line again. It tells inputs apart by their number and size, not by what is in them.
+  A pending file of another job, or one whose grant has ended, is an error and stays. Take a new `--out-dir` for another job.
+- **`collect` can be repeated too.** It opens all files in a staging folder, records the result, and then renames that
+  folder to `--decrypt-dir`, which must be empty or missing.
+- **The staging folder is `.tl-tcb-staging`, next to the target.** It has one folder per run, named by a UUID, with an `owner` file
+  that the run holds locked. A crash can leave one behind, with plain text in it if it was `collect`. The next `park` or
+  `collect` with a target in the same place removes it, but only if the `owner` file is right and nobody holds it. A name
+  alone is never enough. Folders `.<target>.staging-*` of older versions are not touched any more: remove those by hand.
+- **A request to the broker ends after 60 seconds, or 30 without a byte** (`broker_timeout`), and an answer over 1 MiB is
+  `broker_answer_too_large`. `BrokerLimits` in `Park.swift` has the numbers.
+- **A tenant without a floor is refused**, also one without results: its state may have been deleted. `park` stores one
+  only when given a revocation or `--allow-init-floor`, which starts an empty one and the chain at 1 again.
+  `collect` has no such switch.
+- After the broker's `/attest` answer `park` reads the state again. A revocation that came in meanwhile counts, and
+  a result recorded meanwhile is `chain_moved_on`.
+- `--decrypt-dir` ends up with a `.metadata_never_index` file and is excluded from Time Machine. The hidden folder has
+  both marks before anything is opened into it.
+- **Give `--decrypt-dir` a name that ends in `.noindex`, or put it in a folder with such a name.** The marker file alone
+  does not stop Spotlight: on macOS 27.2 it still found the text of a file in a marked folder within 5 seconds.
 - `--grant-seconds` is 60 to 86,400, and a job id has at most 122 bytes, since its grant is `grant-<job id>`. Both are
   checked before anything is sealed.
 
@@ -68,7 +87,12 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
   another field of the request. The broker's boot id comes back in `TLParkedJob`; there is no way to pass one.
 - **`TLSealedBundle.inputManifest` gives the manifest and its hash.** Never build either by hand: the grant
   commits to those exact bytes. Give `sealGrant` the manifest as well: it compares the hash with the terms, and
-  the bundle names and keys with `bundleKeys`. A mix-up is `invalidArgument`, before anything is sealed.
+  the bundle names and keys with `bundleKeys`. A mix-up is `invalidArgument`, before anything is sealed. So is a
+  manifest that the worker would refuse: not 1 to 128 bundles in ascending order, a name that is no id, or
+  sizes that cannot be.
+- **Give a nonce back with `dropNonce` when no `sealGrant` follows**, say because `/attest` failed. Rust keeps 256 for 15
+  minutes each, and then every new job is `capacity`.
+- **Call `stateForNextJob` again once `/attest` has answered.** Seal under that floor, and stop if the chain moved.
 - **`sealGrant` refuses what the floor lists as revoked**, also the broker's own image. Its comment lists what
   leaves the nonce unspent. Only a sealed grant or a broker that does not prove itself spends it.
 - **Check the broker's answers**: `verifyParkAck` before the job counts as parked, `verifyCancelAck` after a
@@ -85,6 +109,8 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
   `TLOpener` reads the worker's results, under different associated data.
 - **Never wipe CryptoKit's `rawRepresentation`.** It is a view of the key's own memory, so wiping it
   destroys the live key. Copy it into `SecretBytes`.
+- **Locked memory is best effort.** Each `SecretBytes` has pages of its own, since `munlock` would unlock a neighbour in
+  the same page. If the system locks no more, the key works all the same.
 - **What is wiped:** requests, answers, and `SecretBytes`, which is all that a `TEESecretStore` hands out. What is
   not: the immutable `CFData` that the Keychain and the Secure Enclave calls answer with. It is copied from
   where it is, without a `Data` in between, and let go at once. No key passes through a JSON coder.
@@ -94,27 +120,30 @@ Parks one job and collects its result, as an app would, for test runs. Called wi
   write replaces it, so a crash leaves the old state or the new one. An item that does not parse or
   validate is `corruptedState` and is never replaced. The store's folder holds empty lock files that are
   never read. A folder or lock that is a link, belongs to someone else or is writable by others is refused.
-- **A lost state item looks like a new tenant.** The next result is then refused, because it does not follow
-  an empty chain, but the floor and the revocations are gone until `raiseFloor` is called again. Call it at
-  every launch with what the app knows.
-- **Collect under `floorForCollect`**, not under the floor of `state(for:)`. It throws `missingFloor` for every tenant
-  without a stored floor, also for one the store knows nothing of: whoever has a job to collect is not new.
-- **`TEETenantState.isMissingFloor`** is true for a tenant that is known but has no floor. That is so after an update
-  from the older app, and when the item was lost and the older app's chain took its place. It stays true until
-  `raiseFloor` is called, if only with the lowest floor. **Start every job from `stateForNextJob`**, which throws
-  `missingFloor` until then. `tl-tcb-cli park` does; there a revocation flag starts a new floor,
-  also for `collect`.
+- **A lost state item looks like a new tenant.** Both have no floor, so `stateForNextJob` and `floorForCollect` throw
+  `missingFloor` for either until `raiseFloor` was called, if only with the lowest floor. An item of an older
+  version that does not say so has none either, whatever it lists.
+- **Call `raiseFloor` with an empty floor only when the tenant's key was just made.** Called without a look at every
+  launch, it would hide that the item was lost, and the chain would begin again at 1. This store cannot notice
+  an older copy of the Keychain that was put back.
+- **Start every job from `stateForNextJob`, and collect under `floorForCollect`**, not under the floor of `state(for:)`.
 - **`raiseFloor` stores revocations even when it throws `floorLowered`.** It keeps the higher of each version
   and all revocations, then reports the lower version. Only `invalidFloor` stores nothing: a version outside
   `1...Int64.max`, or a revocation that is not 64 lowercase hex digits with or without `sha256:`.
 - **Collect with the documents the job was parked under.** Rust checks them as of park time and refuses ones
   issued later. `TLParkedJob` carries the version floor of that time but not the documents, so the app must
   keep both. Of today's floor only the revocations count: raising a version never strands a parked job.
-- **`advance` takes a result only with the job it was verified for**, and records it under that job's tenant.
+- **`advance` takes a result only with the job it was verified for**, and records it under that job's tenant. It looks
+  at the stored state again under its lock: `revoked` if a revocation came in since the result was verified, and
+  `missingFloor` if the state was lost since then, also for a result that is recorded already.
 - **The client key is stored raw only on a Mac without a Secure Enclave.** If wrapping fails, creating the
   key fails and nothing is stored. A raw item from an older install is still read.
 - **Several Secure Enclave keys can have one tag.** Creation is serialized within the process, and across
-  processes when `TEEKeyStoreV3` is given `locks`. Unwrapping tries every key with the tag.
+  processes with `locks`, which `TEEKeyStoreV3` and `SecureEnclaveWrapper` take. `system()` uses a folder in
+  Application Support if it is given none. Unwrapping tries every key with the tag.
+- **Every Keychain call names one access group**, the app's first unless `system(accessGroup:)` says otherwise. Without
+  a name macOS reads and changes the items of all of its groups. To change the first group of the
+  entitlement therefore hides every stored item.
 - **Plaintext from `openChunk` is provisional** until `finish` returns. `open` returns only confirmed bytes.
 - **`seal` and `open` close their stream on any error.** Start again with a new sealer or opener.
 - **An unreadable client key is an error and is never replaced**, because results are sealed to it.
@@ -125,12 +154,12 @@ Lines that are neither blank nor comments, and all lines:
 
 | Production file | SLOC | `wc -l` |
 | --- | ---: | ---: |
-| `TLCoreBridge.swift` | 577 | 763 |
-| `TEEKeyStoreV3.swift` | 214 | 287 |
-| `MonotonicSeqStoreV3.swift` | 130 | 178 |
-| `SecretBytes.swift` | 45 | 72 |
-| `LockDirectory.swift` | 34 | 47 |
-| **Total** | **1000** | **1347** |
+| `TLCoreBridge.swift` | 606 | 803 |
+| `TEEKeyStoreV3.swift` | 241 | 329 |
+| `MonotonicSeqStoreV3.swift` | 138 | 189 |
+| `SecretBytes.swift` | 51 | 81 |
+| `LockDirectory.swift` | 37 | 52 |
+| **Total** | **1073** | **1454** |
 
-The count covers `Sources/ThreadlineTCBClient/*.swift`. The C shim is 2 lines, `tl-tcb-cli` is 443 (559) and the tests
-are 2163 (2553).
+The count covers `Sources/ThreadlineTCBClient/*.swift`. The C shim is 2 lines, `tl-tcb-cli` is 655 (854) and the tests
+are 2823 (3326).

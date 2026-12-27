@@ -5,6 +5,7 @@
 use std::ffi::{c_char, c_int, CString};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ensure;
@@ -20,6 +21,12 @@ pub const ERR_FD: RawFd = 6;
 /// Fits the pipe's buffer, so writing it never waits for the program.
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const POLL: Duration = Duration::from_millis(10);
+/// How long PID 1 waits for a program that it has killed. A process inside a call to the GPU's driver
+/// ends only when that call does, and the results of a finished job must not wait for it.
+const REAP_PATIENCE: Duration = Duration::from_secs(10);
+/// How long the last process of a killed program may take to go. Freeing the memory of a GPU is slow.
+#[cfg(target_os = "linux")]
+const SWEEP_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Every code that a child can end with before its program runs: those of `sandbox`, `jail`, the
 /// profiles in `main.rs` and this file. PID 1 passes on a code from here and never the bytes it read.
@@ -62,7 +69,6 @@ const SETUP_CODES: &[&str] = &[
     "no_new_privs_failed",
     "not_single_threaded",
     "nul_in_path",
-    "orchestrator_entry",
     "outer_process_gone",
     "pdeathsig_failed",
     "pidns_fork_failed",
@@ -74,6 +80,7 @@ const SETUP_CODES: &[&str] = &[
     "proc_threads_missing",
     "restore_undumpable_failed",
     "rlimit_core_failed",
+    "rlimit_nproc_failed",
     "sandbox_bad_path",
     "sandbox_missing_or_symlink",
     "sandbox_parent_unreachable",
@@ -163,7 +170,12 @@ impl Program {
         }
         ensure(pid > 1, "fork_failed")?;
         let go = Some(go);
-        Ok(Child { pid, go, err })
+        Ok(Child {
+            pid,
+            go,
+            err,
+            reaped: false,
+        })
     }
 
     /// Runs in the child, once its descriptors are placed. Returns only on failure, which includes
@@ -239,6 +251,8 @@ pub struct Child {
     pid: libc::pid_t,
     go: Option<PipeWriter>,
     err: PipeReader,
+    /// Its pid may belong to another process from then on, so nothing may be sent to it.
+    reaped: bool,
 }
 
 /// How a child ended.
@@ -262,12 +276,15 @@ impl Child {
     }
 
     pub fn has_ended(&self) -> bool {
-        ended_child(libc::P_PID, self.pid as libc::id_t) != 0
+        self.reaped || ended_child(libc::P_PID, self.pid as libc::id_t) != 0
     }
 
     /// How the child ended, or `None` if it has not, or was reaped. It reads the child's code, so only
     /// the first call can answer [`End::Setup`].
     pub fn end(&self) -> Option<End> {
+        if self.reaped {
+            return None;
+        }
         let info = look(libc::P_PID, self.pid as libc::id_t)?;
         // SAFETY: a successful waitid sets both.
         let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
@@ -288,49 +305,157 @@ impl Child {
         })
     }
 
-    /// Starts the program and waits for its clean end. Whatever is left of its process group then,
-    /// or when `deadline` passes, is killed.
-    pub fn run(&mut self, deadline: Duration) -> Result<(), &'static str> {
+    /// Starts the program and waits for its clean end. Whatever is left of its process group then, or
+    /// when `deadline` passes, or as soon as `cancelled` is set, is killed.
+    pub fn run_cancelable(
+        &mut self,
+        deadline: Duration,
+        cancelled: &AtomicBool,
+    ) -> Result<(), &'static str> {
+        let stop = || cancelled.load(Ordering::Acquire);
+        // Where there is a reason already it says more than a child that cannot be reaped. Whoever ends the
+        // job asks again, and hears of it then.
+        if stop() {
+            let _ = self.kill_and_reap();
+            return Err("job_cancelled");
+        }
         if let Err(code) = self.start() {
             if code == "child_is_gone" {
-                let mut raw = 0;
-                // SAFETY: `self.pid` was never reaped (`go` was taken once) and died before
-                // starting; kill any remaining group members and reap its zombie entry so the
-                // PID-1 reaper never sees a permanently unreaped child.
-                unsafe {
-                    libc::kill(self.pid, libc::SIGKILL);
-                    libc::kill(-self.pid, libc::SIGKILL);
-                    libc::waitpid(self.pid, &mut raw, 0);
-                }
+                // Nobody else takes the end of a kept child, so it would stay a zombie.
+                let _ = self.kill_and_reap();
             }
             return Err(code);
         }
         let started = Instant::now();
-        while !self.has_ended() && started.elapsed() < deadline {
+        while !self.has_ended() && started.elapsed() < deadline && !stop() {
             std::thread::sleep(POLL);
         }
-        let in_time = self.has_ended();
-        let end = in_time.then(|| self.end()).flatten();
-        let mut raw = 0;
-        // SAFETY: the child is not reaped yet, so both ids still belong to it. Killing fails only if
-        // nothing is left to kill.
-        let reaped = unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-            libc::kill(-self.pid, libc::SIGKILL);
-            libc::waitpid(self.pid, &mut raw, 0) == self.pid
-        };
-        ensure(in_time, "program_deadline_exceeded")?;
-        let clean = reaped && libc::WIFEXITED(raw) && libc::WEXITSTATUS(raw) == 0;
-        if clean {
-            return Ok(());
-        }
-        match end {
+        // How it ended by itself, looked at before it is killed.
+        let end = self.has_ended().then(|| self.end());
+        let reaped = self.kill_and_reap();
+        ensure(!stop(), "job_cancelled")?;
+        match end.ok_or("program_deadline_exceeded")? {
+            Some(End::Exit(0)) => reaped,
             Some(End::Setup(code)) if code != "unknown_setup_code" => Err(code),
             Some(End::Signal(libc::SIGSYS)) => Err("program_sigsys"),
             Some(End::Signal(libc::SIGKILL)) => Err("program_sigkill"),
             _ => Err("program_failed"),
         }
     }
+
+    /// Kills the child, started or not, with its whole process group, and takes its end, so that it is
+    /// gone when this returns `Ok`. Once that is done, another call does nothing. It gives up waiting after
+    /// [`REAP_PATIENCE`] with [`REMAINED`]; the kill still stands then, and another call waits again.
+    pub fn kill_and_reap(&mut self) -> Result<(), &'static str> {
+        let started = Instant::now();
+        while !self.reaped {
+            let mut raw = 0;
+            // SAFETY: the child is not reaped yet, so both ids still belong to it. Killing fails only
+            // if nothing is left to kill, and `raw` outlives the call that fills it in.
+            let got = unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::kill(-self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, &mut raw, libc::WNOHANG)
+            };
+            self.reaped = is_reaped(got, std::io::Error::last_os_error().raw_os_error())?;
+            if !self.reaped {
+                ensure(started.elapsed() < REAP_PATIENCE, REMAINED)?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a child is gone, by what `waitpid` with `WNOHANG` returned for it and the `errno` after that.
+/// A call that a signal broke off says nothing, and a child that is none any more has been reaped.
+fn is_reaped(got: libc::pid_t, errno: Option<c_int>) -> Result<bool, &'static str> {
+    match (got, errno) {
+        (0, _) | (-1, Some(libc::EINTR)) => Ok(false),
+        (1.., _) | (-1, Some(libc::ECHILD)) => Ok(true),
+        _ => Err("child_reap_failed"),
+    }
+}
+
+/// Ends whatever a program left behind and proves that no process of the users `uids` is alive. A
+/// process that made a session of its own (`setsid`) has left the group that [`Child`] kills, so PID 1
+/// kills every other process of the VM: at the end of a job there is none that should live. Any other
+/// process, such as a test, kills nobody here and only looks.
+pub fn end_every_program(uids: &[u32]) -> Result<(), &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        let started = Instant::now();
+        loop {
+            kill_every_program();
+            if !any_alive(std::path::Path::new("/proc"), uids)? {
+                return Ok(());
+            }
+            ensure(started.elapsed() < SWEEP_PATIENCE, REMAINED)?;
+            std::thread::sleep(POLL);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = uids;
+        Ok(())
+    }
+}
+
+/// Kills every other process of the VM, if this is PID 1. Any other process kills nobody.
+pub fn kill_every_program() {
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 {
+        // SAFETY: from PID 1 this reaches every process of its namespace but itself, and fails only
+        // when there is none.
+        unsafe { libc::kill(-1, libc::SIGKILL) };
+    }
+}
+
+/// A process of the box or of the model server is still there.
+pub const REMAINED: &str = "model_process_remained";
+
+/// Whether `proc`, a folder like `/proc`, lists a process that runs as one of `uids` under any of its
+/// four ids. One that goes while it is read is gone; whatever else cannot be read counts as alive.
+#[cfg(any(target_os = "linux", test))]
+fn any_alive(proc: &std::path::Path, uids: &[u32]) -> Result<bool, &'static str> {
+    use std::io::ErrorKind;
+    for entry in std::fs::read_dir(proc).map_err(|_| REMAINED)? {
+        let entry = entry.map_err(|_| REMAINED)?;
+        let name = entry.file_name();
+        let digits = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit());
+        if !name.to_str().is_some_and(digits) {
+            continue;
+        }
+        let status = match std::fs::read(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(_) => return Err(REMAINED),
+        };
+        if runs_as(&status, uids)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the process whose `/proc/<pid>/status` this is still runs anything as one of `uids`. The state
+/// there is only that of its first thread. A process whose first thread has ended is a zombie to look at
+/// while its other threads run on, so a zombie runs nothing only if that is its one thread.
+#[cfg(any(target_os = "linux", test))]
+fn runs_as(status: &[u8], uids: &[u32]) -> Result<bool, &'static str> {
+    // The first line is the program's own name for itself, in any bytes but a line's end.
+    let status = String::from_utf8_lossy(status);
+    let field = |name: &str| status.lines().skip(1).find_map(|l| l.strip_prefix(name));
+    let state = field("State:").ok_or(REMAINED)?.trim_start();
+    let owners = field("Uid:").ok_or(REMAINED)?.split_ascii_whitespace();
+    let owners = owners.map(str::parse).collect::<Result<Vec<u32>, _>>();
+    let owners = owners.map_err(|_| REMAINED)?;
+    ensure(owners.len() == 4, REMAINED)?;
+    let threads = field("Threads:").and_then(|n| n.trim().parse::<u32>().ok());
+    // `X` is a process that is being taken off the list, which happens after its last thread.
+    let ended = state.starts_with('X') || state.starts_with('Z') && threads == Some(1);
+    Ok(!ended && owners.iter().any(|uid| uids.contains(uid)))
 }
 
 /// What `waitid` says of a child that has ended, or `None` if there is no such child. It only looks:
@@ -430,9 +555,14 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     const LONG: Duration = Duration::from_secs(20);
+
+    impl Child {
+        fn run(&mut self, deadline: Duration) -> Result<(), &'static str> {
+            self.run_cancelable(deadline, &AtomicBool::new(false))
+        }
+    }
 
     fn sh(script: &str, config: &[u8]) -> Program {
         let confine = Box::new(|| Ok(()));
@@ -511,6 +641,143 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_ends_the_whole_process_group_at_once() {
+        let cancelled = AtomicBool::new(false);
+        // The background child holds the socket open for as long as it lives.
+        let (mut child, ours) = park(&sh("sleep 60 & echo up >&3; sleep 60", b""));
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| (child.run_cancelable(LONG, &cancelled), Instant::now()));
+            let mut up = [0; 3];
+            (&ours).read_exact(&mut up).unwrap();
+            let asked = Instant::now();
+            cancelled.store(true, Ordering::Release);
+            let (result, ended) = running.join().unwrap();
+            assert_eq!(result, Err("job_cancelled"));
+            assert!(ended.duration_since(asked) < Duration::from_secs(2));
+        });
+        assert_eq!(read(ours), "", "a process survived");
+        assert!(child.reaped);
+
+        // One that was cancelled before never starts.
+        let (mut child, ours) = park(&sh("echo ran >&3", b""));
+        let refused = child.run_cancelable(LONG, &cancelled);
+        assert_eq!(refused, Err("job_cancelled"));
+        assert_eq!(read(ours), "");
+    }
+
+    /// RT1-04, DC-10: a process that left its program's group is still found by its user.
+    #[test]
+    fn a_process_of_a_programs_user_is_found_until_it_has_ended() {
+        let proc = std::env::temp_dir().join(format!("tl-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc);
+        let put = |pid: &str, state: &str, uid: &str| {
+            std::fs::create_dir_all(proc.join(pid)).unwrap();
+            let status =
+                format!("Name:\tx\nUmask:\t0077\nState:\t{state}\nUid:\t{uid}\nThreads:\t1\n");
+            std::fs::write(proc.join(pid).join("status"), status).unwrap();
+        };
+        let look = || any_alive(&proc, &[10002, 10010]);
+        put("1", "S (sleeping)", "0\t0\t0\t0");
+        put("self", "R (running)", "10002\t10002\t10002\t10002");
+        std::fs::create_dir_all(proc.join("77")).unwrap(); // It went after it was listed.
+        assert_eq!(look(), Ok(false));
+        for (state, uid, want) in [
+            ("S (sleeping)", "10002\t10002\t10002\t10002", Ok(true)),
+            ("D (disk sleep)", "10010\t10010\t10010\t10010", Ok(true)),
+            ("T (stopped)", "0\t10010\t0\t0", Ok(true)),
+            ("Z (zombie)", "10002\t10002\t10002\t10002", Ok(false)),
+            ("X (dead)", "10010\t10010\t10010\t10010", Ok(false)),
+            ("S (sleeping)", "100020\t1\t1\t1", Ok(false)),
+            // Nothing that cannot be read passes for an empty VM.
+            ("S (sleeping)", "10002", Err(REMAINED)),
+            ("S (sleeping)", "x\t0\t0\t0", Err(REMAINED)),
+        ] {
+            put("42", state, uid);
+            assert_eq!(look(), want, "{state} {uid}");
+        }
+        // A program chooses its own name, and the kernel writes a line's end in it as `\n`.
+        let status = "Name:\tState:\tZ\nState:\tR (running)\nUid:\t10010\t0\t0\t0\n";
+        std::fs::write(proc.join("42/status"), status).unwrap();
+        assert_eq!(look(), Ok(true));
+        std::fs::remove_dir_all(&proc).unwrap();
+        assert_eq!(look(), Err(REMAINED));
+        // The test's own process group is untouched by the real thing.
+        assert_eq!(end_every_program(&[10002, 10010]), Ok(()));
+    }
+
+    /// BU-01: a first thread that calls `pthread_exit` leaves a zombie to look at, and the rest runs on.
+    #[test]
+    fn a_zombie_with_another_thread_is_alive() {
+        let status = |state: &str, threads: &str| {
+            format!("Name:\tx\nState:\t{state}\nUid:\t10010\t10010\t10010\t10010\n{threads}")
+        };
+        for (state, threads, want) in [
+            ("Z (zombie)", "Threads:\t1\n", false),
+            ("Z (zombie)", "Threads:\t2\n", true),
+            ("Z (zombie)", "Threads:\t0\n", true),
+            ("Z (zombie)", "Threads:\t11\n", true),
+            ("Z (zombie)", "Threads:\tx\n", true),
+            ("Z (zombie)", "Threads:\n", true),
+            ("Z (zombie)", "", true),
+            ("X (dead)", "Threads:\t0\n", false),
+            ("S (sleeping)", "Threads:\t1\n", true),
+        ] {
+            let status = status(state, threads);
+            assert_eq!(runs_as(status.as_bytes(), &[10010]), Ok(want), "{status}");
+            assert_eq!(runs_as(status.as_bytes(), &[10002]), Ok(false), "{status}");
+        }
+        // A name cannot pass for the count.
+        let named = "Name:\tThreads:\t1\nState:\tZ (zombie)\nUid:\t10010\t0\t0\t0\n";
+        assert_eq!(runs_as(named.as_bytes(), &[10010]), Ok(true));
+    }
+
+    #[test]
+    fn a_wait_that_was_broken_off_is_repeated_and_any_other_failure_is_told() {
+        for (got, errno, want) in [
+            (0, None, Ok(false)),
+            // `errno` is left over from an earlier call unless this one failed.
+            (0, Some(libc::ECHILD), Ok(false)),
+            (4242, Some(libc::EINTR), Ok(true)),
+            (-1, Some(libc::EINTR), Ok(false)),
+            (-1, Some(libc::ECHILD), Ok(true)),
+            (-1, Some(libc::EINVAL), Err("child_reap_failed")),
+            (-1, None, Err("child_reap_failed")),
+        ] {
+            assert_eq!(is_reaped(got, errno), want, "{got} {errno:?}");
+        }
+    }
+
+    #[test]
+    fn a_child_is_killed_and_reaped_once_in_any_state() {
+        // Parked, running, ended, and after a whole run.
+        for (script, start, wait) in [
+            ("exit 0", false, false),
+            ("sleep 60 & sleep 60", true, false),
+            ("exit 0", true, true),
+        ] {
+            let (mut child, ours) = park(&sh(script, b""));
+            if start {
+                child.start().unwrap();
+            }
+            if wait {
+                wait_for_end(&child);
+            }
+            assert_eq!(child.kill_and_reap(), Ok(()));
+            assert!(child.reaped && child.has_ended());
+            assert_eq!(child.end(), None);
+            assert_eq!(ended_child(libc::P_PID, child.pid() as libc::id_t), -1);
+            assert_eq!(read(ours), "", "a process survived");
+            // Its pid may be another's by now, so this must not even look at it.
+            child.pid = 0;
+            assert_eq!(child.kill_and_reap(), Ok(()));
+        }
+        let (mut child, _ours) = park(&sh("exit 0", b""));
+        assert_eq!(child.run(LONG), Ok(()));
+        assert!(child.reaped);
+        assert_eq!(child.run(LONG), Err("already_started"));
+    }
+
+    #[test]
     fn a_refused_sandbox_never_execs() {
         let refused = Box::new(|| Err("sandbox"));
         let refused = Program::new(&["/bin/sh", "-c", "echo ran >&3"], &[], vec![], refused);
@@ -547,7 +814,11 @@ mod tests {
             assert!(started.elapsed() < LONG, "killed child did not end");
             std::thread::sleep(POLL);
         }
-        assert_eq!(child.run(LONG), Err("child_is_gone"));
+        // Another test's child, forked in between, may hold the pipe open for a moment. The start then
+        // goes through, and the end tells. PID 1 forks its children one after the other.
+        let ran = child.run(LONG);
+        let gone = [Err("child_is_gone"), Err("program_sigkill")];
+        assert!(gone.contains(&ran), "{ran:?}");
         assert_eq!(ended_child(libc::P_PID, pid as libc::id_t), -1);
     }
 

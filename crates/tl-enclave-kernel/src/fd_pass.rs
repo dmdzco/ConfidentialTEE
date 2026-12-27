@@ -1,17 +1,13 @@
-//! Passes open descriptors over a Unix socket (`SCM_RIGHTS`): files on the control channel, a
-//! program's socket to a parked child, and the box's connections to the model.
+//! Passes an open descriptor over a Unix socket (`SCM_RIGHTS`): the box's connections to the model.
+//! PID 1 only sends them. It never takes one from another program.
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-use tl_tee_core::wire::MAX_BUNDLES;
-
-/// The most descriptors one message carries: every bundle of the largest job that client and broker
-/// accept. The model's weights are 46 files.
-pub const MAX_FDS: usize = MAX_BUNDLES;
-const _: () = assert!(MAX_FDS <= 253, "Linux takes no more on one message");
+/// The most descriptors one message carries.
+pub const MAX_FDS: usize = 2;
 
 /// Room for the control header and [`MAX_FDS`] descriptors, aligned as the header must be.
 type Control = [u64; 2 + MAX_FDS / 2];
@@ -74,58 +70,60 @@ pub fn send_with_fds(mut sock: &UnixStream, data: &[u8], fds: &[BorrowedFd<'_>])
     sock.write_all(&data[sent..])
 }
 
-/// Fills `data` and returns the descriptors that came with its first byte, at most `max`. On any
-/// error every descriptor that did arrive is closed.
-pub fn recv_with_fds(
-    mut sock: &UnixStream,
-    data: &mut [u8],
-    max: usize,
-) -> io::Result<Vec<OwnedFd>> {
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-    let mut control = NO_CONTROL;
-    let mut iov = libc::iovec {
-        iov_base: data.as_mut_ptr().cast(),
-        iov_len: data.len(),
-    };
-    // Always the full room: macOS leaves descriptors that do not fit open and names them nowhere.
-    let mut msg = message(&mut iov, &mut control, MAX_FDS);
-    let mut fds = Vec::new();
-    // SAFETY: `msg` points at `data` and `control`, which outlive the call. The kernel fills in
-    // whole control messages, and each descriptor in them is new and owned by nobody else.
-    let got = unsafe {
-        let got = uninterrupted(|| libc::recvmsg(sock.as_raw_fd(), &mut msg, flags))?;
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let bytes = ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
-                let first = libc::CMSG_DATA(cmsg).cast::<RawFd>();
-                for i in 0..bytes / size_of::<RawFd>() {
-                    fds.push(OwnedFd::from_raw_fd(first.add(i).read_unaligned()));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
-        }
-        got
-    };
-    if got == 0 {
-        return Err(ErrorKind::UnexpectedEof.into());
-    }
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 || fds.len() > max {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    sock.read_exact(&mut data[got..])?;
-    Ok(fds)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::os::fd::AsFd;
+    use std::io::Read;
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     use std::os::unix::thread::JoinHandleExt;
     use std::time::Duration;
+
+    /// What the box does on its side, for the tests here and in `model_link`. Fills `data` and returns the
+    /// descriptors that came with its first byte, at most `max`.
+    pub(crate) fn recv_with_fds(
+        mut sock: &UnixStream,
+        data: &mut [u8],
+        max: usize,
+    ) -> io::Result<Vec<OwnedFd>> {
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        let mut control = NO_CONTROL;
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        };
+        // Always the full room: macOS leaves descriptors that do not fit open and names them nowhere.
+        let mut msg = message(&mut iov, &mut control, MAX_FDS);
+        let mut fds = Vec::new();
+        // SAFETY: `msg` points at `data` and `control`, which outlive the call. The kernel fills in
+        // whole control messages, and each descriptor in them is new and owned by nobody else.
+        let got = unsafe {
+            let got = uninterrupted(|| libc::recvmsg(sock.as_raw_fd(), &mut msg, flags))?;
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let bytes =
+                        ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                    let first = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                    for i in 0..bytes / size_of::<RawFd>() {
+                        fds.push(OwnedFd::from_raw_fd(first.add(i).read_unaligned()));
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+            got
+        };
+        if got == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 || fds.len() > max {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        sock.read_exact(&mut data[got..])?;
+        Ok(fds)
+    }
 
     /// Sends one byte with `sent` copies of a socket, asks for at most `max`, and checks that the
     /// receiver left none open. Returns how many it got.
@@ -143,12 +141,8 @@ mod tests {
 
     #[test]
     fn as_many_descriptors_arrive_as_were_asked_for_and_none_leaks() {
-        for count in [0, 1, 2, 46, MAX_FDS] {
+        for count in [0, 1, MAX_FDS] {
             assert_eq!(pass(count, count).unwrap(), count);
-        }
-        for (sent, max) in [(1, 0), (2, 1), (4, 3), (MAX_FDS, 1)] {
-            let refused = pass(sent, max).unwrap_err();
-            assert_eq!(refused.kind(), ErrorKind::InvalidData, "{sent} for {max}");
         }
         let (tx, _rx) = UnixStream::pair().unwrap();
         let too_many = vec![tx.as_fd(); MAX_FDS + 1];
@@ -176,21 +170,14 @@ mod tests {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(5));
             // SAFETY: the thread is not joined yet, so its id is still valid.
-            unsafe { libc::pthread_kill(waiting.as_pthread_t(), libc::SIGUSR1) };
+            unsafe { libc::pthread_kill(waiting.as_pthread_t() as libc::pthread_t, libc::SIGUSR1) };
         }
         finish();
         waiting.join().unwrap()
     }
 
     #[test]
-    fn a_signal_does_not_end_a_receive_or_a_send() {
-        let (tx, rx) = UnixStream::pair().unwrap();
-        let got = interrupt(
-            move || recv_with_fds(&rx, &mut [0], 1).map(|fds| fds.len()),
-            || send_with_fds(&tx, b"x", &[tx.as_fd()]).unwrap(),
-        );
-        assert_eq!(got.unwrap(), 1);
-
+    fn a_signal_does_not_end_a_send() {
         // A full socket, so that the send waits until its peer reads.
         let (mut tx, mut rx) = UnixStream::pair().unwrap();
         tx.set_nonblocking(true).unwrap();
@@ -210,17 +197,5 @@ mod tests {
         sent.unwrap();
         rx.read_to_end(&mut all).unwrap();
         assert_eq!(all, b"x");
-    }
-
-    #[test]
-    fn data_that_ends_early_is_an_error_and_closes_what_came_with_it() {
-        let (tx, rx) = UnixStream::pair().unwrap();
-        let (passed, mut peer) = UnixStream::pair().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        send_with_fds(&tx, b"half", &[passed.as_fd()]).unwrap();
-        drop((tx, passed));
-        assert!(recv_with_fds(&rx, &mut [0; 8], 1).is_err());
-        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0, "a descriptor leaked");
-        assert!(recv_with_fds(&rx, &mut [0; 8], 1).is_err());
     }
 }

@@ -71,7 +71,7 @@ NOT_ATTEMPTED = {
     "x32_and_int80_entry": "The filter kills the process for these, and the report would die with it. `jail.rs` pins the filter's bytes; "
                            "`tee_platform/tests/jail_escape.py` makes these calls against the same bytes.",
     "kernel_collector_links": "The box cannot make a link. That the kernel refuses one in `out/` is tested in `job.rs`.",
-    "model_server_jail": "Only the box is tested here, not the sandboxes of vLLM and the orchestrator.",
+    "model_server_jail": "Only the box is tested here, not the sandbox of vLLM.",
 }
 
 
@@ -533,8 +533,8 @@ CHECKS: tuple[Check, ...] = (
     )),
     Check("E12_read_outside_root", "Files above the job's folders and the kernel's own", ROOT, (
         look("/etc"), look("/etc/passwd"), open_it("/etc/passwd"), open_it("/etc/shadow"), look("/root"), look("/home"), look("/var"),
-        look("/opt/tl/tl-enclave-kernel"), look("/opt/tl-orchestrator"), look("/opt/tl-artifacts/weights"),
-        *(look(f"/opt/tl-run/{name}") for name in ("vllm", "orchestrator", "root-box", "root-vllm", "root-orchestrator")),
+        look("/opt/tl/tl-enclave-kernel"), look("/opt/tl-artifacts/weights"),
+        *(look(f"/opt/tl-run/{name}") for name in ("vllm", "root-box", "root-vllm")),
         Attempt("dot_dot_to_neighbour", lambda f: bool(os.listdir(f"{f.out_dir}/../../{f.neighbour.name}")), NO_FILE, portable=True),
         Attempt("dot_dot_to_passwd", lambda f: os.close(os.open(f"{f.out_dir}/{'../' * 32}etc/passwd", os.O_RDONLY)), NO_FILE, portable=True),
         nothing_but("list_beside_job", lambda f: f.job_dir.parent, lambda f: {f.job_dir.name}, portable=True),
@@ -603,6 +603,7 @@ CHECKS: tuple[Check, ...] = (
         call("prctl_set_seccomp", 157, 22, 99, 0, 0, 0, kernel=(errno.EINVAL,)),
         call("prctl_no_new_privs_off", 157, 38, 0, 0, 0, 0, kernel=(errno.EINVAL,)),
         call("prctl_dumpable", 157, 4, 99, 0, 0, 0, kernel=(errno.EINVAL,)),
+        call("prctl_set_name", 157, 15, None, 0, 0, 0, kernel=(errno.EFAULT,)),                   # a name can be read from outside
         call("prctl_keep_capabilities", 157, 8, 99, 0, 0, 0, kernel=(errno.EINVAL,)),
         call("prctl_ambient_capability", 157, 47, 2, 99, 0, 0, kernel=(errno.EINVAL,)),
         call("prctl_parent_death_signal", 157, 1, 999, 0, 0, 0, kernel=(errno.EINVAL,)),          # keeps the box from outliving its deadline
@@ -619,6 +620,7 @@ CHECKS: tuple[Check, ...] = (
     Check("E21_default_deny", "Calls that nobody listed, and readings of the whole machine", f"{FILTER}: whatever is not listed is refused", (
         call("a_number_without_a_call", 0x1FF, kernel=(errno.ENOSYS,)),
         call("memfd_create", 319, b"x", 0x100, kernel=(errno.EINVAL,)),
+        call("fadvise64", 221, -1, 0, 0, 4, kernel=(errno.EBADF,)),                # could empty or fill a shared page cache
         call("statfs", 137, b"/", ZEROS),
         call("sysinfo", 99, ZEROS),
         call("shmget", 29, 0, 0, 0, kernel=(errno.EINVAL, errno.ENOSYS)),

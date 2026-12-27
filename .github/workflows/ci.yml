@@ -32,7 +32,7 @@ jobs:
       - run: cargo test --locked --workspace
       - name: The C header stands alone
         run: clang -fsyntax-only -std=c11 -Wall -Wextra -Werror -pedantic -x c crates/tl-ffi/include/tl_ffi.h
-      - run: python3 -m unittest stub/test_box_stub.py orchestrator/test_orchestrator.py
+      - run: python3 -m unittest stub/test_box_stub.py
       - name: Adversarial fuzz and property tests
         run: |
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
@@ -70,9 +70,10 @@ jobs:
       - name: Forbidden files
         run: |
           set -euo pipefail
+          # The five certificates are Google's public roots. A test in tls.rs holds their hashes.
           bad='(^|/)(target|\.build|__pycache__|scripts|secrets?)/|(^|/)(\.env[^/]*|\.DS_Store|id_(rsa|ed25519|ecdsa)[^/]*|credentials[^/]*)$'
           bad+='|\.(pem|key|p12|pfx|der|crt|pyc|a|o|so|dylib|tar|gz|zip|db|sqlite3?|jsonl|safetensors|gguf|bin|pt|pth|onnx|npz)$'
-          if git ls-files | grep -vE '^fuzz/(corpus|seeds)/' | grep -Ei "$bad"; then echo '::error::forbidden file'; exit 1; fi
+          if git ls-files | grep -vE '^(fuzz/(corpus|seeds)/|crates/tl-enclave-kernel/src/roots/gtsr[1-4]\.der$)' | grep -Ei "$bad"; then echo '::error::forbidden file'; exit 1; fi
           if git ls-files --stage | grep -E '^(120000|160000)'; then echo '::error::link or submodule'; exit 1; fi
       - name: Keys, tokens and private paths in the text
         run: |

@@ -2,8 +2,8 @@
 //! workload in the box. Then the same parts are given altered evidence, documents and files, and must refuse each.
 //!
 //! `run_hello.py` builds and starts this. The rig around the job is the kernel's own test rig, whose head says what is
-//! real. In short: the cryptography, the checks, the control channel, the parked processes, the proxy and `box_stub.py`
-//! are real. The certificate authority, the launcher and the model server are stand-ins, and the Linux sandbox is off.
+//! real. In short: the cryptography, the checks, TLS, the parked processes, the proxy and `box_stub.py` are real. The
+//! certificate authorities, the cloud, the launcher and the model server are stand-ins, and the Linux sandbox is off.
 
 use std::path::{Path, PathBuf};
 

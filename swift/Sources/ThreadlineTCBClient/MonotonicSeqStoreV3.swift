@@ -25,13 +25,9 @@ public struct TEETenantState: Codable, Equatable, Sendable {
     /// `raiseFloor` was called, if only with the lowest floor there is. Absent in items older than this field.
     fileprivate var hasFloor: Bool?
 
-    /// The tenant is known but has no floor: this item was made by an older app, or was lost and the older
-    /// app's chain took its place. What was revoked is not known here, so call `raiseFloor` before the next job.
-    /// False for a tenant that this store knows nothing of, which cannot be told from a new one.
-    public var isMissingFloor: Bool { !isUnknown && hasFloor != true && floor == TLTrustFloor() }
-
-    /// Nothing was ever stored for this tenant, or all of it was lost.
-    fileprivate var isUnknown: Bool { revision == 0 && chain.lastSeq == 0 }
+    /// Nobody has said what is revoked: the tenant is new, its item was made by an older app, or the item was
+    /// lost. These cannot be told apart here, so whoever made the tenant calls `raiseFloor` before its first job.
+    public var isMissingFloor: Bool { hasFloor != true }
 }
 
 public final class MonotonicSeqStoreV3: Sendable {
@@ -49,7 +45,9 @@ public final class MonotonicSeqStoreV3: Sendable {
     }
 
     /// The state to make the next job from: its floor for `sealGrant`, and the end of its chain. Throws
-    /// `missingFloor` rather than let a job go out under a floor that has forgotten what was revoked.
+    /// `missingFloor` rather than let a job go out under a floor that has forgotten what was revoked, or start the
+    /// chain again at 1 because the item is gone. Ask again after waiting for the broker: another process may
+    /// have learnt of a revocation, or recorded a result, in the meantime.
     public func stateForNextJob(tenantID: String) throws -> TEETenantState {
         let state = try state(for: tenantID)
         guard !state.isMissingFloor else { throw MonotonicSeqV3Error.missingFloor }
@@ -57,31 +55,35 @@ public final class MonotonicSeqStoreV3: Sendable {
     }
 
     /// The floor to collect a parked job under. Throws `missingFloor` rather than let a result pass because nobody
-    /// remembers what was revoked. That includes a tenant that the store knows nothing of: one with a job to
-    /// collect is not new, so either its state was lost or `raiseFloor` was never called.
+    /// remembers what was revoked.
     public func floorForCollect(tenantID: String) throws -> TLTrustFloor {
-        let state = try state(for: tenantID)
-        guard !state.isMissingFloor, !state.isUnknown else { throw MonotonicSeqV3Error.missingFloor }
-        return state.floor
+        try stateForNextJob(tenantID: tenantID).floor
     }
 
     /// Records a result under the tenant it was verified for. Rust decides whether it directly follows the
     /// last one. Repeating the result already recorded changes nothing, so a crash right after recording it
-    /// does no harm.
+    /// does no harm. What was revoked since the result was verified counts here too: then it is
+    /// `TLCoreError.revoked`, and nothing is recorded. If the state was lost since then, what is revoked is not known
+    /// any more, and it is `missingFloor`.
     @discardableResult
     public func advance(result: TLVerifiedResult, job: TLJobTerms) throws -> TEETenantState {
         guard result.job.terms == job else { throw MonotonicSeqV3Error.resultMismatch }
         return try advance(
             tenantID: job.tenantID, seq: job.seq, prevManifestHash: job.prevManifestHash,
-            manifestHash: result.manifestSha256Hex)
+            manifestHash: result.manifestSha256Hex, images: [result.imageDigest, result.job.brokerImageDigest],
+            weights: [result.weightsHash])
     }
 
     @discardableResult
     func advance(
-        tenantID: String, seq: UInt64, prevManifestHash: String?, manifestHash: String
+        tenantID: String, seq: UInt64, prevManifestHash: String?, manifestHash: String, images: [String] = [],
+        weights: [String] = []
     ) throws -> TEETenantState {
         try locked(tenantID) {
             var state = try load(tenantID)
+            // `floorForCollect` looked before the result was opened, and under a lock that it has let go since.
+            guard !state.isMissingFloor else { throw MonotonicSeqV3Error.missingFloor }
+            guard !state.floor.revokes(images: images, weights: weights) else { throw TLCoreError.revoked }
             if state.chain == TLChainState(lastSeq: seq, lastManifestHash: manifestHash) { return state }
             state.chain = try TLCoreBridge.advanceChain(
                 state.chain, seq: seq, prevManifestHash: prevManifestHash, manifestHash: manifestHash)
@@ -158,6 +160,15 @@ public final class MonotonicSeqStoreV3: Sendable {
 }
 
 extension TLTrustFloor {
+    /// Whether any of these is revoked. Each hash counts with or without its `sha256:`, as in Rust.
+    public func revokes(images: [String], weights: [String]) -> Bool {
+        func bare(_ all: some Sequence<String>) -> Set<String> {
+            Set(all.map { $0.hasPrefix("sha256:") ? String($0.dropFirst(7)) : $0 })
+        }
+        return !bare(revokedImageDigests).isDisjoint(with: bare(images))
+            || !bare(revokedWeightsHashes).isDisjoint(with: bare(weights))
+    }
+
     /// This floor with every revocation written as `sha256:<hex>`, the one form Rust takes for images too.
     fileprivate func validated() throws -> Self {
         func digests(_ all: Set<String>) throws -> Set<String> {

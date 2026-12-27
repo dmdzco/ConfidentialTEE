@@ -11,8 +11,8 @@ use libc::{MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RD
 
 use crate::ensure;
 use crate::jail::{
-    build_server_filter, ProfileKind, SandboxProfile, SockFilter, D703_RO_SYSTEM_PATHS,
-    ORCHESTRATOR_EXTRA_REFUSED,
+    build_server_filter, is_gpu_device, limit_cores, ProfileKind, SandboxProfile, SockFilter,
+    D703_RO_SYSTEM_PATHS,
 };
 use crate::spawn::{close_from, CONFIG_FD, ERR_FD, PEER_FD};
 
@@ -68,22 +68,23 @@ pub fn harden_pid1() -> Result<(), &'static str> {
     verify_no_swap()?;
     // Linux ignores `RLIMIT_CORE = 0` when `/proc/sys/kernel/core_pattern` is piped (`|...`),
     // whereas `1` byte is smaller than any ELF core header and stops both file and piped dumps.
-    let one_byte = libc::rlimit {
-        rlim_cur: 1,
-        rlim_max: 1,
-    };
-    // SAFETY: all three calls change limits of the calling process only, and `one_byte` outlives them.
-    let (undumpable, no_core) = unsafe {
+    let no_core = limit_cores(|bytes| {
+        let limit = libc::rlimit {
+            rlim_cur: bytes,
+            rlim_max: bytes,
+        };
+        // SAFETY: changes a limit of the calling process only, and `limit` outlives the call.
+        unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) == 0 }
+    });
+    // SAFETY: both calls change settings of the calling process only.
+    let undumpable = unsafe {
         libc::umask(0o077);
-        (
-            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0),
-            libc::setrlimit(libc::RLIMIT_CORE, &one_byte),
-        )
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0)
     };
     // Best-effort zeroing of the coredump VMA filter alongside `PR_SET_DUMPABLE = 0`.
     let _ = std::fs::write("/proc/self/coredump_filter", "0");
     zero(undumpable, "prctl_dumpable_failed")?;
-    zero(no_core, "rlimit_core_failed")
+    no_core
 }
 
 fn zero_caps_and_verify() -> Result<(), &'static str> {
@@ -362,7 +363,7 @@ fn add_gpu_server_mounts(h: &str) -> Result<(), &'static str> {
     let names = listed
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok());
-    let gpus = names.filter(|name| name.starts_with("nvidia"));
+    let gpus = names.filter(|name| is_gpu_device(name));
     let gpus = gpus.map(|name| format!("/dev/{name}"));
     // As in `server_jail.py`: with the mounts below `/dev/nvidia-caps`, and with the attributes that the
     // container gave each device, which a user namespace may not be allowed to change.
@@ -375,16 +376,27 @@ fn add_gpu_server_mounts(h: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Bounds the threads of the program's user, so that it cannot use up those of the whole VM. Set
+/// before the user namespace is made, which then holds the same limit for whatever is inside it.
+fn limit_threads(most: u64) -> Result<(), &'static str> {
+    let limit = libc::rlimit {
+        rlim_cur: most,
+        rlim_max: most,
+    };
+    // SAFETY: changes a limit of the calling process only, and `limit` outlives the call.
+    let limited = unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) };
+    zero(limited, "rlimit_nproc_failed")
+}
+
 /// Enters the sandbox. `root_holder` is an existing folder that the new root is built on.
 pub fn enter(profile: &SandboxProfile, root_holder: &Path) -> Result<(), &'static str> {
     profile.validate()?;
+    limit_threads(profile.max_threads())?;
     drop_privileges_verified(profile.uid(), profile.gid())?;
-    let mut ns = libc::CLONE_NEWNS | libc::CLONE_NEWIPC;
+    // No program shares PID 1's network: each has one of its own, with nothing but its own loopback.
+    let mut ns = libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWNET;
     if profile.needs_new_pidns() {
         ns |= libc::CLONE_NEWPID;
-    }
-    if profile.kind != ProfileKind::Orchestrator {
-        ns |= libc::CLONE_NEWNET;
     }
     unshare_and_map(ns, profile.uid(), profile.gid())?;
     mount_call(None, "/", libc::MS_REC | libc::MS_PRIVATE)?;
@@ -427,21 +439,15 @@ pub fn enter(profile: &SandboxProfile, root_holder: &Path) -> Result<(), &'stati
     sanitize_fds()?;
     drop_bounding_set_verified()?;
     zero_caps_and_verify()?;
-    match profile.kind {
-        ProfileKind::Orchestrator => refuse_server_calls(ORCHESTRATOR_EXTRA_REFUSED)?,
-        ProfileKind::VllmServer => refuse_server_calls(&[])?,
-        // `box_stub.py` installs its own filter: the interpreter needs more calls to start.
-        ProfileKind::Box => {}
+    // `box_stub.py` installs the box's own filter: the interpreter needs more calls to start.
+    if profile.kind == ProfileKind::VllmServer {
+        install_seccomp(&build_server_filter()?)?;
+        door_check_no_vsock()?;
     }
     if profile.needs_new_pidns() {
         become_first_process()?;
     }
     Ok(())
-}
-
-fn refuse_server_calls(extra: &[u32]) -> Result<(), &'static str> {
-    install_seccomp(&build_server_filter(extra)?)?;
-    door_check_no_vsock()
 }
 
 /// Forks into the new PID namespace, whose first process the child becomes. The outer process waits

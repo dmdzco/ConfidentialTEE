@@ -40,7 +40,7 @@ def file_sha256(path: Path) -> str:
 
 
 def pins(archive: bytes, weights: Path) -> dict:
-    """What `build.rs` and the orchestrator read. The model server is given the folder `base` inside `weights`."""
+    """What `build.rs` reads. The model server is given the folder `base` inside `weights`."""
     names = sorted(path.relative_to(weights).as_posix() for path in weights.rglob("*") if path.is_file())
     if not any(name.startswith("base/") for name in names):
         raise SystemExit(f"{weights} has no files under base/")

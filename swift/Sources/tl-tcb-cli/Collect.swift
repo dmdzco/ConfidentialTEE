@@ -7,9 +7,9 @@ private let sealedChunkBytes = tlChunkBytes + 16
 
 extension CLI {
     /// Puts every file of the result in the folder in one step, or changes nothing there. After a failure or a crash at
-    /// any point the same command can be given again.
+    /// any point the same command can be given again. It makes no keys: the job was parked under the ones there were.
     static func collect(_ options: Options, _ context: Context) throws -> String {
-        let keys = try TestKeys(options.file("--key-dir"))
+        let keys = try TestKeys(loadingFrom: options.file("--key-dir"))
         guard let job = try? JSONDecoder().decode(TLParkedJob.self, from: read(options.file("--park-state"))) else {
             throw CLIError("park_state_invalid")
         }
@@ -27,7 +27,7 @@ extension CLI {
 
         let folder = try options.file("--decrypt-dir").standardizedFileURL
         if exists(folder) {
-            guard try tl_tcb_cli.names(in: privateFolder(folder)).isEmpty else { throw CLIError("file_exists") }
+            guard try isEmpty(privateFolder(folder)) else { throw CLIError("file_exists") }
         }
         let staging = try StagingFolder(for: folder)
         // Names are ids that Rust checked, so none leads out of the folder or is hidden.
@@ -36,6 +36,7 @@ extension CLI {
             let source = outputs.appendingPathComponent("members").appendingPathComponent(name)
             try open(result, name, from: source, to: newFile(staging.url.appendingPathComponent(name)))
         }
+        // This looks at the revocations once more, since one may have come in while the files were opened.
         // Accepting the same result again changes nothing, so a run that ends between these two lines can be repeated.
         try keys.state.advance(result: result, job: job.terms)
         try staging.publish()
@@ -56,7 +57,9 @@ extension CLI {
         let opener = try TLOpener(result, member: name)
         defer { opener.close() }
         while case let chunk = try next(sealedChunkBytes, of: source), !chunk.isEmpty {
-            try target.write(contentsOf: opener.openChunk(chunk))
+            var part = try opener.openChunk(chunk)
+            defer { part.zeroize() }
+            try target.write(contentsOf: part)
         }
         try opener.finish()
         try target.synchronize()

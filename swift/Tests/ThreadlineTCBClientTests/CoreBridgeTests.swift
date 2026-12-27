@@ -174,6 +174,86 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         _ = try job.seal(nonce: nonce, evidence: evidence)  // the same nonce still works
     }
 
+    /// FFI-05: Rust gets only the hash of this manifest here, so one that no worker can use was sealed and paid for.
+    @Test func aManifestThatTheWorkerWouldRefuseIsRefusedBeforeAnythingIsSealed() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        let evidence = try job.broker.evidence(for: nonce)
+        let key = job.bundle.memberKey
+        let good = job.bundle.meta
+        func seal(_ entries: [(String, TLMemberMeta)]) throws {
+            let count = withUnsafeBytes(of: UInt32(entries.count).bigEndian) { Data($0) }
+            let manifest = entries.reduce(Data([4]) + count) {
+                $0 + W.join([
+                    .text($1.0), .text($1.1.ciphertextSha256), .text($1.1.keySha256), .int(Int64(bitPattern: $1.1.chunkCount)),
+                    .int(Int64(bitPattern: $1.1.totalCiphertextBytes)),
+                ])
+            }
+            var terms = job.terms
+            terms.inputManifestSha256 = hex(sha256(manifest))
+            // The keys always fit, so it is the manifest that is refused.
+            let keys = Dictionary(entries.map { ($0.0, key) }, uniquingKeysWith: { first, _ in first })
+            _ = try job.seal(nonce: nonce, evidence: evidence, terms: terms, manifest: manifest, bundleKeys: keys)
+        }
+        func refuse(_ what: String, _ entries: [(String, TLMemberMeta)]) {
+            #expect(throws: TLCoreError.invalidArgument, "\(what)") { try seal(entries) }
+        }
+        func meta(chunks: UInt64, bytes: UInt64, sha256: String? = nil) -> TLMemberMeta {
+            TLMemberMeta(
+                ciphertextSha256: sha256 ?? good.ciphertextSha256, keySha256: good.keySha256, chunkCount: chunks, totalCiphertextBytes: bytes)
+        }
+        let many = (0...128).map { (String(format: "b%03d", $0), good) }
+        refuse("no bundle", [])
+        refuse("129 bundles", many)
+        refuse("not in order", [("b", good), ("a", good)])
+        refuse("in the order of a dictionary that ignores case", [("a", good), ("B", good)])
+        refuse("one bundle twice", [("a", good), ("a", good)])
+        for name in ["", ".", "..", ".a", "../a", "a/b", "a b", "a\n", "a\0", "é", String(repeating: "a", count: 129)] {
+            refuse("the name \(name.debugDescription)", [(name, good)])
+        }
+        refuse("no chunk", [("a", meta(chunks: 0, bytes: 16))])
+        refuse("less than one tag", [("a", meta(chunks: 1, bytes: 15))])
+        refuse("less than two tags", [("a", meta(chunks: 2, bytes: 31))])
+        refuse("tags beyond any number", [("a", meta(chunks: 1 << 60, bytes: .max))])
+        refuse("more chunks than any number", [("a", meta(chunks: .max, bytes: .max))])
+        for hash in ["", String(repeating: "AA", count: 32), String(repeating: "a", count: 63)] {
+            refuse("the hash \(hash)", [("a", meta(chunks: 1, bytes: 16, sha256: hash))])
+        }
+
+        // None of that spent the nonce. What is just within the bounds passes, as it does in Rust.
+        let edge = [("-", meta(chunks: 2, bytes: 32)), ("A.b_c-9", good), (String(repeating: "z", count: 128), meta(chunks: 1, bytes: 16))]
+        let written = try TLSealedBundle.inputManifest(Dictionary(uniqueKeysWithValues: edge)).manifest
+        #expect(written.prefix(5) == Data([4, 0, 0, 0, 3]))
+        try seal(edge)
+        let next = try TLCoreBridge.beginNonce(now: now)
+        let keys = Dictionary(uniqueKeysWithValues: many.dropLast().map { ($0.0, key) })
+        let (manifest, hash) = try TLSealedBundle.inputManifest(Dictionary(uniqueKeysWithValues: Array(many.dropLast())))
+        var terms = job.terms
+        terms.inputManifestSha256 = hash
+        _ = try job.seal(nonce: next, evidence: job.broker.evidence(for: next), terms: terms, manifest: manifest, bundleKeys: keys)
+    }
+
+    /// FFI-03: a broker that was away for 256 tries locked this Mac out of new jobs for a quarter of an hour.
+    @Test func aNonceThatIsGivenBackTakesNoPlace() throws {
+        for _ in 0..<300 { try TLCoreBridge.dropNonce(TLCoreBridge.beginNonce(now: now)) }
+        let job = try TestJob()
+        let (dropped, kept) = (try TLCoreBridge.beginNonce(now: now), try TLCoreBridge.beginNonce(now: now))
+        let (first, second) = (try job.broker.evidence(for: dropped), try job.broker.evidence(for: kept))
+        for _ in 0..<2 { try TLCoreBridge.dropNonce(dropped) }  // again is harmless
+        #expect(throws: TLCoreError.nonce) { try job.seal(nonce: dropped, evidence: first) }
+        _ = try job.seal(nonce: kept, evidence: second)
+        try TLCoreBridge.dropNonce(kept)  // and so is one that is spent
+    }
+
+    /// FFI-02: the clock of this Mac is set back a little between park and collection.
+    @Test func aResultCanBeCollectedAfterTheClockWentBackALittle() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let (documents, _) = try job.run(grant, output: [Data("x".utf8)])
+        for back in [1, 60] as [Int64] { _ = try job.collect(documents, grant.job, at: now - back) }
+        #expect(throws: TLCoreError.attestation) { try job.collect(documents, grant.job, at: now - 61) }
+    }
+
     @Test func aGrantThatRustRefusesLeavesTheNonce() throws {
         let job = try TestJob()
         let nonce = try TLCoreBridge.beginNonce(now: now)

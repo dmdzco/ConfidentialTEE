@@ -561,6 +561,11 @@ fn spend(id: u64) -> i32 {
     .rc
 }
 
+fn drop_nonce(id: u64) {
+    let answer = op(TL_OP_NONCE_DROP, &Message::new().with(&id).0, Shape::Sound);
+    assert_eq!((answer.rc, answer.written), (TL_OK, 0));
+}
+
 fn begin(now: i64) -> Result<(u64, [u8; 32]), i32> {
     let answer = op(
         TL_OP_NONCE_BEGIN,
@@ -671,6 +676,11 @@ impl Run {
                     // Under a right clock it is no nonce at all. It stays until the table is full.
                     assert_eq!(spend(id), TL_ERR_NONCE);
                 }
+            }
+            TL_OP_NONCE_DROP => {
+                // Another thread may get this very id next, so whether it is gone is checked elsewhere.
+                assert!(out.is_empty());
+                assert!(is_valid(&S::Num, read), "dropped no nonce");
             }
             TL_OP_VERIFY_TRUST => {
                 type Release = ((u64, String), u64);
@@ -952,7 +962,7 @@ pub fn run(input: &[u8]) -> &'static str {
         match what % 8 {
             RAW => {
                 let code = match p[0] {
-                    n @ 0..=200 => u32::from(n % 12),
+                    n @ 0..=200 => u32::from(n % 13),
                     n => u32::from_be_bytes([n, p[1], p[2], p[3]]),
                 };
                 let shape = match p[1] {
@@ -1035,6 +1045,14 @@ fn some_request(rng: &mut Rng, code: u32) -> Vec<u8> {
             };
             Message::new().with(&now).0
         }
+        // Ids count up from one, so a small one may be a nonce of this or another thread.
+        TL_OP_NONCE_DROP => {
+            let id = match rng.one_in(4) {
+                true => rng.number(),
+                false => rng.below(10_000) as u64,
+            };
+            Message::new().with(&id).0
+        }
         TL_OP_VERIFY_TRUST => r.trust.clone(),
         TL_OP_SEAL_GRANT => seal_request(rng.number(), [0; 32], &[]),
         TL_OP_VERIFY_RESULT => r.collect.clone(),
@@ -1107,18 +1125,19 @@ fn step(rng: &mut Rng, out: &mut Vec<u8>) {
     match what {
         RAW => {
             // The ones that check many signatures cost a hundred times more than the others.
-            let code = match rng.below(66) {
+            let code = match rng.below(67) {
                 0 => TL_OP_VERIFY_TRUST,
                 1 => TL_OP_SEAL_GRANT,
                 2..=4 => TL_OP_VERIFY_RESULT,
                 5 => 0,
-                6 => 11,
+                6 => 12,
                 7..=16 => TL_OP_NONCE_BEGIN,
                 17..=26 => TL_OP_ADVANCE_CHAIN,
                 27..=33 => TL_OP_INPUT_MANIFEST,
                 34..=50 => TL_OP_SEALER_NEW,
                 51..=53 => TL_OP_SIGN_CANCEL,
                 54..=56 => TL_OP_VERIFY_ACK,
+                57 => TL_OP_NONCE_DROP,
                 _ => TL_OP_OPENER_NEW,
             };
             data = some_request(rng, code);
@@ -1263,6 +1282,23 @@ pub fn nonces_from_the_far_future() -> bool {
     assert_eq!(made, MAX_NONCES, "a place was lost");
     expire_nonces();
     blocked
+}
+
+/// Attempts whose broker never answers, each of which drops its nonce, more of them than the table has
+/// places. None may be refused, and afterwards every place is free. The caller holds [`alone`].
+pub fn dropped_nonces_take_no_place(attempts: usize) {
+    expire_nonces();
+    assert!(attempts > MAX_NONCES);
+    for attempt in 0..attempts {
+        let (id, _) = begin(NOW).unwrap_or_else(|rc| panic!("attempt {attempt}: {}", name(rc)));
+        drop_nonce(id);
+        drop_nonce(id);
+        if attempt == 0 {
+            assert_eq!(spend(id), TL_ERR_NONCE, "a dropped nonce served");
+        }
+    }
+    assert_eq!(fill_with_nonces(), MAX_NONCES, "a place was lost");
+    expire_nonces();
 }
 
 /// Many threads on one stream, which the header forbids. It must stay harmless: each call works on

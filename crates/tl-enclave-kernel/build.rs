@@ -1,6 +1,8 @@
-//! Compiles the pins of the closed code, the runtime manifest and the weights into the kernel.
-//! `TL_CLOSED_PINS_JSON` names a `closed-pins.json`. Without it there are no pins, and a kernel
-//! without pins refuses to start. A file that is there but wrong stops the build.
+//! Compiles the pins of the closed code, the runtime manifest and the weights into the kernel, and
+//! the runtime manifest itself. `TL_CLOSED_PINS_JSON` names a `closed-pins.json`. Without it there
+//! are no pins, and a kernel without pins refuses to start. `SOURCE_DATE_EPOCH` says from when the
+//! source is, and no clock may be behind it. A kernel without it refuses to start as well. Either of
+//! them, if it is there but wrong, stops the build.
 
 use std::{env, fs, path::Path};
 
@@ -36,10 +38,21 @@ fn pin(file: &mut Obj, path: String) -> CoreResult<Pin> {
     Ok((path, file.take("size")?, hex_decode_fixed(&sha, true)?))
 }
 
+/// What `SOURCE_DATE_EPOCH` says: 0 if nothing, `None` if it is not a positive number of seconds.
+pub fn min_unix_time(given: Option<&str>) -> Option<i64> {
+    let Some(given) = given.filter(|text| !text.is_empty()) else {
+        return Some(0);
+    };
+    let digits = given.bytes().all(|b| b.is_ascii_digit());
+    given.parse().ok().filter(|time| digits && *time > 0)
+}
+
 pub fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=TL_CLOSED_PINS_JSON");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     let mut source = String::from("&[");
+    let mut manifest = Vec::new();
     if let Some(file) = env::var_os("TL_CLOSED_PINS_JSON") {
         println!("cargo:rerun-if-changed={}", Path::new(&file).display());
         let raw = fs::read(&file).expect("TL_CLOSED_PINS_JSON cannot be read");
@@ -55,7 +68,14 @@ pub fn main() {
         }
         let computed = format!("sha256:{}", sha256_hex(listing.as_bytes()));
         assert_eq!(computed, published, "weights_hash is not that of the files");
+        manifest = raw;
     }
     let out = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
     fs::write(Path::new(&out).join("pins.rs"), source + "]").expect("OUT_DIR is writable");
+    fs::write(Path::new(&out).join("manifest.bin"), manifest).expect("OUT_DIR is writable");
+    let epoch = env::var_os("SOURCE_DATE_EPOCH").unwrap_or_default();
+    let floor = min_unix_time(epoch.to_str().or(Some("not text")));
+    let floor = floor.expect("SOURCE_DATE_EPOCH is not a positive number of seconds");
+    let floor = format!("pub const COMPILED_MIN_UNIX_TIME: i64 = {floor};\n");
+    fs::write(Path::new(&out).join("build_time.rs"), floor).expect("OUT_DIR is writable");
 }

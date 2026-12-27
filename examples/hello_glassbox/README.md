@@ -28,9 +28,9 @@ You need Rust and Python 3.11 or newer. The first run compiles. There is no GPU,
 
 | Real | Stand-in |
 | --- | --- |
-| `tl-ffi` through its C ABI, `tl-key-broker`'s routes and state, `tl-enclave-kernel`'s job, control channel, process starts, proxy and model link | The certificate authority, Rekor log and launcher: the test authority of `crates/tl-tee-core/tests/testkit`, with real signatures and fixed dates |
+| `tl-ffi` through its C ABI, `tl-key-broker`'s routes and state, `tl-enclave-kernel` from finding its job to its last report: downloads, TLS, job, process starts, proxy and model link | The certificate authorities, Rekor log and launcher: the test authority of `crates/tl-tee-core/tests/testkit`, with real signatures and fixed dates |
 | `box_stub.py`: archive check, unpacking, import, results | `model_server.py` instead of vLLM and a model |
-| Every signature, key exchange and authenticated chunk | A direct call instead of the broker's TCP port |
+| Every signature, key exchange and authenticated chunk | The cloud: a metadata server and a bucket on this computer, which also pass requests on to the broker's routes |
 
 **Not covered:** the Linux sandbox. Users, namespaces, mounts and the system-call filter are off, because they need root on
 Linux, so here the workload is an ordinary process of yours. The two programs' own `main.rs` are not started either.

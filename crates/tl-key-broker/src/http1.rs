@@ -210,7 +210,7 @@ pub fn read_head<R: Read>(
 }
 
 /// One HTTP/1.0 request over a Unix socket; returns the body of a 200 answer. `timeout` bounds the
-/// whole exchange. Only vLLM is ever given a key, so with a `bearer` the peer must be vLLM.
+/// whole exchange, from connecting to the last byte of the answer. Only vLLM is ever given a key, so with a `bearer` the peer must be vLLM.
 pub fn uds_roundtrip(
     uds: &Path,
     method: &str,
@@ -219,6 +219,7 @@ pub fn uds_roundtrip(
     body: &[u8],
     timeout: Duration,
 ) -> Result<String, &'static str> {
+    let deadline = Instant::now() + timeout;
     let auth = bearer.map(|t| format!("Authorization: Bearer {t}\r\n"));
     let request = format!(
         "{method} {path} HTTP/1.0\r\nHost: localhost\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -226,12 +227,12 @@ pub fn uds_roundtrip(
         body.len()
     );
     let mut stream = match bearer {
-        Some(_) => uds_peer::connect(uds, uds_peer::vllm_peer())?,
-        None => UnixStream::connect(uds).map_err(|_| "uds_connect")?,
+        Some(_) => uds_peer::connect_by(uds, uds_peer::vllm_peer(), deadline)?,
+        None => uds_peer::open_by(uds, deadline).map_err(|_| "uds_connect")?,
     };
     let mut stream = DeadlineStream {
         inner: &mut stream,
-        deadline: Instant::now() + timeout,
+        deadline,
         set_timeout: |s: &mut UnixStream, left| {
             s.set_write_timeout(Some(left))?;
             s.set_read_timeout(Some(left))
@@ -473,6 +474,41 @@ mod tests {
         assert_eq!(asked, Err("uds_not_a_socket"));
         let nobody = listener.accept().unwrap_err();
         assert_eq!(nobody.kind(), ErrorKind::WouldBlock);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// H3: only the exchange had a deadline, not the connection. On Linux a launcher that accepts nobody
+    /// then held up the start, or the one thread that refreshes the token, for good.
+    #[test]
+    fn a_launcher_that_accepts_nobody_or_says_nothing_is_given_up_at_the_deadline() {
+        let dir = std::env::temp_dir().join(format!("tl-http1-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("teeserver.sock");
+        let nonces = ["n1".to_string()];
+        let limit = Duration::from_millis(300);
+        let fetch = || {
+            let start = Instant::now();
+            let failed = fetch_launcher_pki_token(&sock, "aud", &nonces, limit).unwrap_err();
+            assert!(start.elapsed() < Duration::from_secs(5), "{failed}");
+            failed
+        };
+        assert_eq!(fetch(), "uds_connect", "nothing is there");
+
+        // The connection waits in the queue, where it can be written to, but no answer ever comes.
+        let listener = UnixListener::bind(&sock).unwrap();
+        assert_eq!(fetch(), "uds_read");
+
+        let queued = uds_peer::fill_queue(&listener, &sock);
+        assert_eq!(fetch(), "uds_connect", "the queue is full");
+        let start = Instant::now();
+        let asked = uds_roundtrip(&sock, "GET", "/health", Some("key"), &[], limit);
+        assert_eq!(asked, Err("uds_connect"));
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // A listener that is gone leaves its file behind.
+        drop((queued, listener));
+        assert_eq!(fetch(), "uds_connect");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

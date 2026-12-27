@@ -193,6 +193,14 @@ public struct TLCoreBridge: Sendable {
         }
     }
 
+    /// Gives back a nonce that no `sealGrant` will use, because the broker did not answer or the job is off. Rust
+    /// keeps 256 at most, each for 15 minutes, and then every new job is `.capacity`. One that is spent or
+    /// gone already is no error.
+    public static func dropNonce(_ nonce: TLNonce) throws {
+        let answer = try send(TL_OP_NONCE_DROP) { $0.int(nonce.id) }
+        guard answer.count == 0 else { throw TLCoreError.malformedAnswer }
+    }
+
     public func verifyTrustBundle(floor: TLTrustFloor, now: Int64) throws -> TLVerifiedTrust {
         try call(TL_OP_VERIFY_TRUST) {
             $0.time(now)
@@ -267,12 +275,19 @@ public struct TLCoreBridge: Sendable {
         }
         guard sha256(manifest) == terms.inputManifestSha256 else { return false }
         let named = try? read(SecretBytes(copying: manifest), manifest.count) { reader in
-            var named: [(name: String, key: String)] = []
-            for _ in 0..<(try reader.count()) { named.append((try reader.text(), try reader.meta().keySha256)) }
+            var (named, last) = ([String: String](), "")
+            let count = try reader.count()
+            guard (1...maxBundles).contains(count) else { throw TLCoreError.malformedAnswer }
+            for _ in 0..<count {
+                let (name, meta) = (try reader.text(), try reader.meta())
+                // No id is empty, so the first one ascends too.
+                let ascends = last.utf8.lexicographicallyPrecedes(name.utf8)
+                guard ascends, isID(name), meta.isPossible else { throw TLCoreError.malformedAnswer }
+                (named[name], last) = (meta.keySha256, name)
+            }
             return named
         }
-        guard let named, named.count == bundleKeys.count else { return false }
-        return Dictionary(named, uniquingKeysWith: { first, _ in first }) == bundleKeys.mapValues(sha256)
+        return named == bundleKeys.mapValues(sha256)
     }
 
     /// The tenant's signature that cancels this one grant at the broker that holds it. It does nothing to a
@@ -585,8 +600,27 @@ func isLowercaseHex64(_ text: String) -> Bool {
         && text.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
 }
 
+/// An id as `validate_id` in Rust takes it. It is a file name too, so it leads nowhere else and hides nothing.
+private func isID(_ text: String) -> Bool {
+    (1...128).contains(text.utf8.count) && text.utf8.first != UInt8(ascii: ".")
+        && text.utf8.allSatisfy {
+            (0x30...0x39).contains($0) || (0x41...0x5a).contains($0) || (0x61...0x7a).contains($0) || "-_.".utf8.contains($0)
+        }
+}
+
+extension TLMemberMeta {
+    /// There is a chunk, and room for the tag of each.
+    fileprivate var isPossible: Bool {
+        let (tags, overflow) = chunkCount.multipliedReportingOverflow(by: UInt64(tagBytes))
+        return chunkCount > 0 && !overflow && totalCiphertextBytes >= tags
+            && isLowercaseHex64(ciphertextSha256) && isLowercaseHex64(keySha256)
+    }
+}
+
 private let wireVersion: UInt8 = 4
 private let keyBytes = 32
+/// As many as Rust takes, in a grant and in a manifest.
+private let maxBundles = 128
 
 /// Writes one request. It can hold keys, so it lives in memory that is wiped, also when it grows.
 struct RequestWriter {
@@ -748,16 +782,22 @@ private func read<T>(
     return value
 }
 
-private func call<T>(
-    _ operation: UInt32, _ write: (inout RequestWriter) throws -> Void,
-    reading body: (inout AnswerReader) throws -> T
-) throws -> T {
+private func send(
+    _ operation: UInt32, _ write: (inout RequestWriter) throws -> Void
+) throws -> CoreAnswer {
     var request = RequestWriter()
     try write(&request)
-    let answer = try answer { out, capacity, written in
+    return try answer { out, capacity, written in
         request.buffer.withUnsafeBytes {
             tl_call(operation, $0.bindMemory(to: UInt8.self).baseAddress, request.count, out, capacity, written)
         }
     }
+}
+
+private func call<T>(
+    _ operation: UInt32, _ write: (inout RequestWriter) throws -> Void,
+    reading body: (inout AnswerReader) throws -> T
+) throws -> T {
+    let answer = try send(operation, write)
     return try read(answer.buffer, answer.count, body)
 }

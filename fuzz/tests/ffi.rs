@@ -46,6 +46,12 @@ fn nonces_from_the_far_future_never_block_a_right_clock() {
 }
 
 #[test]
+fn attempts_without_a_broker_never_fill_the_table() {
+    let _alone = ffi::alone();
+    ffi::dropped_nonces_take_no_place(5000);
+}
+
+#[test]
 fn whole_jobs_pass_and_a_nonce_serves_once() {
     let _alone = ffi::alone();
     ffi::whole_jobs(200);

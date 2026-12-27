@@ -20,4 +20,6 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # The test authority in crates/tl-tee-core/tests/testkit signs with these.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 ring = "0.17"
+# The stand-in for the cloud in the kernel's test rig speaks TLS with this.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }

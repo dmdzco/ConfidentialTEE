@@ -49,7 +49,8 @@ extern "C" {
  */
 
 /* int now -> int nonce_id, 32 nonce. Good for one grant, within 15 minutes. At most 256 are kept at a
- * time, or TL_ERR_CAPACITY; when they are that many, those made by a clock far ahead of now go. */
+ * time, or TL_ERR_CAPACITY; when they are that many, those made by a clock far ahead of now go. If no
+ * grant will follow, because the broker did not answer, give it back with TL_OP_NONCE_DROP. */
 #define TL_OP_NONCE_BEGIN 1u
 /* int now, trust -> int policy_version, text policy_sha256, int policy_rekor_index, and the same
  * three for the broker release. */
@@ -82,6 +83,7 @@ extern "C" {
  * 32 client_export_secret
  *   -> list of five texts: manifest_sha256, image_digest, weights_hash, runtime_manifest_hash,
  *      instance_id; map of members: meta, 32 key.
+ * collect_time may be up to 60 seconds before park_time, for a clock that was set back in between.
  * Trust is checked as of park_time, revocations as of today. The policy in trust must be the very one that
  * the grant was sealed under: any other is TL_ERR_TRUST, however well signed and new. TL_ERR_REVOKED means that the worker's
  * image or weights, or the image of the broker that held the keys, is revoked. It is only ever about
@@ -114,6 +116,9 @@ extern "C" {
  *         broker_boot_id, grant_id, job_id, grant_digest, then for /park not_after, and for /cancel
  *         instances_served and max_instances. Numbers are decimal. */
 #define TL_OP_VERIFY_ACK 10u
+/* int nonce_id -> nothing: an answer of no bytes at all, not even a version. Forgets a nonce, which then
+ * serves no grant. One that is unknown, spent or already dropped is TL_OK too. */
+#define TL_OP_NONCE_DROP 11u
 
 int32_t tl_call(
     uint32_t op,

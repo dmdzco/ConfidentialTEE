@@ -14,7 +14,7 @@ Rewards are paid per distinct root cause (first valid report wins). When we clos
 
 ## In scope
 
-The 7,750 lines of trusted code, at the latest commit of the default branch:
+The 10,097 lines of trusted code, at the latest commit of the default branch:
 
 - `crates/tl-tee-core`, `crates/tl-key-broker`, `crates/tl-enclave-kernel`, `crates/tl-ffi`
 - `stub/box_stub.py`
@@ -24,7 +24,7 @@ The 7,750 lines of trusted code, at the latest commit of the default branch:
 ## Out of scope
 
 - `examples/`, tests, test keys, documents and `swift/Sources/tl-tcb-cli`
-- Denial of service by or against `orchestrator/`, and anything that only makes a job fail. The operator can always do that
+- Denial of service, and anything that only makes a job fail. The operator can always do that
 - Flaws in Intel, NVIDIA or Google hardware, firmware or services, in vLLM, or in a dependency, unless this code uses it
   wrongly
 - Physical access, side channels, and attacks that need a pinned root key or the client's own unlocked machine

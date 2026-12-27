@@ -2,18 +2,25 @@
 //! opened outside the lock. What must be one step runs inside it: `release` checks that a VM and a
 //! grant are still unused, signs the receipt and the envelope, seals the envelope and marks both
 //! used, all under the lock, so no failure can use one up without an answer. Challenges,
-//! acknowledgements and cancels are signed or checked under it too. All times are Unix seconds and never go backwards: the state keeps the latest time it
-//! was given, and every check uses that one.
+//! acknowledgements and cancels are signed or checked under it too.
+//!
+//! All times are Unix seconds and never go backwards: the state keeps the latest time it was given, and
+//! every check uses that one. The host sets the wall clock of its VMs, so a server does not pass it on
+//! as it is. The broker's clock starts at the time that Google signed in this broker's first token and
+//! goes on with the monotonic clock. Only a later token moves it forward. From then on the
+//! host's clock is only compared with it, by [`BrokerState::trusted_now`].
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::Ed25519KeyPair;
 use tl_tee_core::attest::{
-    verify_cs_pki_jwt, AttestationExpectation, AttestationRole, BrokerEvidence, TimeCheck,
-    BROKER_TOKEN_MAX_AGE_SECS,
+    verify_cs_pki_jwt, verify_token, AttestationExpectation, AttestationRole, BrokerEvidence,
+    TimeCheck, BROKER_TOKEN_MAX_AGE_SECS, MAX_CLOCK_SKEW_SECS,
 };
 use tl_tee_core::crypto::{
     ed25519_generate, ed25519_sign, ed25519_verify, hpke_seal, random_bytes, sha256, sha256_hex,
@@ -23,16 +30,17 @@ use tl_tee_core::trust::{RootsV1, VerifiedWorkerPolicy};
 use tl_tee_core::wire::{
     broker_boot_eat_nonces, cancel_signing_input, encode_aad, encode_message, lists_weights,
     signing_input, BrokerChallengeV4, Codec, Document, Fields, ParkGrantV4, ParkRequest, Release,
-    ReleaseEnvelopeV4, ReleaseReceiptV4, ReleaseRequest, CANCEL_ACK_V4, GRANT_TTL_SECS,
-    HPKE_INFO_PARK_V4, HPKE_INFO_RELEASE_V4, PARK_ACK_V4,
+    ReleaseEnvelopeV4, ReleaseReceiptV4, ReleaseRequest, BROKER_AUDIENCE_V4, CANCEL_ACK_V4,
+    GRANT_TTL_SECS, HPKE_INFO_PARK_V4, HPKE_INFO_RELEASE_V4, PARK_ACK_V4,
 };
 use tl_tee_core::{hex_encode, CoreError, CoreResult};
+use zeroize::Zeroizing;
 
 use crate::http1::{check, refuse, Refusal};
 
 /// How often the boot token is replaced. Verifiers refuse one older than
-/// [`BROKER_TOKEN_MAX_AGE_SECS`], so half of that is left for retries, and `/health` turns bad
-/// while clients can still use the old token.
+/// [`BROKER_TOKEN_MAX_AGE_SECS`], and so does this broker, so half of that is left for retries, and
+/// `/health` turns bad while clients can still use the old token.
 pub const BOOT_JWT_REFRESH_SECS: i64 = 900;
 const BOOT_JWT_HEALTH_TTL_SECS: i64 = 1500;
 const _: () = assert!(
@@ -40,9 +48,13 @@ const _: () = assert!(
         && BOOT_JWT_HEALTH_TTL_SECS < BROKER_TOKEN_MAX_AGE_SECS
 );
 const WORKER_TOKEN_MAX_AGE_SECS: i64 = 900;
+/// How far the host's clock may be from the broker's own before nothing is served.
+const MAX_CLOCK_JUMP_SECS: u64 = 120;
 
 const MAX_GRANT_TTL_SECS: i64 = GRANT_TTL_SECS.end().cast_signed();
 const CHALLENGE_TTL_SECS: i64 = 300;
+/// How long a release is repeated to the worker that got it, counted from the release.
+const RELEASE_CACHE_TTL_SECS: i64 = 300;
 const PARK_ACK_TTL_SECS: i64 = 3600;
 const MAX_GRANTS: usize = 2048;
 const MAX_CACHED_REPLIES: usize = 8192;
@@ -55,7 +67,8 @@ pub struct BrokerConfig {
     /// Live and retired jobs together.
     pub max_jobs: usize,
     /// VMs that got keys since this boot. None is ever forgotten: once the list is full, no other VM
-    /// gets keys until the broker starts again, with a new identity and no grants.
+    /// gets keys until the broker starts again, with a new identity and no grants. `/health` says how
+    /// full it is. An id is at most 20 digits, so a full list takes well under 100 MB.
     pub max_burned_instances: usize,
     pub max_release_cache_bytes: usize,
 }
@@ -66,7 +79,7 @@ impl Default for BrokerConfig {
             max_challenges: 16_384,
             max_grants_per_tenant: 8,
             max_jobs: 65_536,
-            max_burned_instances: 65_536,
+            max_burned_instances: 1 << 20,
             max_release_cache_bytes: 64 * 1024 * 1024,
         }
     }
@@ -97,7 +110,9 @@ impl Fields for CancelRequest {
 }
 
 struct Challenge {
-    key: HpkeKey,
+    /// The X25519 key. It has its own place on the heap, where it is made and wiped: a table that grows
+    /// moves its entries and frees the old ones as they are.
+    key: Box<Zeroizing<[u8; 32]>>,
     /// Hash of the whole signed challenge; a worker's token binds to it.
     nonce: [u8; 32],
     expires: i64,
@@ -149,17 +164,41 @@ struct ParkAck {
 
 struct CachedRelease {
     reply: Vec<u8>,
+    /// The challenge it answered. A retry is still checked against it once the challenge itself is gone.
+    challenge_id: String,
+    broker_nonce: [u8; 32],
     expires: i64,
 }
 
 /// Job, VM instance and the worker's X25519 key.
 type ReleaseKey = (String, String, [u8; 32]);
 
+/// A wall clock that was set once and goes on with the monotonic clock.
+struct Clock {
+    wall: i64,
+    since: Instant,
+}
+
+impl Clock {
+    fn starting(wall: i64) -> Self {
+        let since = Instant::now();
+        Self { wall, since }
+    }
+
+    fn now(&self) -> i64 {
+        let passed = self.since.elapsed().as_secs().cast_signed();
+        self.wall.saturating_add(passed)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     now: i64,
+    /// Starts for good with the first boot token. Before that it is only what the host said.
+    clock: Option<Clock>,
     boot_jwt: String,
-    boot_jwt_at: i64,
+    /// When Google signed the boot token, as it says itself.
+    boot_iat: i64,
     challenges: HashMap<String, Challenge>,
     grants: HashMap<String, ParkedGrant>,
     retired: HashMap<String, Retired>,
@@ -211,19 +250,63 @@ impl BrokerState {
         broker_boot_eat_nonces(&self.boot_id, &self.sign_pub, self.policy_sha256())
     }
 
-    pub fn refresh_boot_token(&self, jwt: String, now: i64) {
-        let mut g = self.lock(now);
-        g.boot_jwt = jwt;
-        g.boot_jwt_at = g.now;
+    /// Takes a new boot token if Google signed it for this very boot, and returns whether it did. The
+    /// time it was signed is one that the host cannot choose, so from then on it is no earlier here. A
+    /// token that is broken, too old to serve, or older than the one in use changes nothing.
+    ///
+    /// The first token sets the broker's clock, whatever the host said before. It names this boot's own
+    /// nonces, so it was signed moments ago. A clock started from a fast host would stay fast: clients
+    /// would refuse its challenges, and once the host was right again every request would be refused.
+    pub fn refresh_boot_token(&self, jwt: String, now: i64) -> bool {
+        let verify = |nonces: [String; 2]| {
+            verify_token(&jwt, &self.roots.cs_anchors, BROKER_AUDIENCE_V4, &nonces)
+        };
+        let Ok(iat) = self.boot_nonces().and_then(verify) else {
+            return false;
+        };
+        let mut g = self.held();
+        let fresh = now.max(g.now).saturating_sub(iat) <= BROKER_TOKEN_MAX_AGE_SECS;
+        if !fresh || iat < g.boot_iat {
+            return false;
+        }
+        let first = g.boot_jwt.is_empty();
+        (g.boot_jwt, g.boot_iat) = (jwt, iat);
+        g.now = g.now.max(iat);
+        if first || g.clock.as_ref().is_none_or(|c| c.now() < iat) {
+            g.clock = Some(Clock::starting(iat));
+        }
+        true
+    }
+
+    /// The time at which to serve a request, given what the host's clock says now. It is the broker's
+    /// own, which `main` has started from a boot token before it serves anyone. A host whose clock is
+    /// behind Google's, is too far from the broker's or has jumped gets no answer until it is right
+    /// again. That changes nothing here: a grant must not expire because the host claims that days have
+    /// passed.
+    pub fn trusted_now(&self, host: i64) -> Result<i64, Refusal> {
+        let mut g = self.held();
+        let earliest = g.boot_iat;
+        let behind = host < earliest.saturating_sub(MAX_CLOCK_SKEW_SECS);
+        check(!behind, 503, "clock_behind_attestation")?;
+        // Without a token there is only the host to ask. The first token replaces what it said.
+        let now = g.clock.get_or_insert_with(|| Clock::starting(host)).now();
+        let close = host.abs_diff(now) <= MAX_CLOCK_JUMP_SECS;
+        check(close, 503, "clock_jumped").map(|()| now)
+    }
+
+    /// The broker's own time, for its own chores. It does not ask the host.
+    pub fn own_now(&self) -> i64 {
+        let g = self.held();
+        g.clock.as_ref().map_or(g.now, Clock::now)
     }
 
     /// Answers `/health` in JSON, for probes. Anyone may ask, so this never sweeps the tables.
     pub fn health(&self, now: i64) -> Vec<u8> {
-        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = self.held();
         let now = now.max(g.now);
         let status = if g.boot_jwt.is_empty() {
             "unattested"
-        } else if now > g.boot_jwt_at + BOOT_JWT_HEALTH_TTL_SECS {
+        } else if now > g.boot_iat + BOOT_JWT_HEALTH_TTL_SECS {
             "token_expired"
         } else if now >= self.policy.workload.expires_at {
             "policy_expired"
@@ -231,8 +314,9 @@ impl BrokerState {
             "ok"
         };
         let (boot, policy, grants) = (&self.boot_id, self.policy_sha256(), g.grants.len());
+        let (burned, most) = (g.burned_instances.len(), self.cfg.max_burned_instances);
         format!(
-            r#"{{"boot_id":"{boot}","parked_grants":{grants},"policy_sha256":"{policy}","status":"{status}"}}"#
+            r#"{{"boot_id":"{boot}","burned":{burned},"burned_max":{most},"parked_grants":{grants},"policy_sha256":"{policy}","status":"{status}"}}"#
         )
         .into_bytes()
     }
@@ -240,17 +324,22 @@ impl BrokerState {
     /// Answers `/attest`: the boot token, and a signed challenge with its own X25519 key. A client
     /// parks one grant to that key; a worker binds its token to the challenge.
     pub fn issue_challenge(&self, client_nonce: [u8; 32], now: i64) -> Reply {
-        let key = HpkeKey::generate()?;
+        let mut key = Box::new(Zeroizing::new([0; 32]));
+        let made = SystemRandom::new().fill(&mut key[..]);
+        made.map_err(|_| refuse(500, "no_randomness"))?;
         let challenge_id = hex_encode(&random_bytes::<16>()?);
         let mut g = self.lock_serving(now)?;
         check(!g.boot_jwt.is_empty(), 503, "broker_unattested")?;
+        // Every client would refuse it, after it has done all its work.
+        let fresh = g.now - g.boot_iat <= BROKER_TOKEN_MAX_AGE_SECS;
+        check(fresh, 503, "boot_token_stale")?;
         let room = g.challenges.len() < self.cfg.max_challenges;
         check(room, 503, "challenge_table_full")?;
         let expires = g.now + CHALLENGE_TTL_SECS;
         let challenge = BrokerChallengeV4 {
             challenge_id: challenge_id.clone(),
             client_nonce,
-            eph_x25519_pub: key.public(),
+            eph_x25519_pub: HpkeKey::from_secret(&key).public(),
             broker_boot_id: self.boot_id.clone(),
             sign_pub: self.sign_pub,
             policy_sha256: self.policy_sha256().into(),
@@ -273,26 +362,43 @@ impl BrokerState {
         Ok(encode_message(&evidence)?.to_vec())
     }
 
+    /// Parks a grant. Its challenge is used up in the same step that parks it, or by a grant that can
+    /// never be parked. If the broker only has no room now, the challenge stays: the client can send the
+    /// very same request again until the challenge expires. Of two identical requests at once, both get
+    /// the one answer.
     pub fn park(&self, req: ParkRequest, now: i64) -> Reply {
         let digest = sha256_hex(&encode_message(&req)?);
+        let spent = refuse(409, "challenge_unknown_or_used");
         let (key, now) = {
-            let mut g = self.lock_serving(now)?;
+            let g = self.lock_serving(now)?;
             if let Some(ack) = g.park_acks.get(&req.grant_id) {
                 return ack.answer(&digest);
             }
-            let challenge = g.challenges.remove(&req.challenge_id);
-            let challenge = challenge.ok_or(refuse(409, "challenge_unknown_or_used"))?;
-            (challenge.key, g.now)
+            let challenge = g.challenges.get(&req.challenge_id).ok_or(spent)?;
+            (HpkeKey::from_secret(&challenge.key), g.now)
         };
-        let (grant, grant_digest) = self.open_grant(key, &req, now)?;
+        let opened = self.open_grant(key, &req, now);
 
         let mut g = self.lock_serving(now)?;
         if let Some(ack) = g.park_acks.get(&req.grant_id) {
             return ack.answer(&digest);
         }
+        // Another request may have used it while this one was opened.
+        check(
+            g.challenges.contains_key(&req.challenge_id),
+            409,
+            spent.code,
+        )?;
+        let new = opened.and_then(|(grant, grant_digest)| {
+            let job = &grant.binding.job_id;
+            let used = g.retired.contains_key(job) || g.grants.contains_key(job);
+            check(!used, 409, "job_already_exists").map(|()| (grant, grant_digest))
+        });
+        if new.is_err() {
+            g.challenges.remove(&req.challenge_id);
+        }
+        let (grant, grant_digest) = new?;
         let b = &grant.binding;
-        let used = g.retired.contains_key(&b.job_id) || g.grants.contains_key(&b.job_id);
-        check(!used, 409, "job_already_exists")?;
         // Every live grant holds a place in the table of retired jobs, so it can always be retired.
         let room = g.grants.len() < MAX_GRANTS
             && g.grants.len() + g.retired.len() < self.cfg.max_jobs
@@ -312,6 +418,7 @@ impl BrokerState {
             request_digest: digest,
             expires: g.now + PARK_ACK_TTL_SECS,
         };
+        g.challenges.remove(&req.challenge_id);
         g.park_acks.insert(req.grant_id, entry);
         let parked = ParkedGrant {
             digest: grant_digest,
@@ -349,17 +456,25 @@ impl BrokerState {
     }
 
     /// Releases a job's keys to an attested worker VM. The worker's token is verified before any
-    /// answer, including one repeated from the cache because the first one got lost.
+    /// answer, including one repeated from the cache because the first one got lost. An answer is
+    /// repeated for [`RELEASE_CACHE_TTL_SECS`], also when the challenge expires before that.
     pub fn release(&self, req: &ReleaseRequest, now: i64) -> Reply {
-        let (broker_nonce, now) = {
+        let spent = refuse(409, "challenge_unknown_or_used");
+        let (broker_nonce, live, now) = {
             let g = self.lock_serving(now)?;
             let answered =
                 |(job, _, key): &ReleaseKey| *job == req.job_id && *key == req.worker.x25519_pub;
             let known = g.grants.contains_key(&req.job_id) || g.releases.keys().any(answered);
             check(known, 409, "grant_not_found_or_consumed")?;
-            let challenge = g.challenges.get(&req.challenge_id);
-            let challenge = challenge.ok_or(refuse(409, "challenge_unknown_or_used"))?;
-            (challenge.nonce, g.now)
+            let challenge = g.challenges.get(&req.challenge_id).map(|c| c.nonce);
+            let repeated = || {
+                let mut releases = g.releases.iter();
+                let same = releases
+                    .find(|(key, cached)| answered(key) && cached.challenge_id == req.challenge_id);
+                same.map(|(_, cached)| cached.broker_nonce)
+            };
+            let nonce = challenge.or_else(repeated).ok_or(spent)?;
+            (nonce, challenge.is_some(), g.now)
         };
         let nonces = req
             .worker
@@ -381,6 +496,8 @@ impl BrokerState {
         if let Some(cached) = g.releases.get(&cache_key) {
             return Ok(cached.reply.clone());
         }
+        // An expired challenge is good for the answer it already got, and for no new one.
+        check(live, 409, spent.code)?;
         let burned = g.burned_instances.contains(instance);
         check(!burned, 409, "instance_id_already_burned")?;
         let room = g.burned_instances.len() < self.cfg.max_burned_instances;
@@ -431,13 +548,15 @@ impl BrokerState {
         if exhausted {
             g.retire(&req.job_id);
         }
-        // A retry needs the same live challenge, so the answer is of no use for longer than that.
-        let expires = now + CHALLENGE_TTL_SECS;
         let max_bytes = self.cfg.max_release_cache_bytes;
         if make_room(&mut g.releases, reply.len(), MAX_CACHED_REPLIES, max_bytes) {
-            let reply = reply.clone();
-            g.releases
-                .insert(cache_key, CachedRelease { reply, expires });
+            let cached = CachedRelease {
+                reply: reply.clone(),
+                challenge_id: req.challenge_id.clone(),
+                broker_nonce,
+                expires: now + RELEASE_CACHE_TTL_SECS,
+            };
+            g.releases.insert(cache_key, cached);
         }
         Ok(reply)
     }
@@ -485,9 +604,14 @@ impl BrokerState {
         Ok(g)
     }
 
+    /// Locks the state as it is.
+    fn held(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Locks the state, moves its clock forward and drops what has expired.
     fn lock(&self, now: i64) -> MutexGuard<'_, Inner> {
-        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.held();
         let now = now.max(g.now);
         g.now = now;
         g.challenges.retain(|_, c| now < c.expires);
@@ -515,7 +639,7 @@ impl Inner {
         let expires = if parked.releases_used == 0 {
             not_after.min(self.now.saturating_add(PARK_ACK_TTL_SECS))
         } else {
-            not_after.max(self.now) + MAX_GRANT_TTL_SECS
+            not_after.max(self.now).saturating_add(MAX_GRANT_TTL_SECS)
         };
         let retired = Retired {
             record: parked.record(),
@@ -571,8 +695,7 @@ pub(crate) mod tests {
     pub(crate) fn broker(world: &World, cfg: BrokerConfig) -> BrokerState {
         let trust = world.verify();
         let broker = BrokerState::new(cfg, trust.roots, trust.worker_policy).unwrap();
-        let nonces = broker.boot_nonces().unwrap();
-        broker.refresh_boot_token(world.broker_jwt(NOW, &nonces), NOW);
+        assert!(attest(world, &broker, NOW, NOW));
         broker
     }
 
@@ -582,7 +705,16 @@ pub(crate) mod tests {
         (world, broker)
     }
 
+    /// Gives the broker a token of its own that was signed at `iat`.
+    fn attest(world: &World, b: &BrokerState, iat: i64, now: i64) -> bool {
+        let nonces = b.boot_nonces().unwrap();
+        b.refresh_boot_token(world.broker_jwt(iat, &nonces), now)
+    }
+
+    /// A challenge from a broker that has kept its token fresh up to `now`.
     fn challenge(b: &BrokerState, now: i64) -> (BrokerChallengeV4, [u8; 32]) {
+        let attested = held(b).now.max(now);
+        held(b).boot_iat = attested;
         let raw = b.issue_challenge([0xab; 32], now).unwrap();
         let signed = decode_message::<BrokerEvidence>(&raw).unwrap().challenge;
         let challenge = BrokerChallengeV4::decode_and_verify(&signed, &b.sign_pub).unwrap();
@@ -974,9 +1106,7 @@ pub(crate) mod tests {
         Vm::new(&world, &b, "111").release("job-1", NOW).unwrap();
         let over = park(&b, "job-2", NOW, |_| ());
         assert_eq!(code(over), (429, "tenant_grant_cap_exceeded"));
-        for _ in 0..2 {
-            challenge(&b, NOW);
-        }
+        // The two refused parks kept their challenges, and the release's own is the third.
         let full = b.issue_challenge([0xab; 32], NOW);
         assert_eq!(code(full), (503, "challenge_table_full"));
         challenge(&b, NOW + 300);
@@ -1106,6 +1236,8 @@ pub(crate) mod tests {
         let mut cache = HashMap::new();
         let entry = |len, expires| CachedRelease {
             reply: vec![0; len],
+            challenge_id: String::new(),
+            broker_nonce: [0; 32],
             expires,
         };
         for (key, len) in [(1, 40), (2, 40), (3, 40)] {
@@ -1152,13 +1284,381 @@ pub(crate) mod tests {
         assert_eq!(status(NOW), "unattested");
         let early = b.issue_challenge([0xab; 32], NOW);
         assert_eq!(code(early), (503, "broker_unattested"));
-        b.refresh_boot_token("a.b.c".into(), NOW);
-        assert_eq!(status(NOW + 1500), "ok");
-        assert_eq!(status(NOW + 1501), "token_expired");
-        b.refresh_boot_token("a.b.c".into(), policy_end);
+        // The token's age counts from when it was signed, not from when it was fetched.
+        assert!(attest(&world, &b, NOW - 100, NOW));
+        assert_eq!(status(NOW + 1400), "ok");
+        assert_eq!(status(NOW + 1401), "token_expired");
+        assert!(attest(&world, &b, policy_end, policy_end));
         assert_eq!(status(policy_end), "policy_expired");
         let expired = b.issue_challenge([0xab; 32], policy_end);
         assert_eq!(code(expired), (503, "worker_policy_expired"));
+    }
+
+    /// RT2A-M3: the list fills up without a word, and then nobody gets keys any more.
+    #[test]
+    fn health_says_how_full_the_list_of_burned_vms_is() {
+        assert_eq!(BrokerConfig::default().max_burned_instances, 1_048_576);
+        let (world, b) = setup(BrokerConfig::default());
+        let burned = || {
+            let raw = b.health(NOW);
+            let mut o = Obj::parse_strict(&raw).unwrap();
+            let counts = ["burned", "burned_max", "parked_grants"].map(|k| o.take::<u64>(k));
+            counts.map(Result::unwrap)
+        };
+        assert_eq!(burned(), [0, 1_048_576, 0]);
+        park(&b, "job-1", NOW, |g| g.max_instances = 2).unwrap();
+        Vm::new(&world, &b, "111").release("job-1", NOW).unwrap();
+        assert_eq!(burned(), [1, 1_048_576, 1]);
+    }
+
+    /// RT2A-L4: a token cut short on its way was served for 900 seconds, and every client refused it.
+    #[test]
+    fn a_token_that_is_not_this_boots_own_or_not_whole_replaces_nothing() {
+        let (world, b) = setup(BrokerConfig::default());
+        let (_, other) = setup(BrokerConfig::default());
+        let nonces = b.boot_nonces().unwrap();
+        let good = world.broker_jwt(NOW + 10, &nonces);
+        let worker = claims(AttestationRole::Worker, "111", NOW + 10, &nonces);
+        let kept = held(&b).boot_jwt.clone();
+        for (jwt, why) in [
+            (good[..good.len() - 4].into(), "cut short"),
+            (good.replacen('.', ".A", 1), "changed"),
+            ("a.b.c".into(), "no token"),
+            (String::new(), "nothing"),
+            (
+                world.broker_jwt(NOW + 10, &other.boot_nonces().unwrap()),
+                "of another boot",
+            ),
+            (world.jwt(&worker), "for another audience"),
+            (
+                world.broker_jwt(NOW - 1, &nonces),
+                "older than the one in use",
+            ),
+        ] {
+            assert!(!b.refresh_boot_token(jwt, NOW + 10), "{why}");
+            let g = held(&b);
+            assert!(
+                g.boot_jwt == kept && (g.boot_iat, g.now) == (NOW, NOW),
+                "{why}"
+            );
+        }
+        assert!(b.refresh_boot_token(good.clone(), NOW + 10));
+        assert!(
+            b.refresh_boot_token(good, NOW + 11),
+            "the launcher may give the same one twice"
+        );
+        // One that is already too old to serve is no better than none.
+        assert!(!attest(&world, &b, NOW + 20, NOW + 20 + 1801));
+        assert!(attest(&world, &b, NOW + 20, NOW + 20 + 1800));
+    }
+
+    #[test]
+    fn a_token_that_no_client_would_take_is_not_handed_out() {
+        let (world, b) = setup(BrokerConfig::default());
+        assert!(b.issue_challenge([1; 32], NOW + 1800).is_ok());
+        let stale = b.issue_challenge([1; 32], NOW + 1801);
+        assert_eq!(code(stale), (503, "boot_token_stale"));
+        assert!(attest(&world, &b, NOW + 1801, NOW + 1801));
+        assert!(b.issue_challenge([1; 32], NOW + 1801).is_ok());
+    }
+
+    /// RT2A-M1: a host that starts the VM with an old clock could use tokens and grants of that time.
+    #[test]
+    fn the_time_google_signed_is_the_earliest_time_the_broker_believes() {
+        let world = World::new();
+        let trust = world.verify();
+        let cfg = BrokerConfig::default();
+        let b = BrokerState::new(cfg, trust.roots, trust.worker_policy).unwrap();
+        let day = 86_400;
+        assert_eq!(b.trusted_now(NOW - day), Ok(NOW - day));
+        assert!(attest(&world, &b, NOW, b.own_now()));
+        assert_eq!(held(&b).now, NOW);
+        assert!((NOW..NOW + 5).contains(&b.own_now()));
+
+        let behind = Err(refuse(503, "clock_behind_attestation"));
+        for (host, ok) in [
+            (NOW - day, false),
+            (NOW - 61, false),
+            (NOW - 60, true),
+            (NOW, true),
+        ] {
+            let now = b.trusted_now(host);
+            assert_eq!(now.is_ok(), ok, "{host}");
+            assert!(now == behind || now.unwrap() >= NOW, "{host}");
+        }
+        // The token itself starts the clock, so a host that is slow then cannot start it earlier.
+        let (_, b) = setup(BrokerConfig::default());
+        assert_eq!(b.trusted_now(NOW - 61), behind);
+        assert!((NOW..NOW + 5).contains(&b.own_now()));
+        assert!(b.trusted_now(NOW - 60).unwrap() >= NOW);
+    }
+
+    /// H2, BU-02: the clock started from the host's, before the first token, and a token could only move
+    /// it forward. A host that was fast at boot left it fast for good.
+    #[test]
+    fn a_host_that_is_fast_at_boot_does_not_set_the_brokers_clock() {
+        let jumped = Err(refuse(503, "clock_jumped"));
+        // Whether or not the host's clock was asked before the token came.
+        for asked_before in [false, true] {
+            let world = World::new();
+            let trust = world.verify();
+            let cfg = BrokerConfig::default();
+            let b = BrokerState::new(cfg, trust.roots, trust.worker_policy).unwrap();
+            let fast = NOW + 600;
+            if asked_before {
+                assert_eq!(b.trusted_now(fast), Ok(fast));
+            }
+            assert!(attest(&world, &b, NOW, b.own_now()));
+            assert!((NOW..NOW + 5).contains(&b.own_now()));
+
+            // While the host is wrong nothing is served, and that leaves no trace.
+            assert_eq!(b.trusted_now(fast), jumped);
+            assert_eq!(b.trusted_now(fast + 1), jumped);
+            assert!((NOW..NOW + 5).contains(&b.own_now()));
+
+            // NTP sets the host back: all is well at once, and a challenge has the right time.
+            let now = b.trusted_now(NOW).unwrap();
+            assert!((NOW..NOW + 5).contains(&now));
+            let raw = b.issue_challenge([0xab; 32], now).unwrap();
+            let signed = decode_message::<BrokerEvidence>(&raw).unwrap().challenge;
+            let ch = BrokerChallengeV4::decode_and_verify(&signed, &b.sign_pub).unwrap();
+            assert!((NOW..NOW + 5).contains(&ch.issued_at), "{}", ch.issued_at);
+
+            // A jump while serving is still refused, and ends no grant and no challenge.
+            park(&b, "job-1", now, |_| ()).unwrap();
+            for host in [NOW + 200, NOW + 86_400] {
+                assert_eq!(b.trusted_now(host), jumped, "{host}");
+            }
+            b.sweep(b.own_now());
+            assert!(held(&b).grants.contains_key("job-1"));
+            assert_eq!(held(&b).challenges.len(), 1);
+            let now = b.trusted_now(NOW + 1).unwrap();
+            Vm::new(&world, &b, "111").release("job-1", now).unwrap();
+        }
+    }
+
+    /// H2: nor does a slow host. It is served as soon as its clock is right, not one token later.
+    #[test]
+    fn a_host_that_is_slow_at_boot_is_served_once_its_clock_is_right() {
+        let world = World::new();
+        let trust = world.verify();
+        let cfg = BrokerConfig::default();
+        let b = BrokerState::new(cfg, trust.roots, trust.worker_policy).unwrap();
+        assert!(attest(&world, &b, NOW, b.own_now()));
+        let behind = Err(refuse(503, "clock_behind_attestation"));
+        for host in [NOW - 86_400, NOW - 600, NOW - 61] {
+            assert_eq!(b.trusted_now(host), behind, "{host}");
+        }
+        // The broker's clock ran on from the token while the host was refused.
+        let earlier = Instant::now().checked_sub(std::time::Duration::from_secs(600));
+        if let Some(since) = earlier {
+            held(&b).clock.as_mut().unwrap().since = since;
+            assert!((NOW + 600..NOW + 605).contains(&b.trusted_now(NOW + 600).unwrap()));
+        }
+    }
+
+    /// H6: a retry had to find the challenge as well, which expires before the answer does.
+    #[test]
+    fn a_lost_release_is_repeated_after_its_challenge_expired() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let vm = Vm::new(&world, &b, "111");
+        let ask = vm.request("job-1", NOW, |_| ());
+        let reply = b.release(&ask, NOW + 290).unwrap();
+
+        let late = NOW + 305;
+        assert_eq!(b.release(&ask, late).unwrap(), reply);
+        assert!(!held(&b).challenges.contains_key(&ask.challenge_id));
+
+        // It is still only for the worker that attested to that very challenge.
+        type Change = fn(&mut ReleaseRequest);
+        let changes: [(Change, u16); 6] = [
+            (|r| r.worker_jwt = r.worker_jwt.replace('.', ".A"), 401),
+            (
+                |r| r.worker.weights_hash = crate::testkit::digest("ee"),
+                401,
+            ),
+            (|r| r.worker.ed25519_pub = [1; 32], 401),
+            (|r| r.worker.x25519_pub = [1; 32], 409),
+            (|r| r.challenge_id = "00".repeat(16), 409),
+            (|r| r.job_id = "job-2".into(), 409),
+        ];
+        for (i, (change, status)) in changes.into_iter().enumerate() {
+            let mut forged = ask.clone();
+            change(&mut forged);
+            assert_eq!(b.release(&forged, late).unwrap_err().status, status, "{i}");
+        }
+
+        // The answer lives as long after the release as it should, and no longer.
+        let end = NOW + 290 + RELEASE_CACHE_TTL_SECS;
+        assert_eq!(b.release(&ask, end - 1).unwrap(), reply);
+        let over = b.release(&ask, end);
+        assert_eq!(code(over), (409, "grant_not_found_or_consumed"));
+    }
+
+    /// H6: the expired challenge must not open the way to anything but that one answer.
+    #[test]
+    fn an_expired_challenge_repeats_an_answer_and_releases_nothing_new() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |g| g.max_instances = 2).unwrap();
+        let vm = Vm::new(&world, &b, "111");
+        let ask = vm.request("job-1", NOW, |_| ());
+        // Another VM attests to the same challenge with the same key.
+        let nonce = held(&b).challenges[&ask.challenge_id].nonce;
+        let nonces = ask.worker.eat_nonces(&nonce, b.boot_id(), "job-1");
+        let mut other = ask.clone();
+        other.worker_jwt = world.worker_jwt("222", NOW, &nonces.unwrap());
+
+        let reply = b.release(&ask, NOW + 290).unwrap();
+        let refused = b.release(&other, NOW + 305);
+        assert_eq!(code(refused), (409, "challenge_unknown_or_used"));
+        assert_eq!(held(&b).burned_instances.len(), 1);
+        assert_eq!(held(&b).grants["job-1"].releases_used, 1);
+        assert_eq!(b.release(&ask, NOW + 305).unwrap(), reply);
+
+        // A cancel ends the repeating too.
+        cancel(&b, "job-1", NOW + 306).unwrap();
+        let gone = b.release(&ask, NOW + 307);
+        assert_eq!(code(gone), (409, "grant_not_found_or_consumed"));
+    }
+
+    /// M2: the challenge was gone after a refusal that only meant "not now", so the client's sealed
+    /// request could never be parked.
+    #[test]
+    fn a_park_refused_for_want_of_room_can_be_sent_again() {
+        let tenant_full = BrokerConfig {
+            max_grants_per_tenant: 1,
+            ..BrokerConfig::default()
+        };
+        let table_full = BrokerConfig {
+            max_jobs: 1,
+            ..BrokerConfig::default()
+        };
+        for (cfg, want) in [
+            (tenant_full, (429, "tenant_grant_cap_exceeded")),
+            (table_full, (503, "grant_table_full")),
+        ] {
+            let (_, b) = setup(cfg);
+            park(&b, "job-1", NOW, |g| g.not_after = NOW + 60).unwrap();
+            let (ch, _) = challenge(&b, NOW);
+            let req = seal(&ch, &grant(&ch, "job-2", [9; 32]));
+            for now in [NOW, NOW + 59] {
+                assert_eq!(code(b.park(req.clone(), now)), want);
+            }
+            // The first job ends, and the very same request is parked.
+            let ack = b.park(req.clone(), NOW + 60).unwrap();
+            assert!(held(&b).grants.contains_key("job-2"));
+            assert_eq!(b.park(req, NOW + 61).unwrap(), ack);
+
+            // That used the challenge up: no other grant is parked to it.
+            assert!(!held(&b).challenges.contains_key(&ch.challenge_id));
+            let second = seal(&ch, &grant(&ch, "job-3", [9; 32]));
+            let refused = b.park(second, NOW + 61);
+            assert_eq!(code(refused), (409, "challenge_unknown_or_used"));
+        }
+    }
+
+    #[test]
+    fn a_park_that_can_never_succeed_uses_the_challenge_up() {
+        let (_, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let (ch, _) = challenge(&b, NOW);
+        let mut again = grant(&ch, "job-1", [9; 32]);
+        again.binding.grant_id = "grant-other".into();
+        let req = seal(&ch, &again);
+        assert_eq!(code(b.park(req.clone(), NOW)), (409, "job_already_exists"));
+        assert_eq!(code(b.park(req, NOW)), (409, "challenge_unknown_or_used"));
+    }
+
+    /// M2: the second of two identical requests at once found neither the challenge nor the answer.
+    #[test]
+    fn identical_parks_at_once_all_get_the_one_answer() {
+        let (_, b) = setup(BrokerConfig::default());
+        for round in 0..10 {
+            let (ch, _) = challenge(&b, NOW);
+            let req = seal(&ch, &grant(&ch, &format!("job-{round}"), [9; 32]));
+            if round >= 8 {
+                // The tenant's cap: a refusal for want of room is the same for all of them too.
+                assert_eq!(code(b.park(req, NOW)).0, 429);
+                continue;
+            }
+            let start = std::sync::Barrier::new(8);
+            let replies = std::thread::scope(|scope| {
+                let park = || {
+                    start.wait();
+                    b.park(req.clone(), NOW)
+                };
+                let threads = [(); 8].map(|()| scope.spawn(park));
+                threads.map(|t| t.join().unwrap().unwrap())
+            });
+            assert!(replies.iter().all(|r| *r == replies[0]), "{round}");
+        }
+    }
+
+    /// BU-08: the end of a released job's entry was added up without a bound, and an overflow panics.
+    #[test]
+    fn retiring_a_job_at_the_end_of_time_does_not_overflow() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |g| g.max_instances = 2).unwrap();
+        Vm::new(&world, &b, "111").release("job-1", NOW).unwrap();
+        b.sweep(i64::MAX - 1);
+        let g = held(&b);
+        assert!(g.grants.is_empty());
+        assert_eq!(g.retired["job-1"].expires, i64::MAX);
+    }
+
+    /// RT2A-M2: one request while the host's clock was ahead ended every grant and spoiled the time for
+    /// good.
+    #[test]
+    fn a_host_clock_that_jumps_is_refused_and_ends_no_grant() {
+        let (world, b) = setup(BrokerConfig::default());
+        let ten_days = 10 * 86_400;
+        assert!((NOW..NOW + 5).contains(&b.trusted_now(NOW).unwrap()));
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let jumped = Err(refuse(503, "clock_jumped"));
+        for host in [NOW + ten_days, NOW + 200, i64::MAX] {
+            assert_eq!(b.trusted_now(host), jumped, "{host}");
+        }
+        b.sweep(b.own_now());
+        assert!(held(&b).grants.contains_key("job-1") && held(&b).now < NOW + 5);
+        // Within the bound the host's clock is close enough, but it is not the one that counts.
+        assert!(b.trusted_now(NOW + 110).unwrap() < NOW + 5);
+        let now = b.trusted_now(NOW + 1).unwrap();
+        Vm::new(&world, &b, "111").release("job-1", now).unwrap();
+
+        // Behind by more than the bound counts as a jump too, once the clock is past the token.
+        held(&b).clock = Some(Clock::starting(NOW + 500));
+        assert_eq!(b.trusted_now(NOW + 300), jumped);
+        // After a pause of the VM the monotonic clock is behind. The next token brings it up to date.
+        let later = NOW + 5000;
+        assert_eq!(b.trusted_now(later), jumped);
+        assert!(attest(&world, &b, later, b.own_now()));
+        assert!((later..later + 5).contains(&b.trusted_now(later).unwrap()));
+    }
+
+    #[test]
+    fn the_brokers_clock_goes_on_by_itself() {
+        let (_, b) = setup(BrokerConfig::default());
+        let hour_ago = Instant::now().checked_sub(std::time::Duration::from_secs(3600));
+        held(&b).clock = hour_ago.map(|since| Clock { wall: NOW, since });
+        if hour_ago.is_some() {
+            assert!((NOW + 3600..NOW + 3605).contains(&b.own_now()));
+            assert_eq!(b.trusted_now(NOW), Err(refuse(503, "clock_jumped")));
+        }
+    }
+
+    /// RT2A-L5: the keys lay in the table itself, which leaves them behind each time it grows.
+    #[test]
+    fn a_challenge_key_never_moves_while_the_table_grows() {
+        let (_, b) = setup(BrokerConfig::default());
+        let id = challenge(&b, NOW).0.challenge_id;
+        let place = |id: &str| held(&b).challenges[id].key.as_ptr();
+        let (before, capacity) = (place(&id), held(&b).challenges.capacity());
+        for _ in 0..200 {
+            challenge(&b, NOW);
+        }
+        assert!(held(&b).challenges.capacity() > capacity, "the table grew");
+        assert_eq!(place(&id), before);
     }
 
     /// S6: anyone may ask for `/health`, so it must not walk every table under the lock.

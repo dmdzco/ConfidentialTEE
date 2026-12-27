@@ -6,7 +6,7 @@ AI personalization is incredible, but only as far as we can trust it.
 
 GlassBoxTEE runs one AI job on one person's data in one fresh confidential VM, then throws the VM away. The client
 encrypts its input to a machine whose code it has checked. The operator who runs the machine, the storage and the
-network sees ciphertext. The trusted part is 7,750 lines of code, small enough to read.
+network sees ciphertext. The trusted part is 10,097 lines of code, small enough to read.
 
 Your workload does not have to be public. It runs in a jail without a network, pinned by hash, and the open code around
 it decides what goes in and what comes out.
@@ -29,34 +29,36 @@ it decides what goes in and what comes out.
         | sealed          | sealed                        ^  attestation token   | sealed keys,
         | input           | results                       |  (TDX + H100 CC)     v signed receipt
         v                 |                          +------------------------------------------+
-  +-----------------------------+   ciphertext and   | WORKER                TDX + NVIDIA H100  |
-  | bucket + orchestrator       |<------------------>|  PID 1: tl-enclave-kernel                |
-  | (untrusted, UID 10000)      |   descriptors only |   |                                      |
-  +-----------------------------+                    |   +- jail, UID 10010, no network         |
+  +-----------------------------+   TLS 1.3 to fixed | WORKER                TDX + NVIDIA H100  |
+  | bucket, scheduler, network  |<------------------>|  PID 1: tl-enclave-kernel                |
+  | (untrusted)                 |   addresses, no DNS|   |    the only program with a network   |
+  +-----------------------------+                    |   |                                      |
+                                                     |   +- jail, UID 10010, no network         |
                                                      |   |    box_stub.py -> YOUR WORKLOAD      |
                                                      |   |         | sockets handed over by PID 1|
                                                      |   +- proxy with a field allowlist        |
                                                      |   |         v                            |
-                                                     |   +- vLLM, UID 10002, loopback only, GPU |
+                                                     |   +- vLLM, UID 10002, no network, GPU    |
                                                      +------------------------------------------+
 ```
 
-The orchestrator runs inside the worker VM as its own user, and is drawn outside because nothing trusts it.
-[ARCHITECTURE.md](ARCHITECTURE.md) walks through each piece.
+No untrusted program in the worker VM has a network. What leaves it is sealed, signed or a fixed code, and TLS is only
+the wrapping: encryption to the client's key, hashes and signatures decide alone. [ARCHITECTURE.md](ARCHITECTURE.md)
+walks through each piece.
 
 ## The code you have to trust
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,873 | 3,599 |
-| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 6 | 1,012 | 2,419 |
-| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: attest, open, jail, seal, wipe | 14 | 2,935 | 5,536 |
+| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,900 | 3,720 |
+| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 6 | 1,230 | 3,411 |
+| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload | 20 | 4,955 | 11,001 |
 | `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 201 |
-| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 773 | 2,037 |
-| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 1,000 | 1,347 |
-| **Trusted code** | | **35** | **7,750** | **15,139** |
+| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 782 | 2,105 |
+| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 1,073 | 1,454 |
+| **Trusted code** | | **41** | **10,097** | **21,892** |
 
-The first four rows run inside attested images: **5,977** lines. SLOC are lines that are neither blank, nor
+The first four rows run inside attested images: **8,242** lines. SLOC are lines that are neither blank, nor
 comments or docstrings, nor in `#[cfg(test)]`; `wc -l` counts everything, tests in the same file included. The export
 measures both from the exact files you see here. [SECURITY.md](SECURITY.md#size-of-each-trusted-file) has them per file.
 
@@ -64,8 +66,7 @@ Not trusted, and not counted above:
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `orchestrator/orchestrator.py` | Moves ciphertext; can stop a job, cannot open it | 1 | 285 | 418 |
-| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 443 | 559 |
+| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 655 | 854 |
 
 ## Quickstart
 
@@ -84,7 +85,7 @@ run takes about half a second. No GPU, no cloud account, no Python packages.
 ```bash
 cargo test --workspace                                                 # Rust: the trusted code
 cargo test --manifest-path fuzz/Cargo.toml --release                   # Adversarial parser fuzzing
-python3 -m unittest stub/test_box_stub.py orchestrator/test_orchestrator.py
+python3 -m unittest stub/test_box_stub.py
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p tl-ffi          # then, on a Mac:
 swift test --package-path swift
 ```
@@ -148,7 +149,6 @@ Two things are set in the trusted code and need an edit there, and a review, if 
 | [`crates/`](crates/) | The Rust workspace: core, broker, kernel, C ABI |
 | [`stub/`](stub/) | The first Python code in the jail |
 | [`swift/`](swift/README.md) | The Mac client, and a command-line tool for test machines |
-| [`orchestrator/`](orchestrator/) | The untrusted program that moves ciphertext |
 | [`fuzz/`](fuzz/README.md) | Adversarial fuzz and property tests for every parser that reads untrusted bytes |
 | [`tests_linux/`](tests_linux/) | Hostile workload harness that tries 23 sandbox escapes on Linux |
 | [`Dockerfile.broker`](Dockerfile.broker), [`Dockerfile.kernel`](Dockerfile.kernel) | The two attested images |

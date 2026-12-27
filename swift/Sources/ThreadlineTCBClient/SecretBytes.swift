@@ -10,20 +10,28 @@ func zeroize(_ buffer: UnsafeMutableRawBufferPointer) {
 extension Data {
     /// Overwrites these bytes in place. Only for values this package made itself. CryptoKit's
     /// `rawRepresentation` is a view of the key's own memory: wiping it would destroy the live key.
-    mutating func zeroize() {
+    public mutating func zeroize() {
         withUnsafeMutableBytes { ThreadlineTCBClient.zeroize($0) }
     }
 }
 
-/// Secret bytes in one allocation that is never copied behind the caller's back, never printed,
-/// and overwritten when the last reference goes away.
+/// Secret bytes in one allocation that is never copied behind the caller's back, never printed, kept out of
+/// swap where the system allows it, and overwritten when the last reference goes away.
 public final class SecretBytes: ContiguousBytes, @unchecked Sendable {
     /// Written only while the object is being filled, before anything else can see it.
     let buffer: UnsafeMutableRawBufferPointer
+    /// The whole pages that `buffer` begins. The system locks pages and does not count how often, so with a page
+    /// shared by two secrets the first to go would unlock the other.
+    private let pages: UnsafeMutableRawBufferPointer
+    /// False if the system had no more memory to lock. The bytes are of use all the same.
+    let isLocked: Bool
 
     init(zeroed count: Int) {
-        buffer = .allocate(byteCount: count, alignment: 16)
-        buffer.initializeMemory(as: UInt8.self, repeating: 0)
+        let page = Int(getpagesize())
+        pages = .allocate(byteCount: max(1, (count + page - 1) / page) * page, alignment: page)
+        isLocked = mlock(pages.baseAddress!, pages.count) == 0
+        pages.initializeMemory(as: UInt8.self, repeating: 0)
+        buffer = UnsafeMutableRawBufferPointer(rebasing: pages[..<count])
     }
 
     /// Copies the bytes of a Core Foundation object straight from where they are, so no `Data` in between
@@ -50,7 +58,8 @@ public final class SecretBytes: ContiguousBytes, @unchecked Sendable {
 
     deinit {
         wipe()
-        buffer.deallocate()
+        if isLocked { munlock(pages.baseAddress!, pages.count) }
+        pages.deallocate()
     }
 
     /// What `deinit` does before it frees the memory.

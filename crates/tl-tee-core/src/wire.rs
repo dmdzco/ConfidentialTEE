@@ -157,7 +157,7 @@ impl Codec<'_> {
         v.keys().try_for_each(|id| validate_id(id))
     }
 
-    /// A map with one entry per input bundle.
+    /// A map with one entry per input bundle, or per file of the result.
     fn bundles<T: Fields + Default>(&mut self, v: &mut BTreeMap<String, T>) -> CoreResult<()> {
         self.map(v)?;
         WIRE.check(v.len() <= MAX_BUNDLES, "too many bundles")
@@ -682,7 +682,7 @@ impl Fields for ResultManifestV4 {
         c.text(&mut self.image_digest, validate_sha256_digest)?;
         c.text(&mut self.weights_hash, validate_weights_hash)?;
         c.text(&mut self.runtime_manifest_hash, validate_hex64)?;
-        c.map(&mut self.members)
+        c.bundles(&mut self.members)
     }
 }
 
@@ -1023,7 +1023,34 @@ mod tests {
         let raw = encode_message(&manifest(128)).unwrap();
         assert_eq!(decode_message(&raw), Ok(manifest(128)));
 
+        // FFI-04: the result's own manifest had no limit but the size of a message.
+        #[derive(Clone)]
+        struct Unlimited(ResultManifestV4);
+        impl Fields for Unlimited {
+            fn fields(&mut self, c: &mut Codec<'_>) -> CoreResult<()> {
+                let m = &mut self.0;
+                m.binding.fields(c)?;
+                m.image_digest.fields(c)?;
+                m.weights_hash.fields(c)?;
+                m.runtime_manifest_hash.fields(c)?;
+                m.members.fields(c)
+            }
+        }
+        let result = |n| ResultManifestV4 {
+            binding: binding(),
+            image_digest: digest("aa"),
+            weights_hash: digest("bb"),
+            runtime_manifest_hash: "55".repeat(32),
+            members: bundles(n),
+        };
+        let raw_result = |n| encode_message(&Unlimited(result(n))).unwrap();
+        assert_eq!(encode_message(&result(128)).unwrap(), raw_result(128));
+        assert_eq!(decode_message(&raw_result(128)), Ok(result(128)));
+
         let refused = Some(WIRE.err("too many bundles"));
+        let too_many = decode_message::<ResultManifestV4>(&raw_result(129));
+        assert_eq!(too_many.err(), refused);
+        assert_eq!(encode_message(&result(129)).err(), refused);
         assert_eq!(encode_message(&keys(129)).err(), refused);
         assert_eq!(decode_message::<KeyBundle>(&raw_keys(129)).err(), refused);
         assert_eq!(encode_message(&manifest(129)).err(), refused);

@@ -9,8 +9,8 @@
 use std::collections::BTreeSet;
 
 use tl_tee_core::attest::{
-    verify_cs_pki_jwt, AttestationExpectation, AttestationRole, BrokerEvidence, TimeCheck,
-    VerifiedAttestation,
+    verify_cs_pki_jwt, verify_token, AttestationExpectation, AttestationRole, BrokerEvidence,
+    TimeCheck, VerifiedAttestation,
 };
 use tl_tee_core::crypto::{ed25519_from_seed, ed25519_sign, sha256_hex, sha256_parts};
 use tl_tee_core::json::{JsonProfile, JsonValue, Obj, PROFILE_STRICT};
@@ -186,9 +186,14 @@ impl Check {
                 now: NOW,
                 max_age: 900,
             },
-            4 | 5 => TimeCheck::Issued {
+            4 => TimeCheck::Issued {
                 from: NOW - 100,
                 to: NOW + 100,
+            },
+            // The clock was set back in between, by as much as is allowed.
+            5 => TimeCheck::Issued {
+                from: NOW,
+                to: NOW - 60,
             },
             6 => TimeCheck::Issued {
                 from: i64::MIN,
@@ -216,7 +221,8 @@ impl Check {
         assert_eq!(
             label(&verify_cs_pki_jwt(token, &[], &expect)),
             match label(&result) {
-                "bad token" => "bad token",
+                // What is looked at before the anchors.
+                before @ ("bad token" | "historical window") => before,
                 _ => "no anchors",
             }
         );
@@ -238,7 +244,7 @@ impl Check {
         let (iat, nbf, exp) = (int(&c, "iat"), int(&c, "nbf"), int(&c, "exp"));
         let (low, high) = match self.time {
             TimeCheck::Live { now, max_age } => (now - max_age, now),
-            TimeCheck::Issued { from, to } => (from, to),
+            TimeCheck::Issued { from, to } => (from, to.max(from)),
         };
         assert!(iat >= low - 60 && iat <= high + 60 && nbf <= high + 60 && exp > iat && exp > nbf);
         if let TimeCheck::Live { now, .. } = self.time {
@@ -250,6 +256,12 @@ impl Check {
         } else {
             BROKER_AUDIENCE_V4
         };
+        // Whoever asks only for the time gets the same one from it.
+        if nbf <= iat + 60 {
+            let f = Fixtures::get();
+            let time = verify_token(token, &f.trust.roots.cs_anchors, audience, &f.nonces);
+            assert_eq!(time.ok(), Some(iat));
+        }
         let is = |path: &str, want: &str| assert_eq!(text(&c, path), want, "{path}");
         is("iss", "https://confidentialcomputing.googleapis.com");
         is("aud", audience);

@@ -336,11 +336,13 @@ fn check_worker(
     };
     let att = verify_cs_pki_jwt(worker_jwt, &trust.roots.cs_anchors, &exp)?;
     let (released, skew) = (receipt.verified_at_unix, MAX_CLOCK_SKEW_SECS);
+    // This Mac's clock may have been set back a little since the park.
+    let latest = to.max(from).min(job.grant_not_after);
     let ok = att.jwt_sha256_hex == receipt.worker_jwt_sha256
         && att.instance_id == receipt.instance_id
         && att.image_digest == receipt.worker_image_digest
         && released >= from.saturating_sub(skew)
-        && released <= to.min(job.grant_not_after).saturating_add(skew)
+        && released <= latest.saturating_add(skew)
         && released >= att.iat.saturating_sub(skew)
         && released < att.expires;
     CLIENT.check(ok, "worker jwt/time")

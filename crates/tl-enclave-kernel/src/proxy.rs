@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::http1::{answer, check, error_body, read_head, refuse, serve_pool, Refusal};
 use crate::jail::{GID_VLLM_SOCK, UID_VLLM};
 use crate::json_out::JsonOut;
+use crate::uds_connect::{self, CONNECT_LIMIT};
 use crate::uds_peer::{self, Peer, VLLM_PEER};
 
 const _: () = assert!(VLLM_PEER.0 == UID_VLLM && VLLM_PEER.1 == GID_VLLM_SOCK);
@@ -441,10 +442,15 @@ impl SingleTenantProxy {
         };
         drop(raw);
 
-        // Neither the key nor a prompt is written before it is known that vLLM is there.
-        let upstream = uds_peer::connect(&self.upstream, self.expected_peer);
-        let mut upstream = upstream.map_err(|_| refuse(502, "upstream_connect"))?;
+        // Neither the key nor a prompt is written before it is known that vLLM is there. `stop` knows
+        // of the socket before it can wait for anything, and the connect itself has a limit.
+        let mut upstream =
+            uds_connect::socket(CONNECT_LIMIT).map_err(|_| refuse(502, "upstream_connect"))?;
         let _registered = self.register(&upstream)?;
+        let connected = uds_connect::connect(&upstream, &self.upstream, self.expected_peer);
+        connected.map_err(|_| refuse(502, "upstream_connect"))?;
+        // A `stop` in the middle of the connect may have found nothing to cut yet.
+        check(!self.table().closed, 502, "proxy_closed")?;
         timeouts(&upstream, UPSTREAM_TIMEOUT)?;
         let head = format!(
             "{} {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -730,6 +736,22 @@ mod tests {
         for mut client in clients {
             assert_eq!(client.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    /// RT1-09: a model server that accepts nobody held every worker, and with them the end of the job.
+    #[test]
+    fn a_model_server_that_accepts_nobody_cannot_hold_the_end_of_the_job() {
+        let rig = Rig::start("full", MAX_IN_FLIGHT_BYTES);
+        let _queued = uds_connect::fill_queue(&rig.upstream, &rig.proxy.upstream);
+        let started = std::time::Instant::now();
+        let mut reply = String::new();
+        rig.post_chat(2).read_to_string(&mut reply).unwrap();
+        assert!(
+            reply.ends_with(r#"{"error":"upstream_connect"}"#),
+            "{reply}"
+        );
+        rig.stop_and_join();
+        assert!(started.elapsed() < CONNECT_LIMIT * 2);
     }
 
     /// B-M1: whoever could exchange vLLM's socket got the key and every prompt of the job.

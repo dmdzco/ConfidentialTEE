@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tl_key_broker::http::Server;
 use tl_key_broker::http1::{read_head, ParsedHead};
 use tl_key_broker::state::{BrokerConfig, BrokerState, CancelRequest};
-use tl_tee_core::attest::BrokerEvidence;
+use tl_tee_core::attest::{AttestationRole, BrokerEvidence};
 use tl_tee_core::crypto::{ed25519_from_seed, ed25519_sign, hpke_seal, sha256_hex};
 use tl_tee_core::json::Obj;
 use tl_tee_core::wire::{
@@ -19,7 +19,8 @@ use tl_tee_core::wire::{
 use super::{http1, wire};
 use crate::engine::{havoc, Rng};
 use crate::fixtures::Fixtures;
-use crate::testkit::{weights, worker_image, NOW};
+use crate::json_out::JsonOut;
+use crate::testkit::{claims, weights, worker_image, INSTANCE, NOW};
 
 const TOKEN: &str = "secret-tok";
 const HTTP: u8 = 0;
@@ -59,7 +60,10 @@ fn broker() -> Arc<BrokerState> {
     let f = Fixtures::get();
     let (roots, policy) = (f.trust.roots.clone(), f.trust.worker_policy.clone());
     let broker = BrokerState::new(BrokerConfig::default(), roots, policy).unwrap();
-    broker.refresh_boot_token("a.b.c".into(), NOW);
+    let nonces = broker.boot_nonces().unwrap();
+    let claims = claims(AttestationRole::Broker, INSTANCE, NOW, &nonces);
+    let token = f.jwt(&JsonOut::encode(&claims));
+    assert!(broker.refresh_boot_token(token, NOW));
     Arc::new(broker)
 }
 
