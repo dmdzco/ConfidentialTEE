@@ -1,126 +1,164 @@
-# Backstory Confidential TEE Perimeter
+# GlassBoxTEE
 
-Backstory Private turns your message history into a personal knowledge graph. The work runs in a confidential virtual machine (Intel TDX with an NVIDIA H100 in Confidential Computing mode). This repository has the code around that work: the Mac verification and encryption library, the key broker, the scheduler, the worker supervisor and its Linux jails, the graph page renderer, the Terraform, and the reproducible container builds.
+**Transparent to the auditor, sealed to the operator.**
 
-Our extraction code and fine-tuned model weights stay **closed**. The point of this repository is to let you check how they are contained during a build, without having to trust what they do there. What they write into your graph is a different matter, because the app uploads a copy of it (see below).
+AI personalization is incredible, but only as far as we can trust it.
 
-## Limits to Know First
+GlassBoxTEE runs one AI job on one person's data in one fresh confidential VM, then throws the VM away. The client
+encrypts its input to a machine whose code it has checked. The operator who runs the machine, the storage and the
+network sees ciphertext. The trusted part is 7,186 lines of code, small enough to read.
 
-1. **Shared machine and shared prompt cache.** Up to four people's jobs run at once on one H100, in one model server that keeps one prefix (KV) cache for all of them. Shared execution is mandatory today (solo runs are refused), and each job's `telemetry.json` includes aggregate cache counters as well as timing.
-2. **Hostile jobs could signal each other.** Two hostile jobs on one machine could pass information through timing. We do not close this channel.
-3. **Size, timing and success are visible.** The operator can see the size of uploads and results, how long a job takes, and whether it succeeds.
-4. **The model server sees every prompt in plain text.** It has no network route out. But it runs under the same Linux user ID (UID) as the other jobs, so if it were compromised it could stop another job on the same machine, or put one person's text into another person's answers.
+Your workload does not have to be public. It runs in a jail without a network, pinned by hash, and the open code around
+it decides what goes in and what comes out.
 
-You also have to trust some things that this repository cannot prove:
+> **Status: pre-production.** The full protocol runs end to end in the tests, on an ordinary computer. At this commit
+> there is no record of a complete job on a real H100, and no independent audit has been completed. Read
+> [the known limits](SECURITY.md#known-limits) before you rely on any of this.
 
-- **Hardware and cloud:** Intel TDX, NVIDIA H100 Confidential Computing, and Google Confidential Space. Google also mediates the GPU claims in the attestation token.
-- **One signing key:** today a single YubiKey, held by Backstory's founder, can approve a new worker image. Approvals record the policy's SHA-256 in the public Sigstore Rekor log with a one-time upload key, which timestamps the hash without attributing it to the root key. We plan to move to several custodians.
-- **The Mac app:** this repository has its security library, not the whole app, and the app's build is not reproducible.
-- **The account server:** after every build and background update, the Mac app automatically uploads a copy of your finished graph to it. No setting turns this off. It is a normal server outside the confidential VM, and we can read the graph there. The copy has no table of raw messages, but the closed code writes its text and could hide message text in it.
-
-No independent security firm has reviewed this yet. [SECURITY.md](SECURITY.md) has the full threat model, limits and test status.
-
-## What Is Open and What Is Closed
-
-| Part | Status | What you can check |
-|---|---|---|
-| Mac verification and encryption library (`macapp/Sources/ThreadlineTEECore/`) | Open | Read it and run its tests. You cannot reproduce the shipped app from it. |
-| Key Broker (`tee/key_broker/`) | Open | Rebuild the image and compare its digest with the signed broker release |
-| Worker supervisor, jails and model proxy (`tee/gen_perimeter/`, `tee_platform/`) | Open | Rebuild the image and compare its digest with the signed worker policy. Run the escape tests. |
-| Scheduler (`tee/scheduler/`) | Open, not trusted | Read what it receives. It has no decryption keys. |
-| Graph page renderer ([tee/dial_render/](tee/dial_render/README.md)) | Open | Read it and run its offline tests |
-| Base images, packages, Qwen tokenizer and config files | Public, pinned by hash | Compare the pins with the public originals |
-| Extraction code (`closed-code.tar`) | **Closed**, pinned by hash | Its SHA-256 is in the attested image. It is unpacked and run only inside `jail.py`. |
-| Fine-tuned weights (`.safetensors`) | **Closed**, pinned by hash | Their hash is in the attested image and the signed policy. They are loaded only inside `server_jail.py`. |
-
-A release is verified only if you can rebuild its images from this source and get the digests in its signed files. See [VERIFICATION.md](VERIFICATION.md).
-
-## How It Works
+## How it fits together
 
 ```text
- Mac (ThreadlineTEECore)
-  │  1. Verify the broker's attestation, its signed release and the Rekor proofs
-  │  2. Encrypt the messages; seal the keys to the broker
-  ▼
- Scheduler (Cloud Run, not trusted): ciphertext and metadata, no keys
-  │
-  ├──► Key Broker (Intel TDX): holds sealed grants in memory
-  │      3. Verify the worker's TDX and H100 attestation, image and weights hash
-  │      4. Seal each job's keys to that worker
-  ▼
- Worker (Intel TDX + NVIDIA H100 CC)
-  ├─ Boot: fetch the closed files and check them against the pinned hashes
-  ├─ Model server, in server_jail.py: no network route out
-  ├─ Decrypt: everything else is paused while keys are handled
-  ├─ Extract, in jail.py: closed code, no network, one connection to a text-only model proxy
-  ├─ Draw the page, in a second jail: open code, no connections
-  └─ Seal: encrypt the results to the Mac's key, sign the manifest, delete the job's files
-  ▼
- Mac: verify the receipt, the worker's attestation and the signature, then decrypt
-  │
-  ▼
- Account server (a normal server, outside all of this): a readable copy of the finished graph
+   CLIENT (trusted by its owner)                    OPERATOR'S CLOUD (sees ciphertext only)
+  +-----------------------------+
+  | your app                    |     sealed keys    +------------------------------------------+
+  |  ThreadlineTCBClient (Swift)|------------------->| KEY BROKER            Intel TDX VM       |
+  |  tl-ffi (C ABI, Rust)       |<-------------------|  tl-key-broker, FROM scratch, in memory  |
+  +-----------------------------+  attested evidence |  one release per VM, then the VM is burnt |
+        |                 ^                          +------------------------------------------+
+        | sealed          | sealed                        ^  attestation token   | sealed keys,
+        | input           | results                       |  (TDX + H100 CC)     v signed receipt
+        v                 |                          +------------------------------------------+
+  +-----------------------------+   ciphertext and   | WORKER                TDX + NVIDIA H100  |
+  | bucket + orchestrator       |<------------------>|  PID 1: tl-enclave-kernel                |
+  | (untrusted, UID 10000)      |   descriptors only |   |                                      |
+  +-----------------------------+                    |   +- jail, UID 10010, no network         |
+                                                     |   |    box_stub.py -> YOUR WORKLOAD      |
+                                                     |   |         | sockets handed over by PID 1|
+                                                     |   +- proxy with a field allowlist        |
+                                                     |   |         v                            |
+                                                     |   +- vLLM, UID 10002, loopback only, GPU |
+                                                     +------------------------------------------+
 ```
 
-[ARCHITECTURE.md](ARCHITECTURE.md) follows a job step by step. [CRYPTO_AND_ATTESTATION_SPEC.md](CRYPTO_AND_ATTESTATION_SPEC.md) has the exact wire formats.
+The orchestrator runs inside the worker VM as its own user, and is drawn outside because nothing trusts it.
+[ARCHITECTURE.md](ARCHITECTURE.md) walks through each piece.
 
-## Repository Layout
+## The code you have to trust
 
-| Path | Contents |
-|---|---|
-| `tee_platform/` | Shared crypto and hardening, the two jails, the model connection and proxy |
-| `tee/gen_perimeter/` | Worker supervisor, closed file loader and pins, boxed runner, page renderer, result sealing |
-| [tee/dial_render/](tee/dial_render/README.md) | The offline graph page |
-| `tee/key_broker/` | Key Broker |
-| `tee/scheduler/` | Scheduler |
-| `tee/verify/` | Release and Rekor verification, signing ceremony, policy audit |
-| `tee/infra/gcp/` | Dockerfiles, `repro_build.py`, Terraform |
-| [tee/examples/tiny_demo/](tee/examples/tiny_demo/README.md) | Self-contained tiny-LLM + stdlib demo/smoke harness (demo only; production pins Qwen 4) |
-| [tee/shared/](tee/shared/README.md) | The Confidential Space claim verifier that `tee/verify/` imports |
-| [macapp/](macapp/README.md) | `ThreadlineTEECore` Swift package and tests, the public trust files, and a notarization check |
+| Component | What it does | Files | SLOC | `wc -l` |
+| --- | --- | ---: | ---: | ---: |
+| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,851 | 3,500 |
+| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 5 | 905 | 1,903 |
+| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: attest, open, jail, seal, wipe | 14 | 2,771 | 4,923 |
+| `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 200 |
+| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 606 | 1,491 |
+| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 896 | 1,172 |
+| **Trusted code** | | **34** | **7,186** | **13,189** |
 
-## Running the Tests
+The first four rows run inside attested images: **5,684** lines. SLOC are lines that are neither blank, nor
+comments or docstrings, nor in `#[cfg(test)]`; `wc -l` counts everything, tests in the same file included. The export
+measures both from the exact files you see here. [SECURITY.md](SECURITY.md#size-of-each-trusted-file) has them per file.
 
-Python 3.12 or later, from the repository root:
+Not trusted, and not counted above:
+
+| Component | What it does | Files | SLOC | `wc -l` |
+| --- | --- | ---: | ---: | ---: |
+| `orchestrator/orchestrator.py` | Moves ciphertext; can stop a job, cannot open it | 1 | 276 | 405 |
+| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 329 | 413 |
+
+## Quickstart
+
+You need Rust (the version in [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` fetches it), Python 3.11 or newer,
+and for the Swift client a Mac with macOS 14 and Swift 6.
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -r tee/requirements.txt -r tee/scheduler/requirements.txt
-PYTHONPATH="$PWD:$PWD/tee:$PWD/tee/shared:$PWD/tee/dial_render:$PWD/tee_platform/src" \
-  .venv/bin/python -m pytest -q \
-    tee_platform/tests tee/gen_perimeter/tests tee/dial_render/tests \
-    tee/examples/tiny_demo/tests \
-    tee/key_broker/tests tee/scheduler/tests tee/verify/tests \
-    tee/infra/gcp/stacks/tee_gen/tests tee/infra/gcp/stacks/key_broker/tests
+python3 examples/hello_glassbox/run_hello.py "hello from inside the glass box"
 ```
 
-`make -C tee venv test` does the same. Activate the environment (`source .venv/bin/activate`) before you run the Python commands in the other documents.
-
-End-to-end tiny-LLM demo (0 GPU, runs in under a second locally; add `--jail` on Linux x86-64 or `--mode vllm --weights-dir <dir>` on a GPU — see [tee/examples/tiny_demo/README.md](tee/examples/tiny_demo/README.md)):
+This seals your text, attests a broker and a worker against a test authority, releases the keys once, runs a small
+workload that counts words and asks a stand-in model, seals the result, and opens it again. Then it attacks the same
+parts eighteen ways and shows how each was refused. The first time it compiles for about ten seconds; after that a
+run takes about half a second. No GPU, no cloud account, no Python packages.
 
 ```bash
-PYTHONPATH="$PWD:$PWD/tee:$PWD/tee/dial_render:$PWD/tee_platform/src" \
-  .venv/bin/python -m tee.examples.tiny_demo.run_tiny_demo --mode local
+cargo test --workspace                                                 # Rust: the trusted code
+python3 -m unittest stub/test_box_stub.py orchestrator/test_orchestrator.py
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p tl-ffi          # then, on a Mac:
+swift test --package-path swift
 ```
 
-Swift, on macOS 14 or later:
+On Linux, run the tests as a normal user, not as root.
+
+## Run your own workload
+
+You write one Python function. You do not touch the trusted code.
+
+**1. Write `entry.py` in a folder of its own**, here `my_workload`.
+
+```python
+def run_boxed_job(*, batch_root, item, model_link_fd, proxy_auth_token, per_job_workers,
+                  runtime_manifest, weights_dir, adapters):
+    job = batch_root / item["job_id"]
+    text = (job / "in" / "hello.bin").read_text()        # an input that the client sealed as "hello"
+    out = job / "work" / "out"
+    out.mkdir()
+    (out / "graph.db").write_text(text.upper())          # the result; any bytes will do
+    return out
+```
+
+[The example's `entry.py`](examples/hello_glassbox/hello_workload/entry.py) is a complete one that also asks the model.
+
+**2. Try it here.** Copy the example, change `hello_workload`, and run `run_hello.py`.
+
+**3. Pack and pin it.**
 
 ```bash
-swift test --package-path macapp --filter ThreadlineTEECoreTests
+python3 examples/hello_glassbox/pack_workload.py my_workload closed-code.tar --weights <folder with base/> --pins closed-pins.json
+TL_CLOSED_PINS_JSON="$PWD/closed-pins.json" cargo test -p tl-enclave-kernel
 ```
 
-Jail escape attempts, on x86-64 Linux 5.12 or later with unprivileged user namespaces:
+**4. Build the image** as the head of [`Dockerfile.kernel`](Dockerfile.kernel) says. The pins are compiled into the
+kernel, so a new workload has a new attested digest although no trusted source changed. Put that digest and the weights
+hash in your signed worker policy. Clients accept nothing else.
 
-```bash
-python3 tee_platform/tests/jail_escape.py
-```
+What the jail gives a workload, and what it does not:
 
-The model server's jail has its own test, which needs the worker's runtime image. See [VERIFICATION.md](VERIFICATION.md#jail-escape-attempts).
+| | |
+| --- | --- |
+| Code | Python files only, in a plain USTAR archive, as the package `closed_box` |
+| Input | `in/<name>.bin`, read-only, at most 128 files |
+| Output | `graph.db` is required; `graph-state.json` and `answers.bin` are optional. At most 256 MiB each. The names are fixed in the kernel, which never looks inside. Any other file stays in the VM and is wiped |
+| Model | OpenAI-style `/v1/chat/completions` over `model_link_fd`, 96 connections at a time. Fields that are not on the list in [`proxy.rs`](crates/tl-enclave-kernel/src/proxy.rs) are dropped, and images and streaming are refused |
+| Forbidden | Network, new sockets, new processes, `/proc`, `/sys`. Threads are allowed |
+| Time | The deadline in the job, at most 86,100 seconds. One job, then the VM ends |
 
-## Contributing
+Two things are set in the trusted code and need an edit there, and a review, if yours differ:
 
-This repository is generated from Backstory's private repository. [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a problem and how a change gets in.
+- The model server's command line and model name, in [`live.rs`](crates/tl-enclave-kernel/src/live.rs). They fit one
+  family of models.
+- The folders of the worker image that a workload may import from, in
+  [`main.rs`](crates/tl-enclave-kernel/src/main.rs). `Dockerfile.kernel` checks that they exist.
+
+## What is in this repository
+
+| Path | What it is |
+| --- | --- |
+| [`crates/`](crates/) | The Rust workspace: core, broker, kernel, C ABI |
+| [`stub/`](stub/) | The first Python code in the jail |
+| [`swift/`](swift/README.md) | The Mac client, and a command-line tool for test machines |
+| [`orchestrator/`](orchestrator/) | The untrusted program that moves ciphertext |
+| [`Dockerfile.broker`](Dockerfile.broker), [`Dockerfile.kernel`](Dockerfile.kernel) | The two attested images |
+| [The hello example](examples/hello_glassbox/README.md) | The reference example. Not part of any attested image |
+| [`GLASSBOX_EXPORT_MANIFEST.json`](GLASSBOX_EXPORT_MANIFEST.json) | The commit this was cut from, the SHA-256 of every file, and every file that differs from that commit, with the reason |
+
+Some names, such as `threadline` and `graph.db`, come from the first product that used this code. They are part of
+signed formats and stored keys, so they stay.
+
+## Security
+
+Threat model and known limits: [SECURITY.md](SECURITY.md). Up to $2,000 in rewards: [BOUNTY.md](BOUNTY.md). Please
+report privately, through this repository's **Security** tab or to security@byblio.ai.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE).
+[Apache-2.0](LICENSE)

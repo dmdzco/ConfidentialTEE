@@ -1,0 +1,58 @@
+# syntax=docker.io/docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+# The key broker: one static binary and the two signed trust documents, nothing else.
+#
+#   docker buildx build --platform linux/amd64 -f Dockerfile.broker --build-context trust=<folder> \
+#     --build-arg SOURCE_DATE_EPOCH=<commit time> --build-arg TL_BROKER_ROOTS_SHA256=<hex> --build-arg TL_BROKER_POLICY_SHA256=<hex> \
+#     --output type=oci,dest=broker.tar,rewrite-timestamp=true .
+#
+# <folder> holds roots-v1.json and worker-policy.json. Both are public and signed; the hashes pin which ones this image accepts.
+
+# `--build-context trust=` takes this empty stage's place. Without it the COPY below fails, and no image named `trust` is ever pulled.
+FROM scratch AS trust
+
+# The version in rust-toolchain.toml. Index digest from Docker Hub's registry API. The image brings musl and a C compiler, which `ring` needs.
+FROM docker.io/library/rust:1.100.1-alpine3.23@sha256:3157e5819a3f58357087727fe303b55d8a135258d965fc99ad6060f33dd870c3 AS build
+ARG SOURCE_DATE_EPOCH
+ENV CARGO_INCREMENTAL=0 \
+    CARGO_HOME=/cargo \
+    ZERO_AR_DATE=1 \
+    CFLAGS="-ffile-prefix-map=/src=/s -ffile-prefix-map=/cargo=/c" \
+    RUSTFLAGS="--remap-path-prefix=/src=/s --remap-path-prefix=/cargo=/c -C link-arg=-Wl,--build-id=none"
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+# The only step with a network. Cargo.lock holds the hash of every crate it may bring.
+RUN cargo fetch --locked --target x86_64-unknown-linux-musl
+RUN --network=none cargo build --release --locked --offline --target x86_64-unknown-linux-musl --package tl-key-broker --bin tl-key-broker \
+ && install -D -m 0555 target/x86_64-unknown-linux-musl/release/tl-key-broker /out/tl-key-broker
+# Install trust files via `install -D -m 0444` so parent dirs (/etc, /etc/tl) keep 0755 traverse bits for USER 10001:10001
+# (BuildKit's `COPY --chmod=0444` onto `FROM scratch` creates parent dirs as 0444, which blocks non-root traversal).
+COPY --from=trust roots-v1.json worker-policy.json /tmp/trust/
+RUN --network=none install -D -m 0444 /tmp/trust/roots-v1.json /out/etc/tl/roots-v1.json \
+ && install -D -m 0444 /tmp/trust/worker-policy.json /out/etc/tl/worker-policy.json
+
+FROM scratch AS broker
+ARG SOURCE_DATE_EPOCH
+ARG TL_BROKER_ROOTS_SHA256
+ARG TL_BROKER_POLICY_SHA256
+COPY --from=build /out/etc /etc
+COPY --from=build /out/tl-key-broker /tl-key-broker
+# Every setting is part of the attested image. The broker does not start if a hash is empty or wrong, or if the VM's metadata has no
+# attribute `tl-relay-token`. It needs no mount, so the launch policy below allows none.
+ENV TL_BROKER_ROOTS_PATH=/etc/tl/roots-v1.json \
+    TL_BROKER_ROOTS_SHA256=${TL_BROKER_ROOTS_SHA256} \
+    TL_BROKER_POLICY_PATH=/etc/tl/worker-policy.json \
+    TL_BROKER_POLICY_SHA256=${TL_BROKER_POLICY_SHA256}
+LABEL "tee.launch_policy.allow_cmd_override"="false" \
+      "tee.launch_policy.allow_env_override"="" \
+      "tee.launch_policy.allow_capabilities"="false" \
+      "tee.launch_policy.allow_cgroups"="false" \
+      "tee.launch_policy.log_redirect"="never" \
+      "tee.launch_policy.monitoring_memory_allow"="never" \
+      "org.threadline.role"="key-broker"
+# The same user as the Python broker, Dockerfile.key-broker. On Confidential Space 261100 this user was seen to reach the launcher's
+# socket (audits/2026-11-28/gcp-tee-hardware-lab.json). No other user but root is known to, and the broker needs nothing from root.
+USER 10001:10001
+EXPOSE 8443
+ENTRYPOINT ["/tl-key-broker"]
+CMD []

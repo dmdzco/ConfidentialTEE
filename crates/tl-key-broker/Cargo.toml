@@ -1,0 +1,17 @@
+[package]
+name = "tl-key-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "In-memory key broker: attested challenge, park, one release per worker VM, cancel"
+
+[dependencies]
+libc.workspace = true
+ring.workspace = true
+tl-tee-core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls-pki-types.workspace = true

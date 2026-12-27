@@ -1,0 +1,500 @@
+// CoreBridgeTests.swift — every entrypoint and operation of tl_ffi.h, called for real in libtl_ffi.a.
+import CThreadlineFFI
+import CryptoKit
+import Foundation
+import Testing
+
+@testable import ThreadlineTCBClient
+
+/// Every suite of this package, one test at a time: the core's tables of nonces and streams belong to the process, and one
+/// test here fills them.
+@Suite(.serialized) enum TCBClientTests {}
+
+extension TCBClientTests { @Suite struct CoreBridgeTests {
+    let oneMiB = 1_048_576
+
+    // MARK: Trust
+
+    @Test func trustBundleVerifiesUnderThePinnedRootsOnly() throws {
+        let world = try TestWorld()
+        let documents = try world.documents()
+        let trust = try world.bridge(documents).verifyTrustBundle(floor: TLTrustFloor(), now: now)
+        #expect(trust.policyVersion == 5 && trust.brokerReleaseVersion == 2)
+        #expect(trust.policySha256 == world.policySHA256)
+        #expect(trust.policyRekorIndex == 0 && trust.brokerRekorIndex == 0)
+
+        let wrongPin = try world.bridge(documents, pin: String(repeating: "00", count: 32))
+        #expect(throws: TLCoreError.trust) {
+            try wrongPin.verifyTrustBundle(floor: TLTrustFloor(), now: now)
+        }
+        for pin in ["", "00", world.rootsSHA256.uppercased(), world.rootsSHA256 + "0"] {
+            #expect(throws: TLCoreError.invalidArgument) { try world.bridge(documents, pin: pin) }
+        }
+    }
+
+    @Test func trustBundleRefusesOldReleasesExpiryAndProofsOfOtherDocuments() throws {
+        let world = try TestWorld()
+        let good = try world.documents()
+        func refuse(_ documents: TLTrustDocuments, _ floor: TLTrustFloor = TLTrustFloor(), at time: Int64 = now) {
+            #expect(throws: TLCoreError.trust) {
+                try world.bridge(documents).verifyTrustBundle(floor: floor, now: time)
+            }
+        }
+        refuse(good, TLTrustFloor(minPolicyVersion: 6))
+        refuse(good, TLTrustFloor(minBrokerReleaseVersion: 3))
+        refuse(good, at: now + 41 * 86_400)
+        // Each proof is genuine, but for the other release.
+        var swapped = good
+        (swapped.policyRekor, swapped.brokerRekor) = (good.brokerRekor, good.policyRekor)
+        refuse(swapped)
+        // A proof from a log the roots do not name.
+        var foreign = good
+        foreign.policyRekor = try TestWorld().documents().policyRekor
+        refuse(foreign)
+        // A proof whose sibling hash was changed.
+        var broken = good
+        var proof = try J(parsing: good.policyRekor)
+        proof["inclusion_proof_hashes_b64"] = .list([.b64(Data(repeating: 0, count: 32))])
+        broken.policyRekor = proof.data
+        refuse(broken)
+    }
+
+    // MARK: Nonce and grant
+
+    @Test func grantSealsToTheAttestedBrokerAndSpendsTheNonce() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        #expect(isLowercaseHex64(nonce.nonceHex))
+        let evidence = try job.broker.evidence(for: nonce)
+        let grant = try job.seal(nonce: nonce, evidence: evidence)
+
+        let opened = try job.broker.open(grant)
+        #expect(opened.bundleKeys == ["bundle-1": job.bundle.memberKey.withUnsafeBytes { Data($0) }])
+        #expect(opened.clientExportKey == job.clientKey.publicKey && opened.maxInstances == 2)
+        #expect(opened.inputManifestSha256 == job.terms.inputManifestSha256)
+        #expect(opened.images == [workerImage] && opened.weights == [weights])
+        #expect(grant.job.brokerBootID == bootID)  // from the broker's own evidence: the caller names none
+        #expect(grant.job.brokerSignPublicKey == job.broker.signing.publicKey.rawRepresentation)
+        #expect(grant.job.terms == job.terms && grant.job.parkedAt == now)
+        let stored = try JSONEncoder().encode(grant.job)
+        #expect(try JSONDecoder().decode(TLParkedJob.self, from: stored) == grant.job)
+
+        #expect(throws: TLCoreError.nonce) { try job.seal(nonce: nonce, evidence: evidence) }
+        // The broker answered the first nonce, so its evidence does not fit another.
+        let other = try TLCoreBridge.beginNonce(now: now)
+        #expect(throws: TLCoreError.attestation) { try job.seal(nonce: other, evidence: evidence) }
+        #expect(throws: TLCoreError.nonce) { try TLCoreBridge.beginNonce(now: .max) }
+    }
+
+    /// S1: what this Mac knows to be revoked gets no keys, and the refusal costs nothing.
+    @Test func aRevokedBrokerWorkerImageOrWeightsGetNoGrantAndLeaveTheNonce() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        let evidence = try job.broker.evidence(for: nonce)
+        for floor in [
+            TLTrustFloor(revokedImageDigests: [digest("ee"), brokerImage]),
+            TLTrustFloor(revokedImageDigests: [workerImage]), TLTrustFloor(revokedWeightsHashes: [weights]),
+            TLTrustFloor(revokedWeightsHashes: [String(weights.dropFirst("sha256:".count))]),
+        ] {
+            #expect(throws: TLCoreError.revoked) { try job.seal(nonce: nonce, evidence: evidence, floor: floor) }
+        }
+        let unrelated = TLTrustFloor(revokedImageDigests: [digest("ee")], revokedWeightsHashes: [digest("ee")])
+        _ = try job.seal(nonce: nonce, evidence: evidence, floor: unrelated)  // the same nonce still works
+    }
+
+    /// Fields that a relay adds to the broker's answer must not become fields of the request.
+    @Test func aMalformedAttestAnswerNeverReachesTheRequest() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        let good = try job.broker.evidence(for: nonce)
+        let malformed = [
+            Data(), Data([4]), Data([3]) + good.dropFirst(), good.dropLast(), good + Data([0]),
+            good + W.bytes(Data(repeating: 9, count: 32)).data, Data([4, 0xff, 0xff, 0xff, 0xff]),
+            wire([.bytes(Data([0xff, 0xfe])), .bytes(Data())]), Data("{}".utf8),
+        ]
+        for answer in malformed {
+            #expect(throws: TLCoreError.malformedAnswer) { try job.seal(nonce: nonce, evidence: answer) }
+        }
+        _ = try job.seal(nonce: nonce, evidence: good)
+    }
+
+    @Test func aKeyOfTheWrongSizeIsRefusedBeforeTheNonceIsSpent() throws {
+        let job = try TestJob()
+        let nonce = try TLCoreBridge.beginNonce(now: now)
+        let evidence = try job.broker.evidence(for: nonce)
+        for size in [0, 31, 33] {
+            let keys = ["bundle-1": SecretBytes(zeroed: size)]
+            #expect(throws: TLCoreError.invalidArgument) {
+                try job.seal(nonce: nonce, evidence: evidence, bundleKeys: keys)
+            }
+        }
+        _ = try job.seal(nonce: nonce, evidence: evidence)
+    }
+
+    @Test func grantMayNotExceedTheSignedPolicy() throws {
+        let job = try TestJob()
+        let changes: [(inout TLJobTerms) -> Void] = [
+            { $0.notAfter = now + 3601 }, { $0.allowedImageDigests = [digest("ee")] },
+            { $0.allowedWeightsHashes = [digest("ee")] },
+            { $0.tenantID = String(repeating: "0c", count: 32) },
+        ]
+        for change in changes {
+            var terms = job.terms
+            change(&terms)
+            let nonce = try TLCoreBridge.beginNonce(now: now)
+            let evidence = try job.broker.evidence(for: nonce)
+            #expect(throws: TLCoreError.crypto) {
+                try job.seal(nonce: nonce, evidence: evidence, terms: terms)
+            }
+        }
+    }
+
+    // MARK: A whole job
+
+    /// The C ABI's sealer writes input bundles and its opener reads results, under different AADs, so the
+    /// round trip goes through the worker, which opens the one and seals the other.
+    @Test(arguments: [[], [5], [1_048_576], [1_048_576, 7]] as [[Int]])
+    func jobRoundTripsFromSealerToOpener(sizes: [Int]) throws {
+        let input = sizes.reduce(into: Data()) { $0 += Data(repeating: UInt8($1 % 251), count: $1) }
+        let job = try TestJob(input: input)
+        #expect(job.bundle.meta.chunkCount == UInt64(input.count / oneMiB + 1))
+        #expect(job.bundle.meta.totalCiphertextBytes == UInt64(job.inputCiphertext.count))
+        #expect(job.bundle.meta.ciphertextSha256 == hex(sha256(job.inputCiphertext)))
+
+        let grant = try job.park()
+        let output = [Data(repeating: 1, count: oneMiB), Data(repeating: 2, count: oneMiB), input.suffix(9), Data()]
+            .filter { !$0.isEmpty } + [Data()]
+        let (documents, ciphertext) = try job.run(grant, output: output)
+        let result = try job.collect(documents, grant.job)
+        #expect(result.imageDigest == workerImage && result.weightsHash == weights)
+        #expect(result.runtimeManifestHash == runtimeHash && result.instanceId == instance && result.job == grant.job)
+        #expect(result.manifestSha256Hex == hex(sha256(documents.manifest)))
+        #expect(result.members.keys.sorted() == [TestJob.member] && result.memberKeys[TestJob.member]?.count == 32)
+
+        // By hand, down to the empty last chunk, which is TL_OK with no bytes.
+        let opener = try TLOpener(result, member: TestJob.member)
+        for (sealed, plain) in zip(ciphertext, output) { #expect(try opener.openChunk(sealed) == plain) }
+        try opener.finish()
+        #expect(throws: TLCoreError.closed) { try opener.finish() }
+    }
+
+    @Test func openerReturnsAWholeMemberOnlyWhenAllOfItIsThere() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let output = [Data(repeating: 7, count: oneMiB), Data("the end".utf8)]
+        let (documents, chunks) = try job.run(grant, output: output)
+        let result = try job.collect(documents, grant.job)
+        func open(_ ciphertext: Data) throws -> Data {
+            try TLOpener(result, member: TestJob.member).open(ciphertext)
+        }
+        #expect(try open(chunks[0] + chunks[1]) == output[0] + output[1])
+
+        for at in [0, oneMiB + 15, oneMiB + 16, oneMiB + 16 + 22] {
+            var tampered = chunks[0] + chunks[1]
+            tampered[at] ^= 1
+            #expect(throws: TLCoreError.crypto) { try open(tampered) }
+        }
+        #expect(throws: TLCoreError.crypto) { try open(chunks[0]) }  // truncated
+        #expect(throws: TLCoreError.crypto) { try open(chunks[1] + chunks[0]) }
+        #expect(throws: TLCoreError.crypto) { try open(Data([1, 2, 3])) }
+        #expect(throws: TLCoreError.crypto) { try open(chunks[0] + chunks[1] + chunks[1]) }
+        #expect(throws: TLCoreError.crypto) { try open(job.inputCiphertext) }  // an input is not a result
+        #expect(throws: TLCoreError.invalidArgument) {
+            try TLOpener(result, member: "other.db")
+        }
+        let otherKey = result.replacing(keys: [TestJob.member: job.bundle.memberKey])
+        #expect(throws: TLCoreError.crypto) { try TLOpener(otherKey, member: TestJob.member) }
+        // The keys are bound to the job: with another one's terms nothing opens.
+        var job2 = grant.job
+        job2.terms.jobID = "job-2"
+        let otherJob = result.replacing(job: job2)
+        #expect(throws: TLCoreError.crypto) {
+            try TLOpener(otherJob, member: TestJob.member).open(chunks[0] + chunks[1])
+        }
+    }
+
+    /// S4: a JSON decoder that turned `a_b` into `aB` once renamed members and gave two of them one key.
+    @Test func memberNamesArriveExactlyAsTheWorkerSignedThem() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let names = ["graph_updates.json", "graphUpdates.json", "a_b", "aB", "A_B"]
+        let plain = Dictionary(uniqueKeysWithValues: names.map { ($0, [Data("this is \($0)".utf8)]) })
+        let (documents, ciphertexts) = try job.run(grant, members: plain)
+        let result = try job.collect(documents, grant.job)
+        #expect(Set(result.members.keys) == Set(names) && Set(result.memberKeys.keys) == Set(names))
+        for name in names {
+            #expect(try TLOpener(result, member: name).open(ciphertexts[name]![0]) == plain[name]![0])
+        }
+    }
+
+    /// S11: a result that no bridge verified cannot be made, not even from a file.
+    @Test func aVerifiedResultCannotBeDecoded() {
+        #expect(!((TLVerifiedResult.self as Any.Type) is any Decodable.Type))
+        #expect(!((SecretBytes.self as Any.Type) is any Decodable.Type))
+    }
+
+    // MARK: Collection
+
+    @Test func revokedImageOrWeightsRefuseAResultThatWasOnceAllowed() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let (documents, _) = try job.run(grant, output: [Data("x".utf8)])
+        for floor in [
+            TLTrustFloor(revokedImageDigests: [digest("ee"), workerImage]),
+            TLTrustFloor(revokedWeightsHashes: [weights]),
+            TLTrustFloor(revokedWeightsHashes: [String(weights.dropFirst("sha256:".count))]),
+        ] {
+            #expect(throws: TLCoreError.revoked) { try job.collect(documents, grant.job, floor: floor) }
+        }
+        let unrelated = TLTrustFloor(revokedImageDigests: [digest("ee")], revokedWeightsHashes: [digest("ee")])
+        _ = try job.collect(documents, grant.job, floor: unrelated)
+        #expect(throws: TLCoreError.crypto) {
+            try job.collect(documents, grant.job, floor: TLTrustFloor(revokedImageDigests: ["latest"]))
+        }
+        // Another job's receipt is a mismatch, even with its image revoked.
+        var other = grant.job
+        other.grantDigest = String(repeating: "56", count: 32)
+        let revoked = TLTrustFloor(revokedImageDigests: [workerImage])
+        #expect(throws: TLCoreError.crypto) { try job.collect(documents, other, floor: revoked) }
+    }
+
+    @Test func aFloorRaisedDuringAJobStopsNewJobsButNotItsCollection() throws {
+        let job = try TestJob()
+        let grant = try job.park(floor: TLTrustFloor(minPolicyVersion: 5, minBrokerReleaseVersion: 2))
+        #expect(grant.job.minPolicyVersion == 5 && grant.job.minBrokerReleaseVersion == 2)
+        let (documents, _) = try job.run(grant, output: [Data("x".utf8)])
+
+        var today = TLTrustFloor(minPolicyVersion: 6, minBrokerReleaseVersion: 3, revokedImageDigests: [digest("ee")])
+        #expect(throws: TLCoreError.trust) { try job.park(floor: today) }
+        #expect(try job.collect(documents, grant.job, floor: today).job.terms == job.terms)
+        today.revokedImageDigests.insert(workerImage)
+        #expect(throws: TLCoreError.revoked) { try job.collect(documents, grant.job, floor: today) }
+        today.revokedImageDigests = []
+        today.revokedWeightsHashes = [weights]
+        #expect(throws: TLCoreError.revoked) { try job.collect(documents, grant.job, floor: today) }
+
+        // The versions recorded at park time are enforced, not just stored.
+        for change in [{ $0.minPolicyVersion = 6 }, { $0.minBrokerReleaseVersion = 3 }] as [(inout TLParkedJob) -> Void] {
+            var parked = grant.job
+            change(&parked)
+            #expect(throws: TLCoreError.trust) { try job.collect(documents, parked) }
+        }
+    }
+
+    @Test func collectionRefusesChangedDocumentsOtherKeysAndLateTokens() throws {
+        let job = try TestJob()
+        let grant = try job.park()
+        let (good, _) = try job.run(grant, output: [Data("x".utf8)])
+        let changes: [(inout TLResultDocuments) -> Void] = [
+            { $0.receipt[40] ^= 1 }, { $0.receipt[$0.receipt.count - 1] ^= 1 }, { $0.manifest[40] ^= 1 },
+            { $0.manifest[$0.manifest.count - 1] ^= 1 }, { $0.wrappedArtifactKeys[40] ^= 1 },
+        ]
+        for change in changes {
+            var changed = good
+            change(&changed)
+            #expect(throws: TLCoreError.crypto) { try job.collect(changed, grant.job) }
+        }
+        var token = good
+        token.workerJWT = try job.world.token(worker: true, issued: now + 55, nonces: [Data(count: 32)])
+        #expect(throws: TLCoreError.attestation) { try job.collect(token, grant.job) }
+        #expect(throws: TLCoreError.attestation) { try job.collect(good, grant.job, at: now + 31 * 86_400) }
+
+        let stranger = try TEEKeyStoreV3(store: MemoryStore(), wrapper: nil).loadOrCreateClientKey()
+        #expect(throws: TLCoreError.crypto) {
+            try job.world.bridge(job.documents).verifyReceiptAndManifest(
+                good, for: grant.job, clientExportKey: stranger.secret(), floor: TLTrustFloor(), now: now + 100)
+        }
+        let wrongPin = try job.world.bridge(job.documents, pin: String(repeating: "00", count: 32))
+        #expect(throws: TLCoreError.trust) {
+            try wrongPin.verifyReceiptAndManifest(
+                good, for: grant.job, clientExportKey: job.clientKey.secret(), floor: TLTrustFloor(), now: now + 100)
+        }
+    }
+
+    // MARK: Streams and handles
+
+    @Test func onlyTheLastChunkMayBeShortAndNoneMayBeLong() throws {
+        let sealer = try newSealer()
+        for size in [0, 1, oneMiB - 1, oneMiB + 1] {
+            #expect(throws: TLCoreError.invalidArgument) {
+                try sealer.sealChunk(Data(count: size), isFinal: false)
+            }
+        }
+        #expect(throws: TLCoreError.invalidArgument) {
+            try sealer.sealChunk(Data(count: oneMiB + 1), isFinal: true)
+        }
+        #expect(try sealer.sealChunk(Data(count: oneMiB), isFinal: false).count == oneMiB + 16)
+        #expect(try sealer.sealChunk(Data(), isFinal: true).count == 16)
+        #expect(throws: TLCoreError.crypto) { try sealer.sealChunk(Data(), isFinal: true) }
+        // The refused chunks took no index.
+        #expect(try sealer.finish().meta.chunkCount == 2)
+        #expect(throws: TLCoreError.crypto) { try newSealer(bundle: "no/slash") }
+
+        let unfinished = try newSealer()
+        #expect(throws: TLCoreError.crypto) { try unfinished.finish() }
+        #expect(throws: TLCoreError.closed) { try unfinished.finish() }
+    }
+
+    /// A second `seal` on the same stream would return a bundle without the chunks of the first.
+    @Test func aFailedSealClosesTheSealer() throws {
+        let sealer = try newSealer()
+        let raw = try sealer.stream.withHandle { $0 }
+        _ = try sealer.sealChunk(Data(), isFinal: true)
+        #expect(throws: TLCoreError.crypto) { try sealer.seal(Data(count: oneMiB + 1)) }
+        #expect(tl_stream_drop(raw) == TL_ERR_HANDLE_NOT_FOUND)
+        #expect(throws: TLCoreError.closed) { try sealer.seal(Data("again".utf8)) }
+        #expect(throws: TLCoreError.closed) { try sealer.finish() }
+    }
+
+    @Test func closedStreamsRefuseEveryCallAndLeaveNothingInTheCore() throws {
+        var written = 0
+        let sealer = try newSealer()
+        let raw = try sealer.stream.withHandle { $0 }
+        // A sealer does not open.
+        #expect(tl_stream_chunk(raw, TL_CHUNK_OPEN, nil, 0, nil, 0, &written) == TL_ERR_HANDLE_NOT_FOUND)
+        sealer.close()
+        sealer.close()
+        #expect(tl_stream_drop(raw) == TL_ERR_HANDLE_NOT_FOUND)
+        #expect(throws: TLCoreError.closed) { try sealer.sealChunk(Data(), isFinal: true) }
+        #expect(throws: TLCoreError.closed) { try sealer.finish() }
+
+        // Going out of scope drops the stream too.
+        var scoped: TLSealer? = try newSealer()
+        let scopedRaw = try #require(try scoped?.stream.withHandle { $0 })
+        scoped = nil
+        #expect(tl_stream_drop(scopedRaw) == TL_ERR_HANDLE_NOT_FOUND)
+
+        // So does the core losing the stream first: an error, not a crash.
+        let orphan = try newSealer()
+        #expect(tl_stream_drop(try orphan.stream.withHandle { $0 }) == TL_OK)
+        #expect(throws: TLCoreError.handleNotFound) { try orphan.sealChunk(Data(), isFinal: true) }
+    }
+
+    @Test func fullTableIsCapacityAndDroppingMakesRoom() throws {
+        var sealers: [TLSealer] = []
+        #expect(throws: TLCoreError.capacity) {
+            for _ in 0...128 { sealers.append(try newSealer()) }
+        }
+        #expect(sealers.count == 128)
+        sealers.removeAll()
+        _ = try newSealer()
+    }
+
+    @Test func oneSealerServesManyThreadsOneChunkAtATime() async throws {
+        let sealer = try newSealer()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<16 {
+                group.addTask { _ = try sealer.sealChunk(Data(count: 1_048_576), isFinal: false) }
+            }
+            try await group.waitForAll()
+        }
+        _ = try sealer.sealChunk(Data(), isFinal: true)
+        #expect(try sealer.finish().meta.chunkCount == 17)
+    }
+
+    @Test func anAnswerBufferThatIsTooSmallIsRefusedBeforeAnythingChanges() throws {
+        let sealer = try newSealer()
+        let raw = try sealer.stream.withHandle { $0 }
+        _ = try sealer.sealChunk(Data("x".utf8), isFinal: true)
+        let room = Int(TL_MAX_ANSWER_BYTES)
+        var (small, written) = ([UInt8](repeating: 0, count: room - 1), 0)
+        #expect(tl_stream_finish(raw, &small, small.count, &written) == TL_ERR_BUFFER_TOO_SMALL && written == room)
+        // With no room for the answer no nonce is made either: 300 would fill the table of 256.
+        let request = [UInt8](wire([.int(now)]))
+        for _ in 0..<300 {
+            let status = tl_call(TL_OP_NONCE_BEGIN, request, request.count, &small, small.count, &written)
+            #expect(status == TL_ERR_BUFFER_TOO_SMALL && written == room)
+        }
+        #expect(tl_call(99, request, request.count, nil, 0, &written) == TL_ERR_BUFFER_TOO_SMALL)
+        _ = try TLCoreBridge.beginNonce(now: now)
+        #expect(small.allSatisfy { $0 == 0 })
+        #expect(try sealer.finish().meta.chunkCount == 1)
+    }
+
+    // MARK: Chain, statuses and secrets
+
+    @Test func chainOnlyMovesForwardByOne() throws {
+        let (a, b) = (String(repeating: "aa", count: 32), String(repeating: "bb", count: 32))
+        let one = try TLCoreBridge.advanceChain(TLChainState(), seq: 1, prevManifestHash: nil, manifestHash: a)
+        #expect(one == TLChainState(lastSeq: 1, lastManifestHash: a))
+        let two = try TLCoreBridge.advanceChain(one, seq: 2, prevManifestHash: a, manifestHash: b)
+        #expect(two == TLChainState(lastSeq: 2, lastManifestHash: b))
+        for (seq, prev) in [(1, nil), (2, a), (4, b), (3, a), (3, nil)] as [(UInt64, String?)] {
+            #expect(throws: TLCoreError.trust, "\(seq)") {
+                try TLCoreBridge.advanceChain(two, seq: seq, prevManifestHash: prev, manifestHash: b)
+            }
+        }
+    }
+
+    @Test func everyStatusInTheHeaderHasItsOwnError() {
+        let expected: [Int32: TLCoreError] = [
+            TL_ERR_INVALID_ARG: .invalidArgument, TL_ERR_CRYPTO: .crypto,
+            TL_ERR_BUFFER_TOO_SMALL: .bufferTooSmall(needed: 21), TL_ERR_HANDLE_NOT_FOUND: .handleNotFound,
+            TL_ERR_PANIC: .panic, TL_ERR_TRUST: .trust, TL_ERR_ATTEST: .attestation,
+            TL_ERR_CAPACITY: .capacity, TL_ERR_NONCE: .nonce, TL_ERR_REVOKED: .revoked, -11: .unknownStatus(-11),
+        ]
+        #expect(expected.count == 11)
+        for (status, error) in expected { #expect(TLCoreError(status: status, needed: 21) == error) }
+        #expect(throws: TLCoreError.unknownStatus(1)) { try TLCoreError.check(1) }
+    }
+
+    @Test func requestsAreWrittenAsTheHeaderSaysAndGrowWithoutLosingAByte() throws {
+        let key = SecretBytes(copying: Data(0..<32))
+        let long = Data(repeating: 7, count: 100_000)
+        var request = RequestWriter()
+        request.time(-2)
+        try request.optional(nil)
+        try request.optional("x/\"\n")
+        try request.texts(["é", ""])
+        let first = request.buffer
+        try request.bytes(long)
+        try request.keys(["b.1": key, "b-2": key, "B": key])
+        let fields: [W] = [.raw(key.withUnsafeBytes { Data($0) })]
+        let expected = wire([
+            .int(-2), .opt(nil), .opt("x/\"\n"), .texts(["é", ""]), .bytes(long),
+            .map(["b.1": fields, "b-2": fields, "B": fields]),
+        ])
+        #expect(first !== request.buffer)  // it grew, and the outgrown buffer is wiped by its `deinit`
+        #expect(request.buffer.withUnsafeBytes { Data($0.prefix(request.count)) } == expected)
+        for size in [0, 31, 33] {
+            #expect(throws: TLCoreError.invalidArgument) { try request.key(Data(count: size)) }
+        }
+        #expect(request.count == expected.count)
+
+        zeroize(key.buffer)
+        #expect(key.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+        var data = Data(repeating: 7, count: 32)
+        data.zeroize()
+        #expect(data == Data(count: 32))
+    }
+
+    /// S5: the grant commits to these bytes, so only Rust writes them.
+    @Test func theInputManifestIsTheOneThatTheWorkerExpects() throws {
+        let hash = { (byte: String) in String(repeating: byte, count: 32) }
+        let meta = TLMemberMeta(
+            ciphertextSha256: hash("aa"), keySha256: hash("bb"), chunkCount: 1, totalCiphertextBytes: 16)
+        let fields: [W] = [.text(hash("aa")), .text(hash("bb")), .int(1), .int(16)]
+        let (manifest, digest) = try TLSealedBundle.inputManifest(["b2": meta, "b_10": meta, "b10": meta, "B": meta])
+        #expect(manifest == wire([.map(["B": fields, "b10": fields, "b2": fields, "b_10": fields])]))
+        #expect(digest == hex(sha256(manifest)))
+        for bundles in [[:], [".hidden": meta], ["no/slash": meta]] {
+            #expect(throws: TLCoreError.crypto) { try TLSealedBundle.inputManifest(bundles) }
+        }
+        let many = (0...128).reduce(into: [String: TLMemberMeta]()) { $0["b\($1)"] = meta }
+        #expect(throws: TLCoreError.crypto) { try TLSealedBundle.inputManifest(many) }
+    }
+
+    private func newSealer(bundle: String = "bundle-1") throws -> TLSealer {
+        try TLSealer(jobID: "job-1", tenantID: String(repeating: "ab", count: 32), bundleID: bundle)
+    }
+} }
+
+extension TLVerifiedResult {
+    /// What no caller outside this package can do: a result with another key or job.
+    fileprivate func replacing(job: TLParkedJob? = nil, keys: [String: SecretBytes]? = nil) -> TLVerifiedResult {
+        TLVerifiedResult(
+            job: job ?? self.job, manifestSha256Hex: manifestSha256Hex, imageDigest: imageDigest,
+            weightsHash: weightsHash, runtimeManifestHash: runtimeManifestHash, instanceId: instanceId,
+            members: members, memberKeys: keys ?? memberKeys)
+    }
+}

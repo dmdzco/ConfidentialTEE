@@ -1,0 +1,18 @@
+[package]
+name = "tl-tee-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared pure-Rust TEE cryptography, PKI attestation, Rekor, and v4 wire verification core"
+
+[dependencies]
+ring.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+x25519-dalek.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

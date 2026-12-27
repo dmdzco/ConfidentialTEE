@@ -1,0 +1,42 @@
+{
+  "aud": "",
+  "dbgstat": "disabled-since-boot",
+  "eat_nonce": [],
+  "eat_profile": "https://cloud.google.com/confidential-computing/confidential-space/docs/reference/token-claims",
+  "exp": 0,
+  "google_service_accounts": [],
+  "hwmodel": "GCP_INTEL_TDX",
+  "iat": 0,
+  "iss": "https://confidentialcomputing.googleapis.com",
+  "nbf": 0,
+  "oemid": 11129,
+  "secboot": true,
+  "submods": {
+    "confidential_space": {
+      "monitoring_enabled": { "memory": false },
+      "support_attributes": ["STABLE"]
+    },
+    "container": {
+      "args": ["/opt/tl/kernel"],
+      "env": { "HOSTNAME": "worker" },
+      "image_digest": "",
+      "image_reference": "us-docker.pkg.dev/example-project/tee/worker",
+      "restart_policy": "Never"
+    },
+    "gce": {
+      "instance_id": "1234567890",
+      "instance_name": "worker",
+      "project_id": "example-project",
+      "project_number": "1000000000",
+      "zone": "us-central1-a"
+    },
+    "nvidia_gpu": {
+      "cc_feature": "SPT",
+      "cc_mode": "ON",
+      "gpus": [{ "hwmodel": "GCP_NVIDIA_H100" }]
+    }
+  },
+  "swname": "CONFIDENTIAL_SPACE",
+  "swversion": ["261100"],
+  "tdx": { "tcb_status": "UpToDate" }
+}

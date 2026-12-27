@@ -1,0 +1,21 @@
+{
+  "closed_code": {
+    "sha256": "e35101ecc9933894f1af21cfb2965bcbe1670a264adfb9dfd4f0d68974f400fe",
+    "size": 12
+  },
+  "weights": {
+    "files": [
+      {
+        "path": "base/config.json",
+        "sha256": "1e28f6dba8456d2c98ef3da5bda8d2793bd76ef221a3bff70fa8d2beb0b8adc2",
+        "size": 14
+      },
+      {
+        "path": "base/model.safetensors",
+        "sha256": "64b91ca7fe644b145a842e1006d9709c2178300072b068ca382399e95536e646",
+        "size": 15
+      }
+    ]
+  },
+  "weights_hash": "sha256:de21ba3d84cec3f69b3417bee3a8993e44b17133bc987583ceadcc1c0b250d4c"
+}

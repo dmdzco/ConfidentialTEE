@@ -1,0 +1,23 @@
+[package]
+name = "tl-enclave-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PID 1 of the single-job worker VM: attest, open, sandbox, seal, wipe"
+
+[dependencies]
+libc.workspace = true
+ring.workspace = true
+tl-tee-core.workspace = true
+zeroize.workspace = true
+
+# `build.rs` reads the pins with the same strict JSON reader and SHA-256.
+[build-dependencies]
+tl-tee-core.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+tl-ffi.workspace = true
+tl-key-broker.workspace = true

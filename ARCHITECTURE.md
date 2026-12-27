@@ -1,103 +1,148 @@
 # Architecture
 
-This document follows one graph build from the Mac to the confidential worker and back, and names the code for each step. [CRYPTO_AND_ATTESTATION_SPEC.md](CRYPTO_AND_ATTESTATION_SPEC.md) has the exact formats. [SECURITY.md](SECURITY.md) has the trust assumptions and limits.
+Five pieces. Four are trusted, one is not.
 
----
+| # | Piece | Where it runs | Trusted |
+| --- | --- | --- | --- |
+| 1 | [`tl-tee-core`](crates/tl-tee-core/) | Inside all the others | Yes |
+| 2 | [`tl-key-broker`](crates/tl-key-broker/) | An Intel TDX VM without a GPU | Yes |
+| 3 | [`tl-enclave-kernel`](crates/tl-enclave-kernel/) and [`box_stub.py`](stub/box_stub.py) | A TDX VM with one H100 | Yes |
+| 4 | [`tl-ffi`](crates/tl-ffi/) and [`swift/`](swift/README.md) | The client's machine | Yes, by the client |
+| 5 | [`orchestrator.py`](orchestrator/orchestrator.py), storage, network, scheduler | Anywhere | **No** |
 
-## 1. The Mac Verifies the Broker and Parks Its Keys
+## 1. `tl-tee-core`: every format and every check
 
-Code: `macapp/Sources/ThreadlineTEECore/`
+No I/O, no clock, no `unsafe` (`forbid(unsafe_code)`). All cryptography comes from `ring`, `rustls-webpki` and
+`x25519-dalek`.
 
-1. **Check the signed files.** `ProductionRootsLock` compares `roots-v1.json` with a compiled-in hash. `ReleaseTrustPolicy` and `BrokerReleasePolicy` check the root signatures, expiry and minimum versions of `signed-policy.json` and `signed-broker-release.json`. `RekorInclusionVerifier` checks their Rekor proofs offline.
-2. **Check the broker.** The Mac calls `GET /v1/teegen/broker/attestation`, which the scheduler relays. `BrokerAttestationVerifier` checks Google's signature on the token, the platform claims, the broker's image digest and two nonces. The nonces bind the Mac's challenge and the broker's identity: its boot ID, X25519 and Ed25519 public keys, and active worker policy. That policy must be the one that the Mac verified in step 1.
-3. **Encrypt and park.** The Mac encrypts its messages with ChaCha20-Poly1305 and uploads the ciphertext. `ParkGrantSealer` signs a grant that names the job and the images and weights the user accepts, and seals the input keys to the broker with HPKE.
+- `wire`: the v4 binary format. Each document lists its fields once, and that list both writes and reads it.
+- `attest`: Confidential Space tokens with a certificate chain (`x5c`), checked up to a pinned root.
+- `trust`: pinned root keys, threshold-signed worker policy and broker release, version floors, Rekor inclusion proofs.
+- `stream`: files as sequences of authenticated chunks.
+- `crypto`, `json`: thin wrappers, and a bounded reader for documents that others write.
 
-The Mac can now go offline. The broker (`tee/key_broker/state.py`) keeps the grant only in memory and removes expired grants every 30 seconds. If the broker restarts, all parked grants are lost and the Mac has to start again.
+## 2. `tl-key-broker`: holds a job's keys, gives them away once
 
-## 2. The Scheduler Finds a Worker
+One static binary in an image `FROM scratch`. It has no disk, no shell and no log of what it holds. Its keys are made at
+boot and live in memory, so a restart loses every parked job.
 
-Code: `tee/scheduler/`
+| Route | What it does |
+| --- | --- |
+| `GET /attest` | The broker's own attestation token, and a signed challenge with a fresh X25519 key |
+| `POST /park` | Takes a job's keys, sealed to that challenge and signed by the tenant |
+| `POST /release` | Checks a worker's token against the policy and the grant, burns the VM's `instance_id`, seals the keys to that VM and signs a receipt |
+| `POST /cancel` | Drops a job for the tenant who parked it, and says how many VMs already got the keys |
+| `GET /health` | For probes |
 
-The scheduler is a Cloud Run service. It keeps job records in Firestore and ciphertext in Cloud Storage, and starts and deletes `a3-highgpu-1g` VMs. It never has a decryption key.
+## 3. `tl-enclave-kernel`: PID 1 of a VM that serves one job
 
-It gives a worker up to four jobs at a time. In the standard mode (`shared_tee_v1`), at most four different people share one model-server generation. A fifth waits until the model server restarts. The code also has a mode for up to 16 people per generation, but the broker's entry point does not enable it.
+It is the first process of the worker VM. It forks every other program before it has a second thread, while there is
+nothing secret in memory:
 
-## 3. The Worker Boots
+| Program | User | Sees |
+| --- | ---: | --- |
+| Orchestrator | 10000 | The network and its end of the control channel. No job folder, no artifacts, no model |
+| vLLM | 10002 | The weights, the GPU, loopback. No job folder |
+| The box: `box_stub.py`, then the workload | 10010 | The job's folders and the pinned archive. No network, no `/proc`, no other process |
 
-Code: `tee/gen_perimeter/`, `tee_platform/src/tee_platform/perimeter/`
+Each gets its own mount and IPC namespaces, a new root with only the listed folders, no capabilities and a system-call
+filter. The box and the orchestrator also get their own PID namespace; the box and vLLM an empty network namespace.
 
-This all happens before the worker asks for any user's keys.
+`box_stub.py` is the first Python code in the box. It installs the system-call allowlist, tries the forbidden doors and
+stops if one opens, checks the archive's hash again, unpacks only plain `.py` files, and calls the workload.
 
-1. **Load the closed files.** The worker image has open code and `/opt/threadline/closed-pins.json`, which lists the path, size and SHA-256 of every closed weight file (46 `files-v1` entries for the Qwen 4 weights), and the size and SHA-256 of the closed code archive. The worker, `repro_build.py --role worker` and `verify_public_release.py --closed-pins` all fail closed if `weights.files` is empty or invalid. `artifact_loader.py` downloads the files from the storage bucket into `/opt/tl-artifacts` (outside `/tmp`, outside `PYTHONPATH`, and outside vLLM's writable scratch) and verifies them before any user keys are requested:
-   - The code archive (`closed-code/<sha256>.tar`) is verified as raw bytes and stored unopened.
-   - Each weight file (`weights.format: "files-v1"`, content-addressed at `weights/<sha256>`) is fetched directly as raw bytes into a `.partial` file, verified for exact size and SHA-256, and atomically renamed into `/opt/tl-artifacts/weights` (**no** unjailed tar parser touches the weights). Files are marked read-only (`0444`/`0555`), `model_files.py` checks that the model's base folder holds only `.safetensors` files and the 13 pinned public Qwen files, and the loader checks the hash of the whole weights folder (`weights_hash`).
-2. **Start the model server in a jail.** `server_jail.py` gives vLLM its own user, mount, network and IPC namespaces.
-   - **It gets:** loopback networking, `/opt/tl-artifacts/weights` (read-only), the GPU devices, a scratch folder (cleared on generation rollover), one folder for its socket, `/proc` mounted `nosuid,nodev,noexec` (keeping `/proc` writable because `libcuda` `cuInit(0)` returns CUDA error 304 on read-only `/proc`), and `/sys` plus containerd's `/proc/{sys,bus,fs,irq,sysrq-trigger}` masks read-only.
-   - **It does not get:** job folders, the attestation socket or the metadata server.
-   - **Its seccomp filter is a denylist.** It blocks new namespaces, mounts, `ptrace`, reads of other processes' memory, `bpf`, `io_uring` and similar calls, and all socket families except Unix, IPv4, IPv6 and netlink.
-3. **Test it.** `serving.py` sends a test request, and `cache_probe.py` checks the prompt cache.
+The box cannot open a socket. It asks PID 1 for one, and gets one end of a socket pair whose other end is `proxy.rs`. The
+proxy rebuilds every request from an allowlist of fields before vLLM sees it.
 
-## 4. The Worker Gets the Keys
+## 4. `tl-ffi` and `swift/`: the client
 
-Code: `tee/gen_perimeter/batch_supervisor.py`
+Four C functions ([`tl_ffi.h`](crates/tl-ffi/include/tl_ffi.h)): `tl_call` for every operation, and three for streams.
+Rust does every check. Swift owns the client's key (Keychain, wrapped by the Secure Enclave when there is one) and the
+record of the last accepted result, so an old result can never replace a newer one.
 
-1. The supervisor stops sending model requests, pauses the model server and every running job with `SIGSTOP`, and checks in `/proc` that they have stopped. A 15-second timer limits this pause. If it fires, the key-handling process is killed.
-2. A separate, short-lived process creates new X25519 and Ed25519 keys. It gets a Google attestation token that binds them, and checks the broker's attestation, signed release and Rekor proof against the `roots-v1.json` in its image.
-3. The broker checks the worker (`verifier.py`) and seals each job's keys to it. It also signs a receipt.
-4. The process decrypts each job's input into that job's folder and passes the Ed25519 signing seed to the supervisor through a pipe. It overwrites its copies of the input keys and exits. The other processes then continue.
+## 5. The orchestrator: untrusted on purpose
 
-## 5. The Closed Code Runs in a Jail
+It carries encrypted files between a bucket, the broker and PID 1. It holds no key. PID 1 checks every artifact, document
+and answer again, so the worst it can do is make the job fail.
 
-Code: `tee/gen_perimeter/box.py`, `tee_platform/src/tee_platform/perimeter/jail.py`
+## The life of a job
 
-Each job gets its own process, with no signing seed and no scheduler credentials. **Before** it opens the closed archive, it enters the jail:
+```text
+ client                      broker                       worker (PID 1)
+   |  1 nonce                   |                              |
+   |--------------------------->|                              |
+   |  token + signed challenge  |                              |
+   |<---------------------------|                              |
+   |  checks both against its   |                              |
+   |  pinned roots, policy and  |                              |
+   |  Rekor proofs              |                              |
+   |  2 keys, sealed + signed   |                              |
+   |--------------------------->|  3 nonce                     |
+   |                            |<-----------------------------|  artifacts match the pins,
+   |                            |  token + signed challenge    |  the model answers
+   |                            |----------------------------->|  checks the broker as the client did
+   |                            |  4 token: job, VM keys,      |
+   |                            |    weights, runtime manifest |
+   |                            |<-----------------------------|
+   |                            |  burns instance_id           |
+   |                            |  sealed keys + receipt       |
+   |                            |----------------------------->|  5 opens the input, runs the box,
+   |                            |                              |    seals the results, signs the
+   |  6 receipt, token, manifest, sealed keys, sealed files    |    manifest, wipes
+   |<----------------------------------------------------------|    and ends
+   |  checks all of it, opens the files, advances its chain
+```
 
-- new user, mount, network and IPC namespaces, with no network interface configured. There is no separate process namespace, but `/proc` is not visible;
-- a new, small root file system with read-only code and this job's folders (`work`, `in`, `uploads`, `tmp`), mounted `nosuid,nodev,noexec`;
-- no Linux capabilities, and no way to gain privileges;
-- a seccomp **allowlist**. New sockets, `fork`, `exec`, `ptrace`, mounts, namespaces and system statistics such as `statfs` and `sysinfo` are refused. Threads are allowed. The process is killed if it uses a non-x86-64 system call;
-- `/dev/null` for input and output, and one open connection to the model proxy.
+### Wire format
 
-`_try_the_doors()` then tries several forbidden actions and stops the job if one works. Only after that does `box.py` check the archive's hash again in RAM, unpack its regular `.py` files into a fresh temporary folder inside the jail and run them. The mount flags (`nosuid,nodev,noexec`) prevent `execve` from those folders, though seccomp already denies `execve` and permits `mmap`/`mprotect` for Python's runtime, so containment relies on the namespaces, empty network, read-only root and seccomp allowlist rather than `noexec`.
+Every message between our own programs is the version byte 4, then the fields in a fixed order. Integers are 64-bit
+big-endian. Texts, bytes, lists and maps start with a 32-bit length, and map keys ascend. Every value has exactly one
+encoding. A missing, extra or malformed field is an error, and **no other version is read**. A signed document ends in 64
+bytes of Ed25519 signature over its schema name and its body, so a signature over one kind of document never fits
+another.
 
-**The model proxy** (`JobScopedVLLMProxy` in `vllm.py`) runs outside the jail and is the job's only connection:
+JSON is left only where someone else decides the format: Google's tokens, Rekor entries, the signed trust documents,
+vLLM and the box's job file.
 
-- It allows two routes: list the models, and chat completions.
-- Messages must be text. Images, URLs, streaming, several answers per request, and JSON schemas that refer to something outside themselves are refused.
-- Unknown request fields are removed, and the cache salt is always set by the proxy.
-- Cache counts are removed from the answers.
-- Each job has its own access token, at most 256 connections, and a 120-second limit on silent connections.
+### Attestation
 
-## 6. Open Code Draws the Page
+A token must come from Google Confidential Space and chain to the pinned root. Among the claims that are checked: Intel
+TDX with an acceptable TCB status, secure boot, no debug, a minimum image version, `STABLE` support, memory monitoring
+off, no overridden command or environment, the exact container digest, project, zone and service account. A worker must
+also report exactly one H100 with confidential computing `ON`.
 
-Code: `tee/gen_perimeter/page.py`, `tee/dial_render/dial_pkg/`
+The nonces tie a token to what it is for. A broker's names its boot, its signing key and the worker policy it enforces. A
+worker's names the broker's challenge, the job, the VM's two public keys, the weights hash and the runtime manifest hash.
+A genuine token for anything else does not fit.
 
-The supervisor deletes any `graph.html` that the closed code left. A new process enters a second jail, this time with no connection at all, reads `graph.db` and draws the page. If this fails, the user gets the graph without the page.
+### Key release
 
-## 7. The Worker Seals the Results
+The broker verifies the token first. Under one lock it then checks that this `instance_id` is unused and that the
+client's grant allows this image and these weights, and marks the VM as burnt. A burnt VM gets no other job for 48 hours,
+and the kernel ends after one job anyway. A grant can allow a replacement VM, at most three in all.
 
-Code: `tee/gen_perimeter/sealer.py`, `tee_platform/src/tee_platform/core/crypto.py`
+### Files
 
-The worker encrypts each result file with new keys, seals those keys to the Mac's public key, and signs a manifest with its attested key. It uploads the results through the scheduler and deletes the job's folder. The files are `graph.db`, `graph-state.json` and, when present, `graph.html`, `telemetry.json` and `answers.bin`. The scheduler can read the manifest, which has the exact size and hash of each file.
+A file is split into chunks of 1 MiB, each sealed with ChaCha20-Poly1305 under a key made for that file alone. The
+associated data of each chunk holds what the file is, the chunk's index and whether it is the last. For a result that
+includes the image and weights that made it, the job, the tenant and the previous result. Cutting, reordering, swapping
+or extending a file therefore fails. What the opener returns is provisional until the whole file matches the signed
+manifest.
 
-## 8. The Mac Verifies and Decrypts
+### The control channel
 
-Code: `ParkGrantSealer.swift`, `BrokeredJobClient.swift`, `DirectJobKeyRelease.swift`
+PID 1 and the orchestrator share one Unix socket pair and a fixed script of three requests: load, attest, run. Files
+travel as open descriptors, never in a message. The first failure ends the script. There is no retry, no status request
+and no second job.
 
-The Mac checks the broker's receipt, then checks the worker's TDX and H100 attestation itself. It checks the manifest signature, the sequence number and the link to the previous result, and decrypts the files. If the broker's signed count of people on the machine is present, the app can show it.
+## Images and pins
 
-This check happens **after** the work is done. Before that, the broker decides whether a worker gets the keys, which is why the Mac attests the broker first.
+`build.rs` compiles the names, sizes and hashes of the workload, the runtime manifest and the weights into the kernel. A
+kernel without pins does not start, and nothing at run time can change them.
 
-The Mac app then automatically uploads a copy of your finished graph to your Backstory account. That is a normal server that can read it, and none of the protection described here covers it. See [Disclosure 5](SECURITY.md#disclosure-5-the-finished-graph-is-uploaded-outside-the-tee).
+[`.dockerignore`](.dockerignore) is an allowlist: a build context holds the manifests, the crates' sources, `box_stub.py`
+and `orchestrator.py`. Tests, documents and `examples/` stay out. Check it yourself:
 
----
-
-## Network and Storage
-
-Terraform: `tee/infra/gcp/stacks/`
-
-- **Worker and broker VMs** have no external IP address. Firewall rules deny all outgoing traffic except TCP 80 and 443 to Google's private API addresses (`199.36.153.8/30`). Port 80 is for a certificate download by Confidential Space. The worker accepts no incoming connections.
-- **The broker** has a fixed internal address and accepts connections only from the scheduler's subnet, on TCP port 8443.
-- **Storage:** the `bundles` and `results` buckets hold ciphertext, and the worker's account has no access to them. The `artifacts` bucket (provisioned outside `tee_gen`) holds the closed files, and `tee_gen` grants the worker's account read-only access without granting the untrusted scheduler write or delete access.
-
-The operator controls these settings and can change them. They are a second layer of defense. Confidentiality must not depend on them, which is why the jails and the attestation checks exist.
+```bash
+python3 examples/hello_glassbox/docker_context.py
+```

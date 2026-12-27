@@ -1,0 +1,23 @@
+# A package of its own, not a member of the workspace above: nothing here is in the root Cargo.toml or Cargo.lock.
+[package]
+name = "hello-glassbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Reference example: one job through the real client, broker and kernel, with a dummy workload"
+publish = false
+
+[workspace]
+
+[dependencies]
+tl-enclave-kernel = { path = "../../crates/tl-enclave-kernel" }
+tl-ffi = { path = "../../crates/tl-ffi" }
+tl-key-broker = { path = "../../crates/tl-key-broker" }
+tl-tee-core = { path = "../../crates/tl-tee-core" }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+# The test authority in crates/tl-tee-core/tests/testkit signs with these.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+ring = "0.17"
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }

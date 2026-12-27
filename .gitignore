@@ -1,21 +1,25 @@
-.DS_Store
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.venv/
-tee/venv/
-macapp/.build/
+# Builds
+target/
 .build/
 .swiftpm/
-tiny-demo-*/
-tiny-weights/
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfvars
+Package.resolved
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Never commit keys, credentials, workloads or weights
 .env
 .env.*
 *.pem
 *.key
+*.p12
+*.pfx
+closed-pins.json
+closed-code.tar
+*.safetensors
+*.gguf
+
+# Fuzzing leaves these behind
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/

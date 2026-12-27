@@ -1,0 +1,92 @@
+// Files.swift — files and folders that only this user can read, and the keys in one of them.
+import CryptoKit
+import Foundation
+import ThreadlineTCBClient
+
+/// Makes `folder` for this user alone. One that is there already must be a real folder of this user's, closed to others.
+func privateFolder(_ folder: URL) throws -> URL {
+    if mkdir(folder.path, 0o700) != 0, errno != EEXIST { throw CLIError("folder_not_created") }
+    var info = stat()
+    guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(), info.st_mode & 0o077 == 0
+    else { throw CLIError("folder_not_private") }
+    return folder
+}
+
+func read(_ file: URL) throws -> Data {
+    guard let data = try? Data(contentsOf: file) else { throw CLIError("file_unreadable") }
+    return data
+}
+
+func exists(_ file: URL) -> Bool {
+    var info = stat()
+    return lstat(file.path, &info) == 0
+}
+
+/// A new file that only this user can read. Never replaces one.
+func newFile(_ file: URL) throws -> FileHandle {
+    let descriptor = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard descriptor >= 0 else { throw CLIError(errno == EEXIST ? "file_exists" : "file_not_created") }
+    return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+}
+
+func write(_ data: Data, to file: URL) throws {
+    let handle = try newFile(file)
+    try handle.write(contentsOf: data)
+    try handle.close()
+}
+
+/// The next `count` bytes, or fewer at the end of the file.
+func next(_ count: Int, of handle: FileHandle) throws -> Data {
+    var chunk = Data()
+    while chunk.count < count, let part = try handle.read(upToCount: count - chunk.count), !part.isEmpty { chunk += part }
+    return chunk
+}
+
+/// Keeps small secrets as files in one private folder. The app uses the Keychain, which a command without the app's signature cannot.
+struct FolderStore: TEESecretStore {
+    let folder: URL
+
+    private func file(_ account: String) throws -> URL {
+        let plain = account.utf8.allSatisfy { $0 == 0x2e || $0 == 0x2d || (0x30...0x39).contains($0) || (0x61...0x7a).contains($0) }
+        guard plain, !account.hasPrefix(".") else { throw CLIError("account_name") }
+        return folder.appendingPathComponent(account)
+    }
+
+    func load(account: String) throws -> Data? {
+        let file = try file(account)
+        return exists(file) ? try read(file) : nil
+    }
+
+    func create(account: String, data: Data) throws -> Data {
+        do { try write(data, to: file(account)) } catch let error as CLIError where error == CLIError("file_exists") {}
+        return try read(file(account))
+    }
+
+    /// Replaces the item in one step.
+    func save(account: String, data: Data) throws {
+        let (file, new) = (try file(account), folder.appendingPathComponent(".new-\(UUID().uuidString)"))
+        try write(data, to: new)
+        guard rename(new.path, file.path) == 0 else { throw CLIError("file_not_replaced") }
+    }
+}
+
+/// The keys of one throwaway test tenant, and what it remembers about its results.
+struct TestKeys {
+    let tenantSeed: SecretBytes
+    let tenantID: String
+    let client: TEEClientKeyV3
+    let state: MonotonicSeqStoreV3
+
+    init(_ folder: URL) throws {
+        let store = FolderStore(folder: try privateFolder(folder))
+        let locks = folder.appendingPathComponent("locks")
+        let seed = try store.create(account: "tenant-seed", data: Curve25519.Signing.PrivateKey().rawRepresentation)
+        guard let tenant = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else { throw CLIError("tenant_key_invalid") }
+        tenantSeed = SecretBytes(copying: seed)
+        tenantID = hex(SHA256.hash(data: tenant.publicKey.rawRepresentation))
+        client = try TEEKeyStoreV3(store: store, wrapper: nil, locks: TEELockDirectory(locks)).loadOrCreateClientKey()
+        state = try MonotonicSeqStoreV3(directory: locks, secrets: store)
+    }
+}
+
+func hex(_ bytes: some Sequence<UInt8>) -> String { bytes.map { String(format: "%02x", $0) }.joined() }

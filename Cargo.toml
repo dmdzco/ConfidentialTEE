@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tl-tee-core",
+    "crates/tl-ffi",
+    "crates/tl-key-broker",
+    "crates/tl-enclave-kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2"
+ring = "0.17"
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+
+tl-tee-core = { path = "crates/tl-tee-core" }
+tl-ffi = { path = "crates/tl-ffi" }
+tl-key-broker = { path = "crates/tl-key-broker" }
+
+# `tl-ffi` catches panics at the C boundary, so the workspace unwinds. The broker and kernel
+# binaries keep their fail-stop behaviour by aborting from a panic hook.
+[profile.release]
+codegen-units = 1
+lto = true
+overflow-checks = true
+panic = "unwind"
+strip = "symbols"

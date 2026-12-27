@@ -1,0 +1,19 @@
+[package]
+name = "tl-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Client operations over tl-tee-core behind an opaque-handle, streaming-AEAD C ABI"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+ring.workspace = true
+tl-tee-core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+rustls-pki-types.workspace = true

@@ -1,46 +1,9 @@
-# Build context allowlist for the reproducible images (tee/infra/gcp/images/Dockerfile.*, tee/scheduler/Dockerfile).
-# Everything is excluded by default, then only the files that the images copy are let back in. The last matching line decides.
+# The build context of Dockerfile.broker and Dockerfile.kernel. Nothing gets in but what they compile or install: no tests, no test keys.
 **
-
-# Dependency locks (hash-pinned public upstream wheels).
-!tee/infra/gcp/images/requirements.qwen4-runtime.lock
-!tee/infra/gcp/images/requirements.inference.lock
-
-# Public platform core and perimeter, worker perimeter, closed-artifact pins, offline renderer, key broker, scheduler, verification, and public roots.
-!tee_platform/src/tee_platform/__init__.py
-!tee_platform/src/tee_platform/core/*.py
-!tee_platform/src/tee_platform/perimeter/*.py
-!tee/gen_perimeter/*.py
-!tee/gen_perimeter/closed-pins.json
-!tee/dial_render/dial_pkg/*.py
-!tee/key_broker/*.py
-!tee/key_broker/requirements.lock
-!tee/scheduler/*.py
-!tee/scheduler/requirements.lock
-!tee/verify/__init__.py
-!tee/verify/release_sign.py
-!tee/verify/trust_bundle.py
-!macapp/Resources/TEE/roots-v1.json
-
-# Explicit denials: tests, caches, data and credentials.
-**/tests
-**/test_*.py
-**/*_test.py
-**/conftest.py
-**/README.md
-**/__pycache__
-**/*.pyc
-**/*.db
-**/*.db-*
-**/*.sqlite*
-**/*.jsonl
-**/*.key
-**/*.pem
-**/*.p12
-**/*.pfx
-**/.env
-**/.env.*
-**/.terraform*
-**/*.tfstate*
-**/*.tfvars
-**/*.tfvars.json
+!Cargo.toml
+!Cargo.lock
+!crates/*/Cargo.toml
+!crates/*/build.rs
+!crates/*/src/**
+!stub/box_stub.py
+!orchestrator/orchestrator.py
