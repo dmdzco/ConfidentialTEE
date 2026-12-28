@@ -39,7 +39,7 @@ mod linux {
     use tl_enclave_kernel::job::{EnclaveKernel, KernelConfig, UdsLauncher};
     use tl_enclave_kernel::live::{box_program, resolve_box_python, vllm_program, LiveBox};
     use tl_enclave_kernel::sandbox::{
-        assert_single_threaded, enter, harden_pid1, verify_tmpfs_backing,
+        assert_single_threaded, enter, harden_pid1, verify_console_silenced, verify_tmpfs_backing,
     };
     use tl_enclave_kernel::spawn::{reap_all_but, Confine, Program};
     use tl_tee_core::crypto::random_bytes;
@@ -211,6 +211,10 @@ mod linux {
         let kept = [boxed.pid(), vllm.pid()];
         std::thread::spawn(move || loop {
             reap_all_but(&kept);
+            // F1: fail closed if an x86 kernel oops calls `console_verbose()` and re-enables ttyS0 printk.
+            if verify_console_silenced().is_err() {
+                tl_enclave_kernel::fatal::end(job_dir());
+            }
             std::thread::sleep(Duration::from_millis(100));
         });
 

@@ -11,6 +11,7 @@
 //! checked by its hash or signature elsewhere.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -59,7 +60,8 @@ const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The scheduler's answers. A new field in one, of whatever kind, must not hide the others.
-const PROFILE_SCHEDULER: JsonProfile = JsonProfile {
+#[doc(hidden)] // public for the fuzzer only
+pub const PROFILE_SCHEDULER: JsonProfile = JsonProfile {
     allow_floats: true,
     ..PROFILE_STRICT
 };
@@ -192,9 +194,7 @@ impl Metadata<'_> {
     pub fn attribute(&self, name: &str) -> Result<Option<Zeroizing<String>>, &'static str> {
         ensure(ATTRIBUTES.contains(&name), "metadata_unknown_attribute")?;
         match self.known(&format!("attributes/{name}")) {
-            // All of ours are one line. More than one could be read as a header of its own.
-            Ok(value) if value.chars().any(char::is_control) => Err("metadata_bad_value"),
-            Ok(value) => Ok(Some(value)),
+            Ok(value) => one_line(value).map(Some),
             Err("metadata_404") => Ok(None),
             Err(code) => Err(code),
         }
@@ -203,10 +203,7 @@ impl Metadata<'_> {
     /// The service account's token for Google's own services. The server keeps it and renews it in
     /// time, so nobody here has to.
     fn oauth_token(&self, scope: Scope) -> Result<Zeroizing<String>, &'static str> {
-        let raw = self.known(scope.token_path())?;
-        let answer = Obj::parse(raw.as_bytes(), PROFILE_SCHEDULER);
-        let token = answer.and_then(|mut doc| doc.take("access_token"));
-        good_token(token.map(Zeroizing::new).unwrap_or_default())
+        access_token(&self.known(scope.token_path())?)
     }
 
     /// The VM's identity, signed by Google for `audience` and of use to nobody else.
@@ -236,6 +233,21 @@ fn metadata_code(error: &HttpError) -> &'static str {
         HttpError::Status(..) => "metadata_refused",
         _ => "metadata_unreachable",
     }
+}
+
+/// The value of an attribute. All of ours are one line. More than one could be read as a header of its
+/// own.
+#[doc(hidden)] // public for the fuzzer only
+pub fn one_line(value: Zeroizing<String>) -> Result<Zeroizing<String>, &'static str> {
+    ensure(!value.chars().any(char::is_control), "metadata_bad_value").map(|()| value)
+}
+
+/// The token in the metadata server's JSON.
+#[doc(hidden)] // public for the fuzzer only
+pub fn access_token(raw: &str) -> Result<Zeroizing<String>, &'static str> {
+    let answer = Obj::parse(raw.as_bytes(), PROFILE_SCHEDULER);
+    let token = answer.and_then(|mut doc| doc.take("access_token"));
+    good_token(token.map(Zeroizing::new).unwrap_or_default())
 }
 
 /// A token goes into a header, so it may not hold anything that ends one.
@@ -691,6 +703,7 @@ impl JobSpec {
         let names = &spec.bundle_names;
         let ok = (1..=MAX_BUNDLES).contains(&names.len())
             && names.iter().all(|name| validate_id(name).is_ok())
+            && names.iter().collect::<BTreeSet<_>>().len() == names.len()
             && (1..=MAX_JOB_SECS).contains(&spec.deadline_secs)
             && is_gcs_prefix(&spec.job_gcs_prefix)
             && is_gcs_prefix(&spec.artifacts_gcs_prefix);

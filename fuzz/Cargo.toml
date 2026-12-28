@@ -20,6 +20,7 @@ cargo-fuzz = true
 libfuzzer = ["dep:libfuzzer-sys"]
 
 [dependencies]
+tl-enclave-kernel = { path = "../crates/tl-enclave-kernel" }
 tl-ffi = { path = "../crates/tl-ffi" }
 tl-key-broker = { path = "../crates/tl-key-broker" }
 tl-tee-core = { path = "../crates/tl-tee-core" }
@@ -75,6 +76,22 @@ bench = false
 [[bin]]
 name = "ffi"
 path = "fuzz_targets/ffi.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_client"
+path = "fuzz_targets/http_client.rs"
+required-features = ["libfuzzer"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gcp"
+path = "fuzz_targets/gcp.rs"
 required-features = ["libfuzzer"]
 test = false
 doc = false

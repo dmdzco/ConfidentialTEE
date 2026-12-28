@@ -28,21 +28,21 @@
       "left_out": [],
       "path": "fuzz/README.md",
       "reason": "paths and references that exist only in the private repository",
-      "sha256_in_commit": "5947c5ce23b89726e6237d6a54765c42c8a7e5b3e793458bce41fb5d767d493c"
+      "sha256_in_commit": "3497e5595f7b697eadff7080ea6a482f578acdde1f2250103282daf0278e1632"
     },
     {
       "left_out": [],
       "path": "Dockerfile.kernel",
       "reason": "build-time check lists only the public closed_box package name, not an operator's private package names",
-      "sha256_in_commit": "e5dcd80463daa5a2916319766cb3216436f0851644ff61bf4e228089633657bd"
+      "sha256_in_commit": "651208e759f6f3f53ed7b20c998dd78c582449b7271df3c0c05c125508714563"
     }
   ],
-  "commit": "129d23f1727ea50b235e7037aa17639f8318e569",
+  "commit": "a66f401ccbfef95f2047b6cdc154d4eea3c0a2de",
   "docker_context": {
-    "bytes": 859704,
+    "bytes": 873088,
     "dockerfiles": {
       "Dockerfile.broker": {
-        "bytes": 849958,
+        "bytes": 863342,
         "examples_bytes": 0,
         "files": 45,
         "sources": [
@@ -94,7 +94,7 @@
         ]
       },
       "Dockerfile.kernel": {
-        "bytes": 859704,
+        "bytes": 873088,
         "examples_bytes": 0,
         "files": 46,
         "sources": [
@@ -150,7 +150,7 @@
     "examples_files": 0,
     "files": 46
   },
-  "file_count": 135,
+  "file_count": 142,
   "files": {
     ".dockerignore": {
       "mode": "100644",
@@ -174,7 +174,7 @@
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "a97fe50689eee2620ac8e6c2d9551360d90a6208d2479026f0638f0403dc29a2",
+      "sha256": "da4a10f0abaffe0d4923380017b997b7cf22fc54828909894fa11bf1d23e2478",
       "size": 3434
     },
     "Cargo.lock": {
@@ -194,8 +194,8 @@
     },
     "Dockerfile.kernel": {
       "mode": "100644",
-      "sha256": "30c56e2195a46c3c4e0c9d760b4e71c291cfa95be57dcd5e846067a25acb1269",
-      "size": 5559
+      "sha256": "682e4dc13882f149fcee5ced1ad54826a4cbe7c52e60c394182ef54a2669c694",
+      "size": 5877
     },
     "LICENSE": {
       "mode": "100644",
@@ -204,13 +204,13 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "49466d47f11a2054d8833b0cd1140178eb76152b4f1467ce5a1060a0626866a2",
+      "sha256": "9df450ef66cf7737a7be252f38baf9a0bde18234055ed7cfdf5ae9cd80788c45",
       "size": 9879
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "f2e0a9be6907a853821dc1e4197cf8d4eac1e0937bf52b3050034b8c4f183ea9",
-      "size": 12954
+      "sha256": "c9dfbe3a719c3aedc0f0cd29c438d79237fa684c46182a28ca1a40f9f9ef3047",
+      "size": 13500
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
       "mode": "100644",
@@ -249,8 +249,8 @@
     },
     "crates/tl-enclave-kernel/src/gcp.rs": {
       "mode": "100644",
-      "sha256": "5058a8a56be77e41f49ba330548e019c1fa74d9053fdaeb96e9cfdf47e4341e9",
-      "size": 47767
+      "sha256": "d427944518d5ab2799ba49f3b6ae6db7e9f94c842c088d4a4e0b0b350178d7e6",
+      "size": 48244
     },
     "crates/tl-enclave-kernel/src/http_client.rs": {
       "mode": "100644",
@@ -259,8 +259,8 @@
     },
     "crates/tl-enclave-kernel/src/jail.rs": {
       "mode": "100644",
-      "sha256": "184d894cd3f4f7da2791c060128d378be51c3c6b6e8b747679377c4be5cf36a9",
-      "size": 25670
+      "sha256": "5c61e03c8d900eba4e9af9fbf2c6764d39fe9b81dd1c8b9c03181ce0449d363f",
+      "size": 32696
     },
     "crates/tl-enclave-kernel/src/job.rs": {
       "mode": "100644",
@@ -284,8 +284,8 @@
     },
     "crates/tl-enclave-kernel/src/main.rs": {
       "mode": "100644",
-      "sha256": "db00f98555a0fccf0a3cef1c09c6241e1316ede8b8127a34d7e5fc1d9d5d7b88",
-      "size": 10567
+      "sha256": "a4fa279dfaa57d1a465da342c6acf4825d1b4b00bdda7516529692e87857eb20",
+      "size": 10824
     },
     "crates/tl-enclave-kernel/src/model_link.rs": {
       "mode": "100644",
@@ -319,13 +319,13 @@
     },
     "crates/tl-enclave-kernel/src/sandbox.rs": {
       "mode": "100644",
-      "sha256": "fe64413cc938843d46b3d49ec629a843ca82b921909afe9568eda713bdd5f59e",
-      "size": 21723
+      "sha256": "459772ed90fab03c9b49b45fd76bab48c8eadd56b5629316a8580ec80b061733",
+      "size": 27060
     },
     "crates/tl-enclave-kernel/src/spawn.rs": {
       "mode": "100644",
-      "sha256": "f7d16d1b19531ad7acd3f01927122d12da887668a9515dfdf70c88f586033b71",
-      "size": 39758
+      "sha256": "53a5f8cfe86aa28a02b3cb7f439fcd6327cf7dd4107c74b707cc46f5055c2fdf",
+      "size": 40045
     },
     "crates/tl-enclave-kernel/src/tls.rs": {
       "mode": "100644",
@@ -376,6 +376,11 @@
       "mode": "100644",
       "sha256": "53b1060ede518d32303718d9e0c5541017af0336bd715bea2b8d3f3236ad3162",
       "size": 16884
+    },
+    "crates/tl-enclave-kernel/tests/http_gcp_fuzz_regression.rs": {
+      "mode": "100644",
+      "sha256": "7ce3afd496999c47a18efc003d8cdcd1fe528a381d9f43c35195b211163cf06f",
+      "size": 33250
     },
     "crates/tl-ffi/Cargo.toml": {
       "mode": "100644",
@@ -559,18 +564,18 @@
     },
     "fuzz/Cargo.lock": {
       "mode": "100644",
-      "sha256": "1592374731667b3683308a6ae3af235d4934276a7f02caf00f0d0acb2278e1ef",
-      "size": 12685
+      "sha256": "904c158ace9d3aa676a67d09eb53d40195b1e85ed4518db5906da1a0e4f5862f",
+      "size": 13352
     },
     "fuzz/Cargo.toml": {
       "mode": "100644",
-      "sha256": "d474593fe8ae44f2068a1085f31bafbf1817eb7fb502d39a2c900134e7901996",
-      "size": 2230
+      "sha256": "0ebf9197eee04d4fc8a2beefb186d2062cb27a1e843ca489e55b9dca35a75f23",
+      "size": 2555
     },
     "fuzz/README.md": {
       "mode": "100644",
-      "sha256": "4636bf57325e715cc6a87c755fb11c63c7bb7d302945cbf71b5c25bd5f18ef6a",
-      "size": 7546
+      "sha256": "ca121a26fcce3a5c518b250df18a80895cc89cc7f8640ae904f72916dbdcb9b4",
+      "size": 8708
     },
     "fuzz/build.rs": {
       "mode": "100644",
@@ -592,10 +597,20 @@
       "sha256": "d941fe1de4ac93fc4d1b6590e1c457f2e8985febd2d96c25b32235b1f699ee47",
       "size": 195
     },
+    "fuzz/fuzz_targets/gcp.rs": {
+      "mode": "100644",
+      "sha256": "929e1ef3a70fa7538f6b70e23447f833e9ffbc706fa71dc91c2053518e62066f",
+      "size": 195
+    },
     "fuzz/fuzz_targets/http1.rs": {
       "mode": "100644",
       "sha256": "aef58930bd69094921bd2a5387ec6447f83b74295d2cb2be42fbde90153e7559",
       "size": 199
+    },
+    "fuzz/fuzz_targets/http_client.rs": {
+      "mode": "100644",
+      "sha256": "0e0c02353778b209f2599826adb93a5a53b03c44464e304b355fdfd3f539ed84",
+      "size": 211
     },
     "fuzz/fuzz_targets/json.rs": {
       "mode": "100644",
@@ -652,10 +667,20 @@
       "sha256": "be67c8dfabcb031146f88e406596fac2a8986aa7a32945db3a764eb452540444",
       "size": 53690
     },
+    "fuzz/src/targets/gcp.rs": {
+      "mode": "100644",
+      "sha256": "d323112c2819862807e47be3a76880ccda48ae0b9d05a0f6275eab96f2f2b244",
+      "size": 33634
+    },
     "fuzz/src/targets/http1.rs": {
       "mode": "100644",
       "sha256": "b814055f4681a9ad76786ba1ab5521dbd924dab80bf2162884734b69a240a6a3",
       "size": 13807
+    },
+    "fuzz/src/targets/http_client.rs": {
+      "mode": "100644",
+      "sha256": "f80b24495e556a0db54d78505a45ba364143fef577fa2de2f7b8e534b4a3e15f",
+      "size": 36432
     },
     "fuzz/src/targets/json.rs": {
       "mode": "100644",
@@ -664,8 +689,8 @@
     },
     "fuzz/src/targets/mod.rs": {
       "mode": "100644",
-      "sha256": "f0a508af81ce1c9199a3c83eddd9e08672e2e6749028671a677b10ab623aafad",
-      "size": 774
+      "sha256": "fcf633394ffc7257438044fd841d49fcbdcb9ec43462a404c4203c6c28c2fdd3",
+      "size": 860
     },
     "fuzz/src/targets/wire.rs": {
       "mode": "100644",
@@ -687,10 +712,20 @@
       "sha256": "fc0e2100a30446b3381702924660a05d2eaf80c663dfa4ba66f7d89362fbe06f",
       "size": 2715
     },
+    "fuzz/tests/gcp.rs": {
+      "mode": "100644",
+      "sha256": "87525605d53f12ff543fc4d109b62d370cbe549fd18a5ae2509ea56728cab7d5",
+      "size": 100
+    },
     "fuzz/tests/http1.rs": {
       "mode": "100644",
       "sha256": "4fbddc42cdc27c6fa330648083edca8bd19afcc993dc7518e5693721f125655d",
       "size": 104
+    },
+    "fuzz/tests/http_client.rs": {
+      "mode": "100644",
+      "sha256": "5745c1de70fc62a4a0d580554b87fd2c02f34954a23b157e438c10e31229275a",
+      "size": 116
     },
     "fuzz/tests/json.rs": {
       "mode": "100644",
@@ -887,10 +922,10 @@
     {
       "files": 20,
       "group": "tcb",
-      "lines": 10997,
+      "lines": 11333,
       "path": "crates/tl-enclave-kernel",
       "role": "PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload",
-      "sloc": 4954
+      "sloc": 5130
     },
     {
       "files": 1,

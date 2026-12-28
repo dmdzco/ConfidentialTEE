@@ -56,14 +56,16 @@ RUN --network=none test -z "${TL_WEIGHTS_HASH+set}${TL_RUNTIME_MANIFEST_HASH+set
  && printf 'tl-vllm-sock:x:10102:\ntl-box:x:10010:\n' >> /etc/group \
  && printf 'tl-vllm:x:10002:10102::/tmp:/usr/sbin/nologin\ntl-box:x:10010:10010::/tmp:/usr/sbin/nologin\n' >> /etc/passwd \
  && printf 'tl-vllm:!:0:0:99999:7:::\ntl-box:!:0:0:99999:7:::\n' >> /etc/shadow \
+ && find / -xdev -perm /6000 -type f -exec chmod a-s {} + && test -z "$(find / -xdev -perm /6000 -type f)" \
  && rm -rf /opt/tl-artifacts && install -d -m 0755 /opt/tl-artifacts /opt/tl-run
 ENV TL_ROOTS_SHA256=${TL_ROOTS_SHA256}
 # Every launch policy that this repository knows of is written out, because one that is left out is inherited from the worker image. The
-# kernel makes its sandboxes in user namespaces, so it needs no added capability and no cgroup mount. Both folders must be tmpfs, mounted at
-# launch; the kernel does not start on anything else.
+# kernel makes its sandboxes in user namespaces and needs no cgroup mount; `allow_capabilities="true"` exists solely so the launcher can
+# pass `CAP_SYSLOG` to silence kernel `printk` on ttyS0 (`RT1-01`), and PID 1 fails closed if any other capability is present and drops
+# `CAP_SYSLOG` before parking any child. Both folders must be tmpfs, mounted at launch; the kernel does not start on anything else.
 LABEL "tee.launch_policy.allow_cmd_override"="false" \
       "tee.launch_policy.allow_env_override"="" \
-      "tee.launch_policy.allow_capabilities"="false" \
+      "tee.launch_policy.allow_capabilities"="true" \
       "tee.launch_policy.allow_cgroups"="false" \
       "tee.launch_policy.log_redirect"="never" \
       "tee.launch_policy.monitoring_memory_allow"="never" \

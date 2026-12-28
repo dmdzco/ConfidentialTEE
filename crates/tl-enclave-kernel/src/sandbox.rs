@@ -11,8 +11,9 @@ use libc::{MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RD
 
 use crate::ensure;
 use crate::jail::{
-    build_server_filter, is_gpu_device, limit_cores, ProfileKind, SandboxProfile, SockFilter,
-    D703_RO_SYSTEM_PATHS,
+    build_server_filter, check_pid1_caps, is_gpu_device, limit_cores, verify_cap_syslog_dropped,
+    verify_console_loglevel, verify_ignore_loglevel_off, ProfileKind, SandboxProfile, SockFilter,
+    CAP_SYSLOG, D703_RO_SYSTEM_PATHS,
 };
 use crate::spawn::{close_from, CONFIG_FD, ERR_FD, PEER_FD};
 
@@ -64,8 +65,137 @@ pub fn assert_single_threaded() -> Result<(), &'static str> {
     ensure(threads == 1, "not_single_threaded")
 }
 
+fn read_caps_and_bounding() -> Result<([libc::__user_cap_data_struct; 2], u64), &'static str> {
+    let header = libc::__user_cap_header_struct {
+        version: CAPABILITY_VERSION,
+        pid: 0,
+    };
+    let mut data = [libc::__user_cap_data_struct {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: version 3 `capget` takes this header and two cap_data structs, which outlive it.
+    let rc = unsafe { libc::syscall(libc::SYS_capget, &header, data.as_mut_ptr()) };
+    zero(rc, "capget_failed")?;
+    let mut bounding = 0u64;
+    for cap in 0..64u32 {
+        // SAFETY: `PR_CAPBSET_READ` inspects only the calling thread's bounding set.
+        let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) };
+        if present > 0 {
+            bounding |= 1u64 << cap;
+        } else if present < 0 {
+            // SAFETY: thread-local errno read immediately after failing prctl.
+            let err = unsafe { *libc::__errno_location() };
+            ensure(err == libc::EINVAL, "capbset_read_failed")?;
+        }
+    }
+    Ok((data, bounding))
+}
+
+fn cap_masks(data: &[libc::__user_cap_data_struct; 2]) -> (u64, u64, u64) {
+    (
+        u64::from(data[0].effective) | (u64::from(data[1].effective) << 32),
+        u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32),
+        u64::from(data[0].inheritable) | (u64::from(data[1].inheritable) << 32),
+    )
+}
+
+/// Verifies that kernel console `printk` remains silenced (`console_loglevel <= 1`) and
+/// `ignore_loglevel` is not active. Called at boot and periodically in the PID-1 reaper loop
+/// so an x86 kernel oops calling `console_verbose()` cannot silently re-enable `ttyS0` logging.
+pub fn verify_console_silenced() -> Result<(), &'static str> {
+    if let Ok(raw) = std::fs::read_to_string("/sys/module/printk/parameters/ignore_loglevel") {
+        verify_ignore_loglevel_off(&raw)?;
+    }
+    let printk =
+        std::fs::read_to_string("/proc/sys/kernel/printk").map_err(|_| "printk_unreadable")?;
+    verify_console_loglevel(&printk)
+}
+
+/// RT1-01: Verifies PID 1 received ONLY the expected baseline capabilities plus `CAP_SYSLOG`,
+/// silences kernel `printk` output to `ttyS0` (`console_loglevel <= 1`), verifies the new level
+/// from `/proc/sys/kernel/printk`, and permanently drops `CAP_SYSLOG` before parking any child.
+fn silence_console_printk() -> Result<(), &'static str> {
+    const SYSLOG_ACTION_CONSOLE_OFF: libc::c_int = 6;
+    const SYSLOG_ACTION_CONSOLE_LEVEL: libc::c_int = 8;
+
+    let (mut data, bounding) = read_caps_and_bounding()?;
+    let (eff, perm, inh) = cap_masks(&data);
+    check_pid1_caps(eff, perm, inh, bounding)?;
+
+    // Set `console_loglevel = 1` (clearing any noisy `saved_console_loglevel`) and disable console printk.
+    // SAFETY: `syslog(2)` actions 8 and 6 ignore the buffer pointer when null.
+    let (set_lvl, off) = unsafe {
+        (
+            libc::syscall(
+                libc::SYS_syslog,
+                SYSLOG_ACTION_CONSOLE_LEVEL,
+                std::ptr::null_mut::<libc::c_char>(),
+                1 as libc::c_int,
+            ),
+            libc::syscall(
+                libc::SYS_syslog,
+                SYSLOG_ACTION_CONSOLE_OFF,
+                std::ptr::null_mut::<libc::c_char>(),
+                0 as libc::c_int,
+            ),
+        )
+    };
+    zero(set_lvl, "syslog_console_off_failed")?;
+    zero(off, "syslog_console_off_failed")?;
+
+    verify_console_silenced()?;
+
+    // Permanently drop CAP_SYSLOG from all five capability sets (ambient, bounding, eff, perm, inh).
+    // SAFETY: modifies only the calling thread's ambient and bounding capability sets.
+    let (clr_amb, drop_b) = unsafe {
+        (
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+                0,
+                0,
+                0,
+            ),
+            libc::prctl(libc::PR_CAPBSET_DROP, CAP_SYSLOG as libc::c_ulong, 0, 0, 0),
+        )
+    };
+    zero(clr_amb, "cap_ambient_clear_failed")?;
+    zero(drop_b, "cap_syslog_drop_failed")?;
+
+    let clear_syslog = !(1u32 << (CAP_SYSLOG - 32));
+    data[1].effective &= clear_syslog;
+    data[1].permitted &= clear_syslog;
+    data[1].inheritable &= clear_syslog;
+    let header = libc::__user_cap_header_struct {
+        version: CAPABILITY_VERSION,
+        pid: 0,
+    };
+    // SAFETY: version 3 `capset` takes this header and two cap_data structs, which outlive it.
+    let set = unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) };
+    zero(set, "cap_syslog_drop_failed")?;
+
+    let (after_data, after_bounding) = read_caps_and_bounding()?;
+    let (aeff, aperm, ainh) = cap_masks(&after_data);
+    verify_cap_syslog_dropped(aeff, aperm, ainh, after_bounding)?;
+    // SAFETY: queries only the calling thread's ambient capability set.
+    let amb = unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong,
+            CAP_SYSLOG as libc::c_ulong,
+            0,
+            0,
+        )
+    };
+    zero(amb, "cap_syslog_remained")
+}
+
 pub fn harden_pid1() -> Result<(), &'static str> {
+    assert_single_threaded()?;
     verify_no_swap()?;
+    silence_console_printk()?;
     // Linux ignores `RLIMIT_CORE = 0` when `/proc/sys/kernel/core_pattern` is piped (`|...`),
     // whereas `1` byte is smaller than any ELF core header and stops both file and piped dumps.
     let no_core = limit_cores(|bytes| {

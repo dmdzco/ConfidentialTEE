@@ -33,6 +33,7 @@ send it anywhere but into the results, which only the client can open.
 | Few ways to hint at another process | The workload's filter has neither `fadvise64` (a shared page cache) nor `PR_SET_NAME` (a thread's name). vLLM is refused the calls in `SERVER_REFUSED_SYSCALLS`. Both have a limit on threads, and vLLM sees only named GPU devices |
 | An old clock does not revive old documents | The host sets the clock. PID 1 refuses a time before its own build (`SOURCE_DATE_EPOCH`) or behind its fresh attestation token, and checks the documents again at the later of the clock and that token's `iat` |
 | A crash says nothing | A panic in PID 1 wipes the job folder as well as it can, writes one fixed line and exits with code 70. The panic's text is never printed |
+| Kernel console logs are silenced | On the H100 worker VM, PID 1 checks that it holds only the 14 default container capabilities plus `CAP_SYSLOG` (refusing to boot on any extra capability), silences kernel `printk` on `ttyS0` (`SYSLOG_ACTION_CONSOLE_OFF` + `/proc/sys/kernel/printk <= 1`, re-checked continuously in the reaper loop), and permanently drops `CAP_SYSLOG` from all five capability sets before parking any child; all inherited SUID/SGID bits are stripped at image build time. The TDX key broker keeps `allow_capabilities="false"` |
 | No network for the workload or vLLM | An empty network namespace each. For the workload also a system-call allowlist without `socket`. The model is reached only through sockets that PID 1 hands over, behind a proxy with a field allowlist |
 | A small broker | One static Rust binary `FROM scratch` on Intel TDX, about 1.3 MB. No shell, no disk, no interpreter |
 | A small first process | One static Rust binary as PID 1 of the H100 VM. Its image also holds the vLLM runtime, which runs without rights |
@@ -129,7 +130,7 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 
 ## Size of each trusted file
 
-10,096 SLOC in all, 8,241 of them inside attested images.
+10,272 SLOC in all, 8,417 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
@@ -152,18 +153,18 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 | `crates/tl-enclave-kernel/src/drive.rs` | 500 | 1,290 |
 | `crates/tl-enclave-kernel/src/fatal.rs` | 22 | 152 |
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 55 | 201 |
-| `crates/tl-enclave-kernel/src/gcp.rs` | 543 | 1,152 |
+| `crates/tl-enclave-kernel/src/gcp.rs` | 552 | 1,165 |
 | `crates/tl-enclave-kernel/src/http_client.rs` | 534 | 1,374 |
-| `crates/tl-enclave-kernel/src/jail.rs` | 285 | 647 |
+| `crates/tl-enclave-kernel/src/jail.rs` | 334 | 826 |
 | `crates/tl-enclave-kernel/src/job.rs` | 581 | 1,550 |
 | `crates/tl-enclave-kernel/src/json_out.rs` | 85 | 105 |
 | `crates/tl-enclave-kernel/src/lib.rs` | 23 | 39 |
 | `crates/tl-enclave-kernel/src/live.rs` | 206 | 398 |
-| `crates/tl-enclave-kernel/src/main.rs` | 198 | 243 |
+| `crates/tl-enclave-kernel/src/main.rs` | 201 | 247 |
 | `crates/tl-enclave-kernel/src/model_link.rs` | 23 | 81 |
 | `crates/tl-enclave-kernel/src/proxy.rs` | 427 | 828 |
-| `crates/tl-enclave-kernel/src/sandbox.rs` | 399 | 499 |
-| `crates/tl-enclave-kernel/src/spawn.rs` | 427 | 965 |
+| `crates/tl-enclave-kernel/src/sandbox.rs` | 504 | 629 |
+| `crates/tl-enclave-kernel/src/spawn.rs` | 437 | 975 |
 | `crates/tl-enclave-kernel/src/tls.rs` | 246 | 715 |
 | `crates/tl-enclave-kernel/src/uds_connect.rs` | 152 | 297 |
 | `stub/box_stub.py` | 157 | 201 |

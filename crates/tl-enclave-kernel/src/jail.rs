@@ -15,6 +15,76 @@ pub const UID_VLLM: u32 = 10002;
 pub const UID_BOX: u32 = 10010;
 pub const GID_VLLM_SOCK: u32 = 10102;
 
+/// Linux `CAP_SYSLOG` capability number (`<linux/capability.h>`).
+pub const CAP_SYSLOG: u32 = 34;
+pub const CAP_SYSLOG_BIT: u64 = 1u64 << CAP_SYSLOG;
+
+/// The exact 14 default containerd Linux capabilities plus `CAP_SYSLOG` (34).
+/// `Dockerfile.kernel` sets `tee.launch_policy.allow_capabilities="true"` solely so the
+/// Confidential Space launcher can pass `CAP_SYSLOG` to silence kernel `printk` on `ttyS0`
+/// (`RT1-01`). PID 1 refuses to boot if any capability outside this mask is present, and
+/// immediately drops `CAP_SYSLOG` after verifying `/proc/sys/kernel/printk` is silenced.
+pub const PID1_ALLOWED_CAPS: u64 = (1 << 0) // CAP_CHOWN
+    | (1 << 1) // CAP_DAC_OVERRIDE
+    | (1 << 3) // CAP_FOWNER
+    | (1 << 4) // CAP_FSETID
+    | (1 << 5) // CAP_KILL
+    | (1 << 6) // CAP_SETGID
+    | (1 << 7) // CAP_SETUID
+    | (1 << 8) // CAP_SETPCAP
+    | (1 << 10) // CAP_NET_BIND_SERVICE
+    | (1 << 13) // CAP_NET_RAW
+    | (1 << 18) // CAP_SYS_CHROOT
+    | (1 << 27) // CAP_MKNOD
+    | (1 << 29) // CAP_AUDIT_WRITE
+    | (1 << 31) // CAP_SETFCAP
+    | CAP_SYSLOG_BIT;
+
+/// Verifies PID 1's startup capability sets before silencing kernel console `printk`.
+/// Refuses any capability outside `PID1_ALLOWED_CAPS` (e.g. `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`,
+/// `CAP_SYS_MODULE`, `CAP_NET_ADMIN`, `CAP_BPF`) and requires `CAP_SYSLOG` to be effective.
+pub fn check_pid1_caps(
+    effective: u64,
+    permitted: u64,
+    inheritable: u64,
+    bounding: u64,
+) -> Result<(), &'static str> {
+    let any = effective | permitted | inheritable | bounding;
+    ensure(any & !PID1_ALLOWED_CAPS == 0, "unexpected_capabilities")?;
+    ensure(effective & CAP_SYSLOG_BIT != 0, "missing_cap_syslog")
+}
+
+/// Parses `/proc/sys/kernel/printk` and verifies field 0 (`console_loglevel`) is `<= 1`
+/// (`KERN_EMERG` only), suppressing `NVRM:` (`KERN_ERR`), OOM (`KERN_ERR`), coredump
+/// (`KERN_WARNING`), audit (`KERN_NOTICE`), and `segfault at` (`KERN_INFO`) from `ttyS0`.
+pub fn verify_console_loglevel(proc_printk: &str) -> Result<(), &'static str> {
+    let level = proc_printk
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or("printk_unreadable")?;
+    ensure(level <= 1, "console_printk_active")
+}
+
+/// Refuses `/sys/module/printk/parameters/ignore_loglevel` when set to `Y`/`1`/`true`,
+/// which would bypass `console_loglevel <= 1` and force all `printk` lines onto `ttyS0`.
+pub fn verify_ignore_loglevel_off(raw: &str) -> Result<(), &'static str> {
+    let v = raw.trim();
+    let enabled = v.eq_ignore_ascii_case("y") || v == "1" || v.eq_ignore_ascii_case("true");
+    ensure(!enabled, "ignore_loglevel_set")
+}
+
+/// Verifies `CAP_SYSLOG` has been permanently cleared from all four capability sets.
+pub fn verify_cap_syslog_dropped(
+    effective: u64,
+    permitted: u64,
+    inheritable: u64,
+    bounding: u64,
+) -> Result<(), &'static str> {
+    let any = effective | permitted | inheritable | bounding;
+    ensure(any & CAP_SYSLOG_BIT == 0, "cap_syslog_remained")
+}
+
 /// System paths that must be read-only wherever `/proc` or `/sys` is visible (D-703).
 pub const D703_RO_SYSTEM_PATHS: &[&str] = &[
     "/sys",
@@ -526,6 +596,115 @@ mod tests {
             }
             // `sched_getaffinity`, which tells how many processors there are.
             assert_eq!(decide(&prog, 204, [0; 6]), RET_ALLOW);
+        }
+    }
+
+    /// RT1-01: fail-closed PID-1 capability guard, `/proc/sys/kernel/printk` console-level check,
+    /// and post-silence `CAP_SYSLOG` drop verification.
+    #[test]
+    fn pid1_caps_and_console_printk_guard_fail_closed() {
+        let base = PID1_ALLOWED_CAPS & !CAP_SYSLOG_BIT;
+        assert_eq!(
+            check_pid1_caps(PID1_ALLOWED_CAPS, PID1_ALLOWED_CAPS, 0, PID1_ALLOWED_CAPS),
+            Ok(())
+        );
+        assert_eq!(
+            check_pid1_caps(CAP_SYSLOG_BIT, CAP_SYSLOG_BIT, 0, CAP_SYSLOG_BIT),
+            Ok(())
+        );
+        // Missing CAP_SYSLOG must fail closed.
+        assert_eq!(
+            check_pid1_caps(base, base, 0, base),
+            Err("missing_cap_syslog")
+        );
+        assert_eq!(
+            check_pid1_caps(base, PID1_ALLOWED_CAPS, 0, PID1_ALLOWED_CAPS),
+            Err("missing_cap_syslog")
+        );
+        // Any privileged capability outside the allowlist in ANY set must fail closed.
+        for bad_cap in [2u32, 12, 14, 16, 17, 19, 21, 24, 38, 39, 40] {
+            let bit = 1u64 << bad_cap;
+            assert_eq!(
+                check_pid1_caps(
+                    PID1_ALLOWED_CAPS | bit,
+                    PID1_ALLOWED_CAPS,
+                    0,
+                    PID1_ALLOWED_CAPS
+                ),
+                Err("unexpected_capabilities"),
+                "eff {bad_cap}"
+            );
+            assert_eq!(
+                check_pid1_caps(
+                    PID1_ALLOWED_CAPS,
+                    PID1_ALLOWED_CAPS | bit,
+                    0,
+                    PID1_ALLOWED_CAPS
+                ),
+                Err("unexpected_capabilities"),
+                "perm {bad_cap}"
+            );
+            assert_eq!(
+                check_pid1_caps(PID1_ALLOWED_CAPS, PID1_ALLOWED_CAPS, bit, PID1_ALLOWED_CAPS),
+                Err("unexpected_capabilities"),
+                "inh {bad_cap}"
+            );
+            assert_eq!(
+                check_pid1_caps(
+                    PID1_ALLOWED_CAPS,
+                    PID1_ALLOWED_CAPS,
+                    0,
+                    PID1_ALLOWED_CAPS | bit
+                ),
+                Err("unexpected_capabilities"),
+                "bnd {bad_cap}"
+            );
+        }
+        // Console loglevel verification.
+        assert_eq!(verify_console_loglevel("1\t4\t1\t7\n"), Ok(()));
+        assert_eq!(verify_console_loglevel("0 4 1 7\n"), Ok(()));
+        for noisy in ["2\t4\t1\t7\n", "4\t4\t1\t7\n", "7 4 1 7\n"] {
+            assert_eq!(
+                verify_console_loglevel(noisy),
+                Err("console_printk_active"),
+                "{noisy:?}"
+            );
+        }
+        for bad in ["", "   \n", "-1 4 1 7", "abc 4 1 7"] {
+            assert_eq!(
+                verify_console_loglevel(bad),
+                Err("printk_unreadable"),
+                "{bad:?}"
+            );
+        }
+        // CAP_SYSLOG drop verification across all 4 sets.
+        assert_eq!(verify_cap_syslog_dropped(base, base, 0, base), Ok(()));
+        assert_eq!(
+            verify_cap_syslog_dropped(PID1_ALLOWED_CAPS, base, 0, base),
+            Err("cap_syslog_remained")
+        );
+        assert_eq!(
+            verify_cap_syslog_dropped(base, PID1_ALLOWED_CAPS, 0, base),
+            Err("cap_syslog_remained")
+        );
+        assert_eq!(
+            verify_cap_syslog_dropped(base, base, CAP_SYSLOG_BIT, base),
+            Err("cap_syslog_remained")
+        );
+        assert_eq!(
+            verify_cap_syslog_dropped(base, base, 0, PID1_ALLOWED_CAPS),
+            Err("cap_syslog_remained")
+        );
+        // ignore_loglevel parameter guard (F1).
+        for ok in ["N\n", "n", "0\n", "false"] {
+            assert_eq!(verify_ignore_loglevel_off(ok), Ok(()), "{ok:?}");
+        }
+        for bad in ["Y\n", "y", "1\n", "1", "true", "TRUE\n"] {
+            assert_eq!(
+                verify_ignore_loglevel_off(bad),
+                Err("ignore_loglevel_set"),
+                "{bad:?}"
+            );
         }
     }
 

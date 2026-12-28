@@ -10,6 +10,8 @@ parent's `Cargo.toml` and `Cargo.lock` do not know about it.
 | `wire` | The binary message codec, for every message type |
 | `attest` | Google's tokens, certificate chains, the pinned roots, signed policies and releases, Rekor proofs |
 | `http1` | The broker's HTTP/1.1 reader |
+| `http_client` | PID 1's HTTP/1.1 client: heads, chunks, ranges and refusals of a server, and the requests it writes |
+| `gcp` | What the metadata server and the scheduler tell PID 1: jobs, claims, addresses, URLs and tokens |
 | `broker` | The broker's routes behind that reader (an extra, at half the count) |
 | `ffi` | Every function that `tl-ffi` exports, through damaged pointers, lengths and streams |
 
@@ -67,15 +69,15 @@ Do not fix a finding by relaxing a check here. Add the input to the crate's regr
 - A read or write past a buffer of the FFI: each ends at a page that may not be touched, and has
   known bytes in front of it.
 - A wrong answer. Each target has a second opinion that does not share the library's code path: another JSON
-  parser, another decoder for the messages, two other HTTP readers, the tree of RFC 6962 word for
-  word, a count of who signed, and a model of every FFI stream, of each signed cancel and of each
-  acknowledgement.
+  parser, another decoder for the messages, two other HTTP readers for each side, a browser's
+  reading of a URL, a second reader of jobs and claims, the tree of RFC 6962 word for word, a count of
+  who signed, and a model of every FFI stream, of each signed cancel and of each acknowledgement.
 - An outcome that the target should reach but did not. This keeps the generators honest: a fuzzer
   whose inputs all fail at the first check would otherwise look perfect.
 
 ## With libFuzzer
 
-`fuzz_targets/` holds the same six targets for libFuzzer, which looks for new paths by itself. The
+`fuzz_targets/` holds the same eight targets for libFuzzer, which looks for new paths by itself. The
 `libfuzzer` feature downloads `libfuzzer-sys`; nothing else needs it. With a nightly compiler:
 
 ```sh
@@ -103,8 +105,8 @@ target/libfuzzer/aarch64-apple-darwin/release/json corpus/json -max_total_time=6
 
 ## Findings
 
-Three so far, all found and fixed on 2026-12-26. None was a crash. The targets make no exception for
-them any more, and the regression tests hold the new answers.
+Four so far, all fixed: the first three on 2026-12-26, the last on 2026-12-27. None was a crash. The
+targets make no exception for them any more, and the regression tests hold the new answers.
 
 1. **Fixed: sizes that cannot add up were accepted.** `MemberCipherMeta::fields` in
    `tl-tee-core/src/wire.rs` multiplied the number of chunks by the tag size with `saturating_mul`, so
@@ -117,6 +119,10 @@ them any more, and the regression tests hold the new answers.
 3. **Fixed: control characters were allowed in heads.** `read_head` in `tl-key-broker/src/http1.rs`
    refused NUL in header names only. Now the method must be a token, the target visible ASCII, and a
    header value may hold no control character but a tab.
+4. **Fixed: a job could name one bundle twice.** `JobSpec` in `tl-enclave-kernel/src/gcp.rs` refuses early
+   what PID 1 would refuse later, as by then the broker may have released the job's only grant. This it
+   let through, and `open_inputs` refused it after the release. Whoever writes the job could so waste its
+   grant, but nothing was exposed. Now both `tl-job` and a claim are refused at once.
 
 One thing that looks like a leak and is none: nonces from the far future stay in the table until it is
 full, so up to 255 of them, about 23 KB, outlive a case. The leak tests therefore fill the table with
@@ -131,6 +137,9 @@ nonces of a right clock before they count; see `settle` in `src/targets/ffi.rs`.
   how the broker keeps its time, is tested in the crate.
 - `broker` starts each case with a new broker, so `/release` gets no further than "no such grant".
   What follows, up to the released keys, is tested only by the crates' own tests.
+- `gcp` and `http_client` never open TLS or wait for a slow server. A URL that may have the scheduler's token
+  is only followed up to the first request for that token, at a port of this machine where nobody listens.
+  `Resuming`, bodies from a file and the deadlines are tested in the crate.
 - Lengths that promise more memory than there is, and `out_written` inside another buffer, are not
   tried: the FFI's contract forbids both.
 
@@ -142,4 +151,5 @@ Lines reached on 2026-12-26, before these fixes: `json.rs`, `attest.rs` and `tru
 `cargo test --workspace` in `tee/tcb` runs a small, fixed part of this in each crate:
 `tl-tee-core/tests/fuzz_regression.rs`, `tl-key-broker/tests/http1_fuzz_regression.rs` and
 `tl-ffi/tests/ffi_fuzz_regression.rs`. They include files from `src/` here by path, so moving or
-renaming those breaks the crates' tests.
+renaming those breaks the crates' tests. `tl-enclave-kernel/tests/http_gcp_fuzz_regression.rs` does the
+same for `http_client` and `gcp`, but takes nothing from here.
