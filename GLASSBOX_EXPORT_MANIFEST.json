@@ -37,7 +37,7 @@
       "sha256_in_commit": "e5dcd80463daa5a2916319766cb3216436f0851644ff61bf4e228089633657bd"
     }
   ],
-  "commit": "3667fdbc1dc19d53bfd566d1e97cd9b9e8d2946e",
+  "commit": "129d23f1727ea50b235e7037aa17639f8318e569",
   "docker_context": {
     "bytes": 859704,
     "dockerfiles": {
@@ -174,8 +174,8 @@
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "6267450f9b9e1d921453b5e59d930543e46b29d2444c60f6b54d3ad884e00dd8",
-      "size": 3380
+      "sha256": "a97fe50689eee2620ac8e6c2d9551360d90a6208d2479026f0638f0403dc29a2",
+      "size": 3434
     },
     "Cargo.lock": {
       "mode": "100644",
@@ -209,8 +209,8 @@
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "de37ff35625994474e338df56eeeeb445848bb0862aac6d920332660d383c72c",
-      "size": 12352
+      "sha256": "f2e0a9be6907a853821dc1e4197cf8d4eac1e0937bf52b3050034b8c4f183ea9",
+      "size": 12954
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
       "mode": "100644",

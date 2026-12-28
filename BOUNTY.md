@@ -51,4 +51,4 @@ If you act in good faith and follow these rules, we consider your research autho
 action against you for it, and if someone else does, we will say that you had our permission. If you are not sure whether
 something is allowed, ask first.
 
-We name you in the fix, unless you would rather not be named.
+We name you in the fix and in [Acknowledgments](SECURITY.md#acknowledgments), unless you would rather not be named.

@@ -118,6 +118,15 @@ it out, `python3 examples/hello_glassbox/docker_context.py` shows it, and CI fai
 `swift/Sources/tl-tcb-cli` keeps keys in files and is for test machines only. The keys in
 `crates/tl-tee-core/tests/testkit` are public and protect nothing.
 
+## Acknowledgments
+
+We thank the security researchers who have responsibly disclosed vulnerabilities and helped strengthen this code:
+
+- **[@0xYoung](https://github.com/0xYoung)** — discovered and reported five co-resident Linux kernel covert channels
+  between the untrusted in-VM orchestrator and the sandboxed workload/vLLM (`fcntl` locks, `inotify`, shared `futex`,
+  shared tmpfs `inode`, and `sysinfo`), which led directly to removing the untrusted in-VM orchestrator altogether and
+  moving narrow TLS 1.3 transport into trusted Rust PID 1 (fixed in `a598da5c32`, $175 early-preview bounty).
+
 ## Size of each trusted file
 
 10,096 SLOC in all, 8,241 of them inside attested images.
