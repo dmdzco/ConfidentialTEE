@@ -160,7 +160,7 @@ signed formats and stored keys, so they stay.
 
 ## Security
 
-Threat model and known limits: [SECURITY.md](SECURITY.md). $100 per Critical ($50 High / $25 Medium) in early-preview rewards: [BOUNTY.md](BOUNTY.md). Please
+Threat model and known limits: [SECURITY.md](SECURITY.md). $25 per Critical ($15 High / $10 Medium) in early-preview rewards: [BOUNTY.md](BOUNTY.md). Please
 report privately, through this repository's **Security** tab or to security@byblio.ai.
 
 ## License

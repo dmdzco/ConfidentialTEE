@@ -1,14 +1,14 @@
 # GlassBoxTEE security bounty
 
-**$100 per Critical finding** ($50 High / $25 Medium) for valid early-preview reports — one reward per distinct root cause. Break the box, show us how, get paid.
+**$25 per Critical finding** ($15 High / $10 Medium) for valid early-preview reports — one reward per distinct root cause. Break the box, show us how, get paid.
 
 ## Rewards
 
 | Severity | What it takes | Reward |
 | --- | --- | ---: |
-| **Critical** | An attacker from the [threat model](SECURITY.md#threat-model) gets plaintext or keys of a job, or a client accepts a forged result | $100 (per distinct root cause) |
-| **High** | One of the main walls falls: a check of attestation, trust documents, receipt or manifest is bypassed; a burnt VM gets a second job's keys; code in the box escapes the jail or reaches a network; an old result replaces a newer one | $50 (per distinct root cause) |
-| **Medium** | A real weakness that breaks a rule in [SECURITY.md](SECURITY.md#how-it-is-protected) but needs another flaw to do harm; or one unauthenticated request that crashes the broker | $25 (per distinct root cause) |
+| **Critical** | An attacker from the [threat model](SECURITY.md#threat-model) gets plaintext or keys of a job, or a client accepts a forged result | $25 (per distinct root cause) |
+| **High** | One of the main walls falls: a check of attestation, trust documents, receipt or manifest is bypassed; a burnt VM gets a second job's keys; code in the box escapes the jail or reaches a network; an old result replaces a newer one | $15 (per distinct root cause) |
+| **Medium** | A real weakness that breaks a rule in [SECURITY.md](SECURITY.md#how-it-is-protected) but needs another flaw to do harm; or one unauthenticated request that crashes the broker | $10 (per distinct root cause) |
 
 Rewards are paid per distinct root cause (first valid report wins). When we close or change this early-preview program, we will say so here.
 
