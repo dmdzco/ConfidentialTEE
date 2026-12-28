@@ -120,6 +120,24 @@ impl Patience {
         std::thread::sleep(self.second * LONGEST_PAUSE.min(1 << self.failures));
         true
     }
+
+    /// Whether to try again after `error` while staying strictly before `deadline` with at least
+    /// `min_attempt` left after the backoff pause. Returns `false` immediately (without sleeping)
+    /// if `remaining < pause + min_attempt`, preventing a doomed retry with too little budget left.
+    fn again_until(&mut self, error: &HttpError, deadline: Instant, min_attempt: Duration) -> bool {
+        self.failures += 1;
+        if error.is_final() || self.failures >= ATTEMPTS {
+            return false;
+        }
+        let pause = self.second * LONGEST_PAUSE.min(1 << self.failures);
+        let needed = pause.saturating_add(min_attempt);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < needed || (needed.is_zero() && remaining.is_zero()) {
+            return false;
+        }
+        std::thread::sleep(pause);
+        true
+    }
 }
 
 /// Does `work`, again if the network or the server failed. All of it must be safe to repeat.
@@ -131,6 +149,29 @@ pub fn persist<T>(
     loop {
         match work() {
             Err(error) if patience.again(&error) => {}
+            done => return done,
+        }
+    }
+}
+
+/// Like [`persist`], but strictly bounded by `deadline`: never begins an attempt unless at least
+/// `min_attempt` remains before `deadline` (and never when `deadline` has passed), and never
+/// sleeps into a window smaller than `min_attempt`.
+pub fn persist_until<T>(
+    second: Duration,
+    deadline: Instant,
+    min_attempt: Duration,
+    expired_code: &'static str,
+    mut work: impl FnMut() -> Result<T, HttpError>,
+) -> Result<T, HttpError> {
+    let mut patience = Patience::new(second);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || remaining < min_attempt {
+            return Err(HttpError::NotSent(expired_code));
+        }
+        match work() {
+            Err(error) if patience.again_until(&error, deadline, min_attempt) => {}
             done => return done,
         }
     }
@@ -1370,5 +1411,79 @@ mod tests {
             let got = ask(Closed(Said(answer, vec![])), "h", &post, 9);
             assert_eq!(got, Err(want));
         }
+    }
+
+    #[test]
+    fn persist_until_stops_before_deadline_without_late_retry() {
+        // 1. Already expired deadline must never invoke `work`.
+        let mut calls = 0u32;
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let res: Result<(), HttpError> = persist_until(
+            Duration::from_millis(50),
+            past,
+            Duration::from_millis(20),
+            "claim_expired",
+            || {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(HttpError::NotSent("claim_expired")));
+        assert_eq!(calls, 0);
+
+        // 2. Remaining time smaller than `min_attempt` must never invoke `work`.
+        let tight = Instant::now() + Duration::from_millis(30);
+        let res: Result<(), HttpError> = persist_until(
+            Duration::from_millis(5),
+            tight,
+            Duration::from_millis(100),
+            "claim_expired",
+            || {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(HttpError::NotSent("claim_expired")));
+        assert_eq!(calls, 0);
+
+        // 3. Remaining time larger than `pause` (2 * 30ms = 60ms) but smaller than
+        //    `pause + min_attempt` (60ms + 120ms = 180ms) must stop immediately after attempt 1
+        //    without sleeping or issuing a doomed second attempt.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(140);
+        let mut attempts = 0u32;
+        let res: Result<(), HttpError> = persist_until(
+            Duration::from_millis(30),
+            deadline,
+            Duration::from_millis(120),
+            "claim_expired",
+            || {
+                attempts += 1;
+                Err(HttpError::Status(503, None))
+            },
+        );
+        assert_eq!(res, Err(HttpError::Status(503, None)));
+        assert_eq!(attempts, 1);
+        assert!(started.elapsed() < Duration::from_millis(80));
+
+        // 4. With enough budget for `pause + min_attempt`, retry succeeds within the deadline.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut tries = 0u32;
+        let ok = persist_until(
+            Duration::from_millis(5),
+            deadline,
+            Duration::from_millis(50),
+            "claim_expired",
+            || {
+                tries += 1;
+                if tries < 2 {
+                    Err(HttpError::Status(503, None))
+                } else {
+                    Ok(42)
+                }
+            },
+        );
+        assert_eq!(ok, Ok(42));
+        assert_eq!(tries, 2);
     }
 }

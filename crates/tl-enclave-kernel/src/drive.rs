@@ -36,7 +36,10 @@ use crate::artifacts::{ArtifactPin, CLOSED_CODE, RUNTIME_MANIFEST};
 use crate::ensure;
 use crate::gcp::{Cloud, DirectBrokerClient, GcsClient, JobSpec, SchedulerClient, PART_BYTES};
 use crate::http_client::{Body, HttpError, Resuming};
-use crate::job::{AttestRequest, BoxExecutor, Claim, EnclaveKernel, LauncherClient, RunRequest};
+use crate::job::{
+    AttestRequest, BoxExecutor, Claim, EnclaveKernel, LauncherClient, RunRequest,
+    MIN_RELEASE_ATTEMPT,
+};
 use crate::json_out::JsonOut;
 
 const DOWNLOADS_AT_ONCE: usize = 8;
@@ -170,6 +173,17 @@ trait Carrier {
         path: &str,
         body: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, String>;
+    /// Like [`Self::broker`], bounded by an absolute `deadline` across token fetch, HTTP timeout,
+    /// and retry backoff, requiring at least `min_attempt` remaining to start or retry an attempt.
+    fn broker_until(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: &[u8],
+        deadline: Instant,
+        min_attempt: Duration,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<Vec<u8>>, String>;
     fn input_manifest(&self) -> Result<Zeroizing<Vec<u8>>, String>;
     /// An encrypted bundle, in a file without a name.
     fn bundle(&self, name: &str) -> Result<File, String>;
@@ -227,10 +241,20 @@ fn work<B: BoxExecutor, L: LauncherClient>(
     let in_time = attested.check_time_left();
     in_time.map_err(|code| format!("attest_{code}"))?;
     wanted(cancelled)?;
+    let release = carrier
+        .broker_until(
+            "POST",
+            "/release",
+            &request,
+            attested.release_deadline(),
+            MIN_RELEASE_ATTEMPT,
+            "attest_claim_expired",
+        )?
+        .to_vec();
     let run = RunRequest {
         batch_id: spec.batch_id.clone(),
         attempt_id: spec.attempt_id.clone(),
-        release: carrier.broker("POST", "/release", &request)?.to_vec(),
+        release,
         input_manifest,
         deadline_secs: spec.deadline_secs,
     };
@@ -291,6 +315,19 @@ impl Carrier for Single<'_> {
         body: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         self.broker.send(method, path, body)
+    }
+
+    fn broker_until(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: &[u8],
+        deadline: Instant,
+        min_attempt: Duration,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        self.broker
+            .send_until(method, path, body, deadline, min_attempt, expired_code)
     }
 
     fn input_manifest(&self) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -420,6 +457,20 @@ impl Carrier for Scheduled<'_> {
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let url = format!("{}{path}", self.spec.broker_url);
         self.scheduler.send(method, &url, body)
+    }
+
+    fn broker_until(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: &[u8],
+        deadline: Instant,
+        min_attempt: Duration,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let url = format!("{}{path}", self.spec.broker_url);
+        self.scheduler
+            .send_until(method, &url, body, deadline, min_attempt, expired_code)
     }
 
     fn input_manifest(&self) -> Result<Zeroizing<Vec<u8>>, String> {

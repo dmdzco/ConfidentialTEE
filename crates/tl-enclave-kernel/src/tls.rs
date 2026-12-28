@@ -174,7 +174,17 @@ impl Endpoint {
     /// that is only one that has proved its name. All of them are the same service, so one that cannot is
     /// broken, and says nothing about the others.
     pub fn connect(&self, limits: &Limits) -> Result<Connection, &'static str> {
-        let deadline = Instant::now() + limits.total;
+        self.connect_until(limits, Instant::now() + limits.total)
+    }
+
+    /// Like [`Self::connect`], capped directly at the caller's absolute `deadline` without
+    /// reconstructing it from a relative `Duration`, so scheduling delays cannot extend the bound.
+    pub fn connect_until(
+        &self,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<Connection, &'static str> {
+        let deadline = deadline.min(Instant::now() + limits.total);
         let (first, count) = (self.first.load(Ordering::Relaxed), self.addrs.len());
         let mut why = CONNECT_FAILED;
         for at in (0..count).map(|i| (first + i) % count) {
@@ -711,5 +721,37 @@ mod tests {
         assert!(started.elapsed() < ms(4000));
         drop(connection);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_until_enforces_caller_instant_directly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            panic!("an IPv4 address")
+        };
+        let endpoint = Endpoint::plain(addr).unwrap();
+        let long = Limits {
+            connect: Duration::from_secs(30),
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(30),
+        };
+        // Already-passed caller deadline must fail immediately without connecting.
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            endpoint.connect_until(&long, past).err(),
+            Some(CONNECT_FAILED)
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+
+        // Short caller deadline caps read lifetime even when `limits.total` is 30 s.
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let mut conn = endpoint.connect_until(&long, deadline).unwrap();
+        let err = conn.read(&mut [0]).unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock),
+            "{err}"
+        );
+        assert!(Instant::now() < deadline + Duration::from_secs(1));
     }
 }

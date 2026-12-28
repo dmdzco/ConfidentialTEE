@@ -130,7 +130,7 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 
 ## Size of each trusted file
 
-10,272 SLOC in all, 8,417 of them inside attested images.
+10,534 SLOC in all, 8,679 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
@@ -145,27 +145,27 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 | `crates/tl-key-broker/src/http1.rs` | 221 | 547 |
 | `crates/tl-key-broker/src/lib.rs` | 4 | 18 |
 | `crates/tl-key-broker/src/main.rs` | 183 | 439 |
-| `crates/tl-key-broker/src/state.rs` | 545 | 1,674 |
+| `crates/tl-key-broker/src/state.rs` | 546 | 1,697 |
 | `crates/tl-key-broker/src/uds_peer.rs` | 118 | 273 |
 | `crates/tl-enclave-kernel/build.rs` | 66 | 81 |
 | `crates/tl-enclave-kernel/src/artifacts.rs` | 172 | 300 |
 | `crates/tl-enclave-kernel/src/clock.rs` | 10 | 80 |
-| `crates/tl-enclave-kernel/src/drive.rs` | 500 | 1,290 |
+| `crates/tl-enclave-kernel/src/drive.rs` | 547 | 1,341 |
 | `crates/tl-enclave-kernel/src/fatal.rs` | 22 | 152 |
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 55 | 201 |
-| `crates/tl-enclave-kernel/src/gcp.rs` | 552 | 1,165 |
-| `crates/tl-enclave-kernel/src/http_client.rs` | 534 | 1,374 |
-| `crates/tl-enclave-kernel/src/jail.rs` | 334 | 826 |
-| `crates/tl-enclave-kernel/src/job.rs` | 581 | 1,550 |
+| `crates/tl-enclave-kernel/src/gcp.rs` | 657 | 1,446 |
+| `crates/tl-enclave-kernel/src/http_client.rs` | 567 | 1,489 |
+| `crates/tl-enclave-kernel/src/jail.rs` | 352 | 975 |
+| `crates/tl-enclave-kernel/src/job.rs` | 606 | 1,594 |
 | `crates/tl-enclave-kernel/src/json_out.rs` | 85 | 105 |
 | `crates/tl-enclave-kernel/src/lib.rs` | 23 | 39 |
 | `crates/tl-enclave-kernel/src/live.rs` | 206 | 398 |
 | `crates/tl-enclave-kernel/src/main.rs` | 201 | 247 |
 | `crates/tl-enclave-kernel/src/model_link.rs` | 23 | 81 |
 | `crates/tl-enclave-kernel/src/proxy.rs` | 427 | 828 |
-| `crates/tl-enclave-kernel/src/sandbox.rs` | 504 | 629 |
-| `crates/tl-enclave-kernel/src/spawn.rs` | 437 | 975 |
-| `crates/tl-enclave-kernel/src/tls.rs` | 246 | 715 |
+| `crates/tl-enclave-kernel/src/sandbox.rs` | 525 | 654 |
+| `crates/tl-enclave-kernel/src/spawn.rs` | 442 | 980 |
+| `crates/tl-enclave-kernel/src/tls.rs` | 253 | 757 |
 | `crates/tl-enclave-kernel/src/uds_connect.rs` | 152 | 297 |
 | `stub/box_stub.py` | 157 | 201 |
 | `crates/tl-ffi/src/client_ops.rs` | 296 | 349 |

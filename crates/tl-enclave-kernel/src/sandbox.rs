@@ -11,9 +11,10 @@ use libc::{MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RD
 
 use crate::ensure;
 use crate::jail::{
-    build_server_filter, check_pid1_caps, is_gpu_device, limit_cores, verify_cap_syslog_dropped,
-    verify_console_loglevel, verify_ignore_loglevel_off, ProfileKind, SandboxProfile, SockFilter,
-    CAP_SYSLOG, D703_RO_SYSTEM_PATHS,
+    build_server_filter, check_optional_knob, check_pid1_caps, is_gpu_device, limit_cores,
+    verify_cap_syslog_dropped, verify_console_loglevel, verify_ignore_loglevel_off,
+    verify_sysrq_disabled, ProfileKind, SandboxProfile, SockFilter, CAP_SYSLOG,
+    D703_RO_SYSTEM_PATHS,
 };
 use crate::spawn::{close_from, CONFIG_FD, ERR_FD, PEER_FD};
 
@@ -101,13 +102,22 @@ fn cap_masks(data: &[libc::__user_cap_data_struct; 2]) -> (u64, u64, u64) {
     )
 }
 
-/// Verifies that kernel console `printk` remains silenced (`console_loglevel <= 1`) and
-/// `ignore_loglevel` is not active. Called at boot and periodically in the PID-1 reaper loop
-/// so an x86 kernel oops calling `console_verbose()` cannot silently re-enable `ttyS0` logging.
+/// Verifies that kernel console `printk` remains silenced (`console_loglevel <= 1`),
+/// `ignore_loglevel` is disabled (failing closed on any non-`NotFound` read error), and
+/// `/proc/sys/kernel/sysrq` is `0` when present (failing closed on nonzero or non-`NotFound`
+/// read error). Called at boot and periodically in the PID-1 reaper loop so an x86 kernel oops
+/// calling `console_verbose()` or an enabled SysRq trigger cannot write kernel state to `ttyS0`.
 pub fn verify_console_silenced() -> Result<(), &'static str> {
-    if let Ok(raw) = std::fs::read_to_string("/sys/module/printk/parameters/ignore_loglevel") {
-        verify_ignore_loglevel_off(&raw)?;
-    }
+    check_optional_knob(
+        Path::new("/sys/module/printk/parameters/ignore_loglevel"),
+        verify_ignore_loglevel_off,
+        "ignore_loglevel_unreadable",
+    )?;
+    check_optional_knob(
+        Path::new("/proc/sys/kernel/sysrq"),
+        verify_sysrq_disabled,
+        "sysrq_unreadable",
+    )?;
     let printk =
         std::fs::read_to_string("/proc/sys/kernel/printk").map_err(|_| "printk_unreadable")?;
     verify_console_loglevel(&printk)
@@ -440,7 +450,7 @@ fn verify_tmp_exec() -> Result<(), &'static str> {
     ensure(flags & libc::ST_NOEXEC == 0, "tmp_noexec")
 }
 
-/// Proves that the filter is on: a socket to the host must be refused by it, not by chance.
+/// Proves that the filter is on: neither `socket` nor `socketpair` to the host may succeed.
 fn door_check_no_vsock() -> Result<(), &'static str> {
     // SAFETY: a new descriptor, if there is one, is closed at once. errno is this thread's own.
     let (fd, errno) = unsafe {
@@ -453,7 +463,22 @@ fn door_check_no_vsock() -> Result<(), &'static str> {
         (fd, errno)
     };
     ensure(fd < 0, "vsock_allowed")?;
-    ensure(errno == libc::EPERM, "vsock_wrong_errno")
+    ensure(errno == libc::EPERM, "vsock_wrong_errno")?;
+
+    // SAFETY: `fds` is a valid 2-element buffer; any opened descriptors are closed immediately.
+    let (rc, pair_errno) = unsafe {
+        let mut fds: [libc::c_int; 2] = [-1; 2];
+        *libc::__errno_location() = 0;
+        let rc = libc::socketpair(libc::AF_VSOCK, libc::SOCK_STREAM, 0, fds.as_mut_ptr());
+        let errno = *libc::__errno_location();
+        if rc == 0 {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        (rc, errno)
+    };
+    ensure(rc < 0, "vsock_socketpair_allowed")?;
+    ensure(pair_errno == libc::EPERM, "vsock_socketpair_wrong_errno")
 }
 
 /// Brings up the loopback device of a new network namespace, which starts switched off.

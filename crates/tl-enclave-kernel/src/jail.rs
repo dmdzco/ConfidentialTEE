@@ -66,12 +66,36 @@ pub fn verify_console_loglevel(proc_printk: &str) -> Result<(), &'static str> {
     ensure(level <= 1, "console_printk_active")
 }
 
-/// Refuses `/sys/module/printk/parameters/ignore_loglevel` when set to `Y`/`1`/`true`,
-/// which would bypass `console_loglevel <= 1` and force all `printk` lines onto `ttyS0`.
+/// Refuses `/sys/module/printk/parameters/ignore_loglevel` unless explicitly disabled
+/// (`N`/`0`/`false`), failing closed on enabled (`Y`/`1`/`true`) or unparseable values that could
+/// bypass `console_loglevel <= 1` and force kernel `printk` lines onto `ttyS0`.
 pub fn verify_ignore_loglevel_off(raw: &str) -> Result<(), &'static str> {
     let v = raw.trim();
     let enabled = v.eq_ignore_ascii_case("y") || v == "1" || v.eq_ignore_ascii_case("true");
-    ensure(!enabled, "ignore_loglevel_set")
+    ensure(!enabled, "ignore_loglevel_set")?;
+    let disabled = v.eq_ignore_ascii_case("n") || v == "0" || v.eq_ignore_ascii_case("false");
+    ensure(disabled, "ignore_loglevel_unreadable")
+}
+
+/// Refuses `/proc/sys/kernel/sysrq` when nonzero or unparseable, preventing host-triggered SysRq
+/// dumps (e.g. serial break) from writing kernel state onto `ttyS0`.
+pub fn verify_sysrq_disabled(raw: &str) -> Result<(), &'static str> {
+    let mask = raw.trim().parse::<u32>().map_err(|_| "sysrq_unreadable")?;
+    ensure(mask == 0, "sysrq_enabled")
+}
+
+/// Reads an optional sysfs/procfs knob: `NotFound` is permitted when the kernel omits the knob,
+/// while any other I/O error fails closed with `unreadable_code`.
+pub fn check_optional_knob(
+    path: &Path,
+    check: impl FnOnce(&str) -> Result<(), &'static str>,
+    unreadable_code: &'static str,
+) -> Result<(), &'static str> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => check(&raw),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(unreadable_code),
+    }
 }
 
 /// Verifies `CAP_SYSLOG` has been permanently cleared from all four capability sets.
@@ -267,7 +291,9 @@ pub fn build_server_filter() -> Result<Vec<SockFilter>, &'static str> {
     let mut socket = one_of(0, SOCKET_FAMILIES, ins(JEQ, 1, 0, AF_NETLINK));
     socket.push(eperm);
     socket.extend(one_of(2, &[NETLINK_ROUTE], eperm));
-    let ruled = [(56, clone_blk), (41, socket)];
+    // Restrict socketpair(2) strictly to AF_UNIX (1), refusing AF_VSOCK / AF_INET / AF_NETLINK.
+    let socketpair = one_of(0, &[1], eperm);
+    let ruled = [(56, clone_blk), (41, socket), (53, socketpair)];
     finish_filter(prog, ruled, ret_allow())
 }
 
@@ -436,10 +462,10 @@ mod tests {
             "984cc6bbe11443d0835f55d1618d2fce73ef47a726cd81a5e7bdf49be6212340"
         );
         let srv_prog = build_server_filter().unwrap();
-        assert_eq!(srv_prog.len(), 98);
+        assert_eq!(srv_prog.len(), 103);
         assert_eq!(
             sha256_hex(&encode_bpf_bytes(&srv_prog)),
-            "b18871eb922717fd9ef9b1f4933410a24132f59095de11a7208aa54a19438191"
+            "6b41f2a3a8d3384bb98deefca8a691a3786ba7a4a6bb7dd7959cc00ed88ec5ab"
         );
     }
 
@@ -497,6 +523,32 @@ mod tests {
         }
         let boxed = build_box_filter(1).unwrap();
         assert_eq!(decide(&boxed, SOCKET, [16, 3, 0, 0, 0, 0]), EPERM);
+    }
+
+    #[test]
+    fn server_socketpair_is_restricted_to_af_unix() {
+        const SOCKETPAIR: u32 = 53;
+        let server = build_server_filter().unwrap();
+        let boxed = build_box_filter(1).unwrap();
+        for kind in [1, 2, 1 | 0x8_0000] {
+            assert_eq!(
+                decide(&server, SOCKETPAIR, [1, kind, 0, 0, 0, 0]),
+                RET_ALLOW,
+                "AF_UNIX kind {kind}"
+            );
+            for family in [0, 2, 10, 16, 40, 44, u64::from(u32::MAX)] {
+                assert_eq!(
+                    decide(&server, SOCKETPAIR, [family, kind, 0, 0, 0, 0]),
+                    EPERM,
+                    "server socketpair family {family}"
+                );
+            }
+            assert_eq!(
+                decide(&boxed, SOCKETPAIR, [40, kind, 0, 0, 0, 0]),
+                EPERM,
+                "box socketpair AF_VSOCK"
+            );
+        }
     }
 
     /// B-L2: the box's strict allowlist refuses every shared-filesystem/memory/affinity inspection
@@ -695,7 +747,7 @@ mod tests {
             verify_cap_syslog_dropped(base, base, 0, PID1_ALLOWED_CAPS),
             Err("cap_syslog_remained")
         );
-        // ignore_loglevel parameter guard (F1).
+        // ignore_loglevel parameter guard.
         for ok in ["N\n", "n", "0\n", "false"] {
             assert_eq!(verify_ignore_loglevel_off(ok), Ok(()), "{ok:?}");
         }
@@ -706,6 +758,103 @@ mod tests {
                 "{bad:?}"
             );
         }
+        for bogus in ["", "   \n", "maybe"] {
+            assert_eq!(
+                verify_ignore_loglevel_off(bogus),
+                Err("ignore_loglevel_unreadable"),
+                "{bogus:?}"
+            );
+        }
+        // sysrq parameter guard.
+        for ok in ["0\n", "0", "  0  \n"] {
+            assert_eq!(verify_sysrq_disabled(ok), Ok(()), "{ok:?}");
+        }
+        for enabled in ["1\n", "16", "176\n", "255"] {
+            assert_eq!(
+                verify_sysrq_disabled(enabled),
+                Err("sysrq_enabled"),
+                "{enabled:?}"
+            );
+        }
+        for bogus in ["", "   \n", "-1", "abc"] {
+            assert_eq!(
+                verify_sysrq_disabled(bogus),
+                Err("sysrq_unreadable"),
+                "{bogus:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_console_knobs_allow_not_found_and_fail_closed_on_other_io_errors() {
+        let dir = std::env::temp_dir().join(format!("tl-knob-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing path (NotFound) is allowed when the kernel omits the knob.
+        let missing = dir.join("missing");
+        assert_eq!(
+            check_optional_knob(
+                &missing,
+                verify_ignore_loglevel_off,
+                "ignore_loglevel_unreadable"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_optional_knob(&missing, verify_sysrq_disabled, "sysrq_unreadable"),
+            Ok(())
+        );
+
+        // Non-NotFound read error (e.g. EISDIR on a directory, works identically even as root)
+        // must fail closed rather than silently skipping the check.
+        assert_eq!(
+            check_optional_knob(
+                &dir,
+                verify_ignore_loglevel_off,
+                "ignore_loglevel_unreadable"
+            ),
+            Err("ignore_loglevel_unreadable")
+        );
+        assert_eq!(
+            check_optional_knob(&dir, verify_sysrq_disabled, "sysrq_unreadable"),
+            Err("sysrq_unreadable")
+        );
+
+        // Present files enforce their respective values.
+        let ig = dir.join("ignore_loglevel");
+        std::fs::write(&ig, "N\n").unwrap();
+        assert_eq!(
+            check_optional_knob(
+                &ig,
+                verify_ignore_loglevel_off,
+                "ignore_loglevel_unreadable"
+            ),
+            Ok(())
+        );
+        std::fs::write(&ig, "Y\n").unwrap();
+        assert_eq!(
+            check_optional_knob(
+                &ig,
+                verify_ignore_loglevel_off,
+                "ignore_loglevel_unreadable"
+            ),
+            Err("ignore_loglevel_set")
+        );
+
+        let sysrq = dir.join("sysrq");
+        std::fs::write(&sysrq, "0\n").unwrap();
+        assert_eq!(
+            check_optional_knob(&sysrq, verify_sysrq_disabled, "sysrq_unreadable"),
+            Ok(())
+        );
+        std::fs::write(&sysrq, "1\n").unwrap();
+        assert_eq!(
+            check_optional_knob(&sysrq, verify_sysrq_disabled, "sysrq_unreadable"),
+            Err("sysrq_enabled")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// RT1-14.

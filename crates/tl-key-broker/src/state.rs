@@ -494,6 +494,7 @@ impl BrokerState {
         let instance = &att.instance_id;
         let cache_key = (req.job_id.clone(), instance.clone(), req.worker.x25519_pub);
         if let Some(cached) = g.releases.get(&cache_key) {
+            check(cached.challenge_id == req.challenge_id, 409, spent.code)?;
             return Ok(cached.reply.clone());
         }
         // An expired challenge is good for the answer it already got, and for no new one.
@@ -1520,6 +1521,28 @@ pub(crate) mod tests {
         cancel(&b, "job-1", NOW + 306).unwrap();
         let gone = b.release(&ask, NOW + 307);
         assert_eq!(code(gone), (409, "grant_not_found_or_consumed"));
+    }
+
+    /// B1-02: a release cache hit must match the exact `challenge_id` that produced the cached
+    /// receipt; a live second challenge for the same `(job_id, instance_id, x25519_pub)` must be
+    /// refused with 409 rather than silently returning a receipt carrying the earlier challenge's
+    /// `broker_nonce`.
+    #[test]
+    fn a_release_cache_hit_requires_the_same_challenge_id() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let vm = Vm::new(&world, &b, "111");
+        let first = vm.request("job-1", NOW, |_| ());
+        let reply = b.release(&first, NOW + 1).unwrap();
+
+        // Same VM + same X25519 key attests to a distinct, live second challenge.
+        let second = vm.request("job-1", NOW + 2, |_| ());
+        assert_ne!(second.challenge_id, first.challenge_id);
+        let mismatch = b.release(&second, NOW + 2);
+        assert_eq!(code(mismatch), (409, "challenge_unknown_or_used"));
+
+        // Retrying the original challenge still returns the cached release.
+        assert_eq!(b.release(&first, NOW + 3).unwrap(), reply);
     }
 
     /// M2: the challenge was gone after a refusal that only meant "not now", so the client's sealed

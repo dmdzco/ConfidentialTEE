@@ -28,7 +28,8 @@ use zeroize::Zeroizing;
 
 use crate::ensure;
 use crate::http_client::{
-    ask, ask_metadata, fetch, fetch_unsized, persist, Body, Exact, HttpError, Request,
+    ask, ask_metadata, fetch, fetch_unsized, persist, persist_until, Body, Exact, HttpError,
+    Request,
 };
 use crate::job::MAX_JOB_SECS;
 use crate::json_out::JsonOut;
@@ -164,7 +165,31 @@ impl Metadata<'_> {
         persist(self.0.second, || self.get_once(path, &SMALL))
     }
 
+    fn get_until(
+        &self,
+        path: &str,
+        deadline: Instant,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<String>, HttpError> {
+        persist_until(
+            self.0.second,
+            deadline,
+            Duration::ZERO,
+            expired_code,
+            || self.get_once_until(path, &SMALL, deadline),
+        )
+    }
+
     fn get_once(&self, path: &str, limits: &Limits) -> Result<Zeroizing<String>, HttpError> {
+        self.get_once_until(path, limits, Instant::now() + limits.total)
+    }
+
+    fn get_once_until(
+        &self,
+        path: &str,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<Zeroizing<String>, HttpError> {
         let request = Request {
             method: "GET",
             target: &format!("/computeMetadata/v1/instance/{path}"),
@@ -172,7 +197,7 @@ impl Metadata<'_> {
             body: Body::NONE,
         };
         let server = &self.0.metadata;
-        let stream = server.connect(limits)?;
+        let stream = server.connect_until(limits, deadline)?;
         let mut raw = ask_metadata(stream, server.host(), &request, MAX_METADATA_BYTES)?;
         std::str::from_utf8(&raw).map_err(|_| "not_text")?;
         // The same memory, so that no copy of a token is left.
@@ -219,6 +244,22 @@ impl Metadata<'_> {
     ) -> Result<Zeroizing<String>, &'static str> {
         let token = self.get_once(&identity_path(audience), limits);
         good_token(token.map_err(|error| metadata_code(&error))?)
+    }
+
+    /// The same, bounded by an absolute `deadline` across token fetch attempts and backoff.
+    fn identity_token_until(
+        &self,
+        audience: &str,
+        deadline: Instant,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let token = self
+            .get_until(&identity_path(audience), deadline, expired_code)
+            .map_err(|error| match error {
+                HttpError::NotSent(code) => code,
+                other => metadata_code(&other),
+            })?;
+        good_token(token)
     }
 }
 
@@ -463,13 +504,28 @@ impl<'a> SchedulerClient<'a> {
         let target = target.filter(|t| t.starts_with('/'));
         let target = target.ok_or(HttpError::NotSent("foreign_url"))?;
         let (metadata, mut limits) = (self.cloud.metadata(), *limits);
-        let auth = if call.once {
+        let (auth, deadline) = if let Some((deadline, min_attempt, expired_code)) = call.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || remaining < min_attempt {
+                return Err(HttpError::NotSent(expired_code));
+            }
+            // Reserve `min_attempt` for the HTTP call itself so token acquisition cannot consume
+            // the window required to send and receive the reply before `deadline`.
+            let token_deadline = deadline.checked_sub(min_attempt).unwrap_or(deadline);
+            let token = metadata.identity_token_until(&self.url, token_deadline, expired_code);
+            let auth = bearer(token)?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || left < min_attempt {
+                return Err(HttpError::NotSent(expired_code));
+            }
+            (auth, Some(deadline))
+        } else if call.once {
             let started = Instant::now();
             let token = metadata.identity_token_once(&self.url, &limits);
             limits.total = limits.total.saturating_sub(started.elapsed());
-            bearer(token)?
+            (bearer(token)?, None)
         } else {
-            bearer(metadata.identity_token(&self.url))?
+            (bearer(metadata.identity_token(&self.url))?, None)
         };
         let mut headers = vec![("Content-Type", call.kind), ("Authorization", &*auth)];
         headers.extend(call.attempt.map(|attempt| ("X-Attempt-Id", attempt)));
@@ -479,7 +535,11 @@ impl<'a> SchedulerClient<'a> {
             headers: &headers,
             body: call.body,
         };
-        read(self.host.connect(&limits)?, &request)
+        let stream = match deadline {
+            Some(deadline) => self.host.connect_until(&limits, deadline)?,
+            None => self.host.connect(&limits)?,
+        };
+        read(stream, &request)
     }
 
     /// The same for a small answer.
@@ -534,6 +594,32 @@ impl<'a> SchedulerClient<'a> {
         sent.map_err(|e| e.code("scheduler"))
     }
 
+    /// Like [`Self::send`], but bounded by an absolute `deadline` across identity-token
+    /// acquisition, per-attempt HTTP timeouts, and retry backoff, requiring at least `min_attempt`
+    /// remaining before starting or retrying the HTTP request.
+    pub fn send_until(
+        &self,
+        method: &'static str,
+        url: &str,
+        body: &[u8],
+        deadline: Instant,
+        min_attempt: Duration,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let call = Call {
+            deadline: Some((deadline, min_attempt, expired_code)),
+            ..Call::new(method, url, Body::Bytes(body))
+        };
+        let sent = persist_until(
+            self.cloud.second,
+            deadline,
+            min_attempt,
+            expired_code,
+            || self.small(&call, &SMALL),
+        );
+        sent.map_err(|e| e.code("scheduler"))
+    }
+
     /// A whole encrypted bundle, as a file.
     pub fn file(&self, url: &str, scratch: &Path) -> Result<File, String> {
         let call = Call::new("GET", url, Body::NONE);
@@ -569,6 +655,9 @@ struct Call<'a> {
     body: Body<'a>,
     /// Nobody repeats it, and nothing that it needs either.
     once: bool,
+    /// Optional absolute deadline, minimum viable HTTP attempt budget, and expiry code bounding
+    /// both identity-token acquisition and HTTP I/O.
+    deadline: Option<(Instant, Duration, &'static str)>,
 }
 
 impl<'a> Call<'a> {
@@ -580,6 +669,7 @@ impl<'a> Call<'a> {
             attempt: None,
             body,
             once: false,
+            deadline: None,
         }
     }
 
@@ -636,6 +726,36 @@ impl<'a> DirectBrokerClient<'a> {
             let stream = self.broker.connect(&SMALL)?;
             ask(stream, self.broker.host(), &request, MAX_MESSAGE_BYTES)
         });
+        sent.map_err(|e| e.code("broker"))
+    }
+
+    /// Like [`Self::send`], but bounded by an absolute `deadline` across per-attempt HTTP timeouts
+    /// and retry backoff, requiring at least `min_attempt` remaining to start or retry an attempt.
+    pub fn send_until(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: &[u8],
+        deadline: Instant,
+        min_attempt: Duration,
+        expired_code: &'static str,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        let request = Request {
+            method,
+            target: path,
+            headers: &[("x-broker-relay-token", &self.relay_token)],
+            body: Body::Bytes(body),
+        };
+        let sent = persist_until(
+            self.cloud.second,
+            deadline,
+            min_attempt,
+            expired_code,
+            || {
+                let stream = self.broker.connect_until(&SMALL, deadline)?;
+                ask(stream, self.broker.host(), &request, MAX_MESSAGE_BYTES)
+            },
+        );
         sent.map_err(|e| e.code("broker"))
     }
 }
@@ -1161,5 +1281,166 @@ mod tests {
         assert!(scheduler.is_cancelled(&Obj::default()));
         let refused = folder.file("a", &std::env::temp_dir()).err();
         assert_eq!(refused, Some("download_answer_in_chunks".into()));
+    }
+
+    #[test]
+    fn release_send_until_bounds_token_fetch_http_timeout_and_retry_backoff() {
+        // 1. Stalled metadata server during `SchedulerClient::send_until` must abort at
+        //    `deadline - min_attempt` (not hang for SMALL's 120 s) and never reach `/release`.
+        let (far, _) = cloud(nowhere());
+        let silent_meta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(meta_addr) = silent_meta.local_addr().unwrap() else {
+            panic!("an IPv4 address")
+        };
+        let near = Cloud::loopback(
+            meta_addr,
+            far.front.addr.into(),
+            &[&far.root],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let scheduler = SchedulerClient::new(&near, SCHEDULER_URL, "worker-1").unwrap();
+        let url = format!("{}/release", scheduler.broker_url("batch-1"));
+        let started = Instant::now();
+        let err = scheduler
+            .send_until(
+                "POST",
+                &url,
+                b"req",
+                started + Duration::from_millis(200),
+                Duration::from_millis(100),
+                "attest_claim_expired",
+            )
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            err == "metadata_unreachable" || err == "attest_claim_expired",
+            "unexpected err: {err}"
+        );
+        assert!(far.asked(SCHEDULER).is_empty());
+
+        // 2. Slow metadata server that returns a valid token only after `< min_attempt` remains
+        //    must NEVER open a connection or send `/release`.
+        let slow_meta = serve(None, |_| {
+            std::thread::sleep(Duration::from_millis(120));
+            let mut reply = Reply::new(200, IDENTITY_TOKEN);
+            reply.headers.push(("Metadata-Flavor", "Google".into()));
+            reply
+        });
+        let near_slow = Cloud::loopback(
+            slow_meta.addr,
+            far.front.addr.into(),
+            &[&far.root],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let scheduler_slow = SchedulerClient::new(&near_slow, SCHEDULER_URL, "worker-1").unwrap();
+        let started = Instant::now();
+        let err = scheduler_slow
+            .send_until(
+                "POST",
+                &url,
+                b"req",
+                started + Duration::from_millis(180),
+                Duration::from_millis(100),
+                "attest_claim_expired",
+            )
+            .unwrap_err();
+        assert!(
+            err == "metadata_unreachable" || err == "attest_claim_expired",
+            "unexpected err: {err}"
+        );
+        assert!(
+            far.asked(SCHEDULER).is_empty(),
+            "must not send /release once remaining budget drops below min_attempt"
+        );
+
+        // 3. Retryable 503 on SchedulerClient::send_until where `remaining > pause` (60 ms) but
+        //    `remaining < pause + min_attempt` (60 ms + 200 ms) stops after 1 attempt instead of
+        //    sleeping into a doomed retry.
+        let seen_sched = Arc::new(AtomicU64::new(0));
+        let seen_sched_c = Arc::clone(&seen_sched);
+        let (far2, _) = cloud(Box::new(move |_| {
+            seen_sched_c.fetch_add(1, Ordering::SeqCst);
+            Reply::new(503, "")
+        }));
+        let near2 = Cloud::loopback(
+            far2.metadata.addr,
+            far2.front.addr.into(),
+            &[&far2.root],
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        let scheduler2 = SchedulerClient::new(&near2, SCHEDULER_URL, "worker-1").unwrap();
+        let started = Instant::now();
+        let err = scheduler2
+            .send_until(
+                "POST",
+                &url,
+                b"req",
+                started + Duration::from_millis(240),
+                Duration::from_millis(200),
+                "attest_claim_expired",
+            )
+            .unwrap_err();
+        assert_eq!(err, "scheduler_503");
+        assert_eq!(seen_sched.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(180));
+
+        // 4. DirectBrokerClient::send_until likewise requires `pause + min_attempt` to retry and
+        //    issues zero HTTP calls when remaining < min_attempt or already expired.
+        let seen_direct = Arc::new(AtomicU64::new(0));
+        let seen_direct_c = Arc::clone(&seen_direct);
+        let flaky_broker = serve(None, move |_| {
+            seen_direct_c.fetch_add(1, Ordering::SeqCst);
+            Reply::new(503, "")
+        });
+        let direct = DirectBrokerClient::new(
+            &near2,
+            &format!("http://{}", flaky_broker.addr),
+            token("relay"),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let err = direct
+            .send_until(
+                "POST",
+                "/release",
+                b"req",
+                started + Duration::from_millis(240),
+                Duration::from_millis(200),
+                "attest_claim_expired",
+            )
+            .unwrap_err();
+        assert_eq!(err, "broker_503");
+        assert_eq!(seen_direct.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(180));
+
+        // 5. Remaining < min_attempt and already-expired deadlines issue zero HTTP calls.
+        let too_short = Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            direct.send_until(
+                "POST",
+                "/release",
+                b"req",
+                too_short,
+                Duration::from_millis(200),
+                "attest_claim_expired",
+            ),
+            Err("attest_claim_expired".into())
+        );
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            direct.send_until(
+                "POST",
+                "/release",
+                b"req",
+                past,
+                Duration::from_millis(200),
+                "attest_claim_expired",
+            ),
+            Err("attest_claim_expired".into())
+        );
+        assert_eq!(seen_direct.load(Ordering::SeqCst), 1);
     }
 }

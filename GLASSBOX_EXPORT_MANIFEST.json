@@ -16,7 +16,7 @@
       ],
       "path": "stub/test_box_stub.py",
       "reason": "tests that compare with code outside this repository are left out",
-      "sha256_in_commit": "6b0f45986283423fb7bb029b8baae1f8778ae684265304db63fcd838bd83849f"
+      "sha256_in_commit": "83aa878a01b9faf126f1a584d04a6567b607cc0af46d6382b7eafb3509fb1f32"
     },
     {
       "left_out": [],
@@ -37,12 +37,12 @@
       "sha256_in_commit": "651208e759f6f3f53ed7b20c998dd78c582449b7271df3c0c05c125508714563"
     }
   ],
-  "commit": "a66f401ccbfef95f2047b6cdc154d4eea3c0a2de",
+  "commit": "1d59d1a901d2903ac973e43802dd2031297fba1a",
   "docker_context": {
-    "bytes": 873088,
+    "bytes": 901052,
     "dockerfiles": {
       "Dockerfile.broker": {
-        "bytes": 863342,
+        "bytes": 891306,
         "examples_bytes": 0,
         "files": 45,
         "sources": [
@@ -94,7 +94,7 @@
         ]
       },
       "Dockerfile.kernel": {
-        "bytes": 873088,
+        "bytes": 901052,
         "examples_bytes": 0,
         "files": 46,
         "sources": [
@@ -174,7 +174,7 @@
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "da4a10f0abaffe0d4923380017b997b7cf22fc54828909894fa11bf1d23e2478",
+      "sha256": "bd2f3120811b05681cc27f6f8649e55f52d7f5fcc501ac8ce8b6dd6db8b5adab",
       "size": 3434
     },
     "Cargo.lock": {
@@ -204,12 +204,12 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "9df450ef66cf7737a7be252f38baf9a0bde18234055ed7cfdf5ae9cd80788c45",
+      "sha256": "b512c43bd2a3cb914415d000f13ef8ca9e26645ba1412681aabe86699b14c332",
       "size": 9879
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "c9dfbe3a719c3aedc0f0cd29c438d79237fa684c46182a28ca1a40f9f9ef3047",
+      "sha256": "0a192e96819bbd45d67ae828d62b341435cbe50fe9139653e4b4ae0ee0c9897a",
       "size": 13500
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
@@ -234,8 +234,8 @@
     },
     "crates/tl-enclave-kernel/src/drive.rs": {
       "mode": "100644",
-      "sha256": "ad855f6d9c3c1911d8fa9339aca830faa505bd2d2acb36b4476d8596601ebd40",
-      "size": 54067
+      "sha256": "27b942b43ee0238bcc3d629b20accca917b50a6b3fdb09a8aeb3dbb3ede980eb",
+      "size": 55517
     },
     "crates/tl-enclave-kernel/src/fatal.rs": {
       "mode": "100644",
@@ -249,23 +249,23 @@
     },
     "crates/tl-enclave-kernel/src/gcp.rs": {
       "mode": "100644",
-      "sha256": "d427944518d5ab2799ba49f3b6ae6db7e9f94c842c088d4a4e0b0b350178d7e6",
-      "size": 48244
+      "sha256": "084872045bde30d41c4b88c1098c45148cf9f62be96d8458977b2c8201ef99ee",
+      "size": 58917
     },
     "crates/tl-enclave-kernel/src/http_client.rs": {
       "mode": "100644",
-      "sha256": "f8870bf58aae32cde8e76a32b19d2d453e60e51806ffea003b0bc55cc0546c78",
-      "size": 52387
+      "sha256": "b4f6324034c4aeeb8fc406850a4a3bd254b27744c9e5af9679cc7f8dc0a5774a",
+      "size": 56795
     },
     "crates/tl-enclave-kernel/src/jail.rs": {
       "mode": "100644",
-      "sha256": "5c61e03c8d900eba4e9af9fbf2c6764d39fe9b81dd1c8b9c03181ce0449d363f",
-      "size": 32696
+      "sha256": "453ed49d32259e1479571bb9e036a9e5340a154d0e24734c6ce6132f5a13fac9",
+      "size": 38091
     },
     "crates/tl-enclave-kernel/src/job.rs": {
       "mode": "100644",
-      "sha256": "af2255bf3bafda1eb37f9a557c5299af809588c16c4716739a58edb2f15e9fc2",
-      "size": 67226
+      "sha256": "3c4cf48a839e020160485a7347a146c679f19610f52f774921748697846a88e2",
+      "size": 69137
     },
     "crates/tl-enclave-kernel/src/json_out.rs": {
       "mode": "100644",
@@ -319,18 +319,18 @@
     },
     "crates/tl-enclave-kernel/src/sandbox.rs": {
       "mode": "100644",
-      "sha256": "459772ed90fab03c9b49b45fd76bab48c8eadd56b5629316a8580ec80b061733",
-      "size": 27060
+      "sha256": "91e3e639c361c6af64f706b5cfc6b771733da02c09a9b4b3d0bf6691c41fb8cd",
+      "size": 28063
     },
     "crates/tl-enclave-kernel/src/spawn.rs": {
       "mode": "100644",
-      "sha256": "53a5f8cfe86aa28a02b3cb7f439fcd6327cf7dd4107c74b707cc46f5055c2fdf",
-      "size": 40045
+      "sha256": "4bb7238bf6373b4231d991bcd98eae068dcc3de302d855d6961d27f20bb7c56e",
+      "size": 40192
     },
     "crates/tl-enclave-kernel/src/tls.rs": {
       "mode": "100644",
-      "sha256": "22a1439aaf0d15a9f3d66c5ce7e9808cdcff291996bb8be1528f23677df62424",
-      "size": 29618
+      "sha256": "d1fe0f1e8f3fd7a45c5f7ca3afb9c215a5291cbcccba8ef0770737a667f05647",
+      "size": 31387
     },
     "crates/tl-enclave-kernel/src/uds_connect.rs": {
       "mode": "100644",
@@ -434,8 +434,8 @@
     },
     "crates/tl-key-broker/src/state.rs": {
       "mode": "100644",
-      "sha256": "a13b3f7109183e62f5936e9362a0d092bfc600e4e58b5072dd87f2de00c38e89",
-      "size": 72488
+      "sha256": "67e3141e2072c609282efd24eff6341a2bd5c5fdb48088a64a3b04d9e1793915",
+      "size": 73696
     },
     "crates/tl-key-broker/src/uds_peer.rs": {
       "mode": "100644",
@@ -914,18 +914,18 @@
     {
       "files": 6,
       "group": "tcb",
-      "lines": 3411,
+      "lines": 3434,
       "path": "crates/tl-key-broker",
       "role": "Holds a job's keys in memory, releases them to one attested VM",
-      "sloc": 1230
+      "sloc": 1231
     },
     {
       "files": 20,
       "group": "tcb",
-      "lines": 11333,
+      "lines": 12045,
       "path": "crates/tl-enclave-kernel",
       "role": "PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload",
-      "sloc": 5130
+      "sloc": 5391
     },
     {
       "files": 1,

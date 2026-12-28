@@ -61,6 +61,7 @@ const SETUP_CODES: &[&str] = &[
     "gid_map",
     "groups_verify_failed",
     "ignore_loglevel_set",
+    "ignore_loglevel_unreadable",
     "lo_sock",
     "lo_up",
     "mkdir_bind",
@@ -102,6 +103,8 @@ const SETUP_CODES: &[&str] = &[
     "statfs_failed",
     "swap_active",
     "syslog_console_off_failed",
+    "sysrq_enabled",
+    "sysrq_unreadable",
     "system_link",
     "system_link_outside_usr",
     "system_path_unusable",
@@ -112,6 +115,8 @@ const SETUP_CODES: &[&str] = &[
     "unshare_failed",
     "usr_link",
     "vsock_allowed",
+    "vsock_socketpair_allowed",
+    "vsock_socketpair_wrong_errno",
     "vsock_wrong_errno",
 ];
 

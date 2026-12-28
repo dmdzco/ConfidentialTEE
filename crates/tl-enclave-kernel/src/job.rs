@@ -45,6 +45,13 @@ const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAIM_TTL: Duration = Duration::from_secs(900);
 /// What must be left of it when the broker is asked for the keys: as long as one request may take.
 const RELEASE_MARGIN: Duration = Duration::from_secs(120);
+/// Safety buffer reserved before `CLAIM_TTL` so a `/release` reply arriving right at the deadline
+/// still clears `run_attested`'s `elapsed() <= CLAIM_TTL` check without burning a single-use grant.
+const RELEASE_DEADLINE_BUFFER: Duration = Duration::from_secs(5);
+/// Minimum viable budget required before `release_deadline()` to start or retry a `/release` HTTP
+/// call, preventing a doomed attempt with milliseconds left from spending a single-use grant at
+/// the broker while timing out locally past `CLAIM_TTL`.
+pub const MIN_RELEASE_ATTEMPT: Duration = Duration::from_secs(10);
 pub const MAX_JOB_SECS: u64 = 86_100;
 const SEALED_CHUNK_BYTES: usize = MEMBER_CHUNK_BYTES + AEAD_TAG_LEN;
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
@@ -75,6 +82,15 @@ pub trait BoxExecutor {
 
 pub trait LauncherClient {
     fn mint_token(&self, audience: &str, nonces: &[String]) -> Result<String, &'static str>;
+
+    fn mint_token_with_timeout(
+        &self,
+        audience: &str,
+        nonces: &[String],
+        _timeout: Duration,
+    ) -> Result<String, &'static str> {
+        self.mint_token(audience, nonces)
+    }
 }
 
 pub struct UdsLauncher(pub PathBuf);
@@ -82,6 +98,15 @@ pub struct UdsLauncher(pub PathBuf);
 impl LauncherClient for UdsLauncher {
     fn mint_token(&self, audience: &str, nonces: &[String]) -> Result<String, &'static str> {
         launcher_token(&self.0, audience, nonces, LAUNCHER_TIMEOUT)
+    }
+
+    fn mint_token_with_timeout(
+        &self,
+        audience: &str,
+        nonces: &[String],
+        timeout: Duration,
+    ) -> Result<String, &'static str> {
+        launcher_token(&self.0, audience, nonces, LAUNCHER_TIMEOUT.min(timeout))
     }
 }
 
@@ -195,6 +220,12 @@ impl Attested {
     pub fn check_time_left(&self) -> Result<(), &'static str> {
         let left = CLAIM_TTL.saturating_sub(self.since.elapsed());
         ensure(left >= RELEASE_MARGIN, "claim_expired")
+    }
+
+    /// Absolute deadline by which `/release` (including any identity-token fetch, HTTP I/O, and
+    /// retry backoff) must finish so `run_job` does not spend a single-use grant past `CLAIM_TTL`.
+    pub fn release_deadline(&self) -> Instant {
+        self.since + CLAIM_TTL.saturating_sub(RELEASE_DEADLINE_BUFFER)
     }
 }
 
@@ -313,7 +344,11 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         let broker_nonce = sha256(&evidence.challenge);
         let nonces = worker.eat_nonces(&broker_nonce, &challenge.broker_boot_id, job_id);
         let nonces = nonces.map_err(|_| "invalid_claim")?;
-        let jwt = self.launcher.mint_token(WORKER_AUDIENCE_V4, &nonces)?;
+        let left = CLAIM_TTL.saturating_sub(claim.since.elapsed());
+        ensure(!left.is_zero(), "claim_expired")?;
+        let jwt = self
+            .launcher
+            .mint_token_with_timeout(WORKER_AUDIENCE_V4, &nonces, left)?;
         let max_age = CLAIM_TTL.as_secs() as i64;
         let check = |time_check| {
             let expected = AttestationExpectation {
@@ -1253,6 +1288,15 @@ pub(crate) mod tests {
             attested.since = ago(secs);
             assert_eq!(attested.check_time_left(), want, "{secs}");
         }
+        // `release_deadline()` always sits strictly before `since + CLAIM_TTL`.
+        let now = Instant::now();
+        attested.since = now;
+        assert_eq!(
+            attested.release_deadline(),
+            now + CLAIM_TTL - RELEASE_DEADLINE_BUFFER
+        );
+        attested.since = ago(900);
+        assert!(attested.release_deadline() < Instant::now());
     }
 
     /// H3: the launcher of `http1` waited without a limit for a place in a full queue.
