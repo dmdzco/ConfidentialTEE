@@ -6,7 +6,7 @@ AI personalization is incredible, but only as far as we can trust it.
 
 GlassBoxTEE runs one AI job on one person's data in one fresh confidential VM, then throws the VM away. The client
 encrypts its input to a machine whose code it has checked. The operator who runs the machine, the storage and the
-network sees ciphertext. The trusted part is 10,097 lines of code, small enough to read.
+network sees ciphertext. The trusted part is 10,096 lines of code, small enough to read.
 
 Your workload does not have to be public. It runs in a jail without a network, pinned by hash, and the open code around
 it decides what goes in and what comes out.
@@ -52,13 +52,13 @@ walks through each piece.
 | --- | --- | ---: | ---: | ---: |
 | `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 1,900 | 3,720 |
 | `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 6 | 1,230 | 3,411 |
-| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload | 20 | 4,955 | 11,001 |
+| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload | 20 | 4,954 | 10,997 |
 | `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 201 |
 | `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 782 | 2,105 |
 | `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 1,073 | 1,454 |
-| **Trusted code** | | **41** | **10,097** | **21,892** |
+| **Trusted code** | | **41** | **10,096** | **21,888** |
 
-The first four rows run inside attested images: **8,242** lines. SLOC are lines that are neither blank, nor
+The first four rows run inside attested images: **8,241** lines. SLOC are lines that are neither blank, nor
 comments or docstrings, nor in `#[cfg(test)]`; `wc -l` counts everything, tests in the same file included. The export
 measures both from the exact files you see here. [SECURITY.md](SECURITY.md#size-of-each-trusted-file) has them per file.
 

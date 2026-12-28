@@ -120,7 +120,7 @@ it out, `python3 examples/hello_glassbox/docker_context.py` shows it, and CI fai
 
 ## Size of each trusted file
 
-10,097 SLOC in all, 8,242 of them inside attested images.
+10,096 SLOC in all, 8,241 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
@@ -145,7 +145,7 @@ it out, `python3 examples/hello_glassbox/docker_context.py` shows it, and CI fai
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 55 | 201 |
 | `crates/tl-enclave-kernel/src/gcp.rs` | 543 | 1,152 |
 | `crates/tl-enclave-kernel/src/http_client.rs` | 534 | 1,374 |
-| `crates/tl-enclave-kernel/src/jail.rs` | 286 | 651 |
+| `crates/tl-enclave-kernel/src/jail.rs` | 285 | 647 |
 | `crates/tl-enclave-kernel/src/job.rs` | 581 | 1,550 |
 | `crates/tl-enclave-kernel/src/json_out.rs` | 85 | 105 |
 | `crates/tl-enclave-kernel/src/lib.rs` | 23 | 39 |

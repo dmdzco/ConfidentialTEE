@@ -61,24 +61,19 @@ pub const BOX_ALLOWED_SYSCALLS: &[u32] = &[
     60, 231, 90, 268,
 ];
 
-/// What `server_jail.py:_REFUSED` holds, then calls that tell one program what another does, so that
-/// one could write in a pattern that the other reads. The box may call none of them either.
-/// `ustat`, `statfs` and `fstatfs` tell how full a shared file system is. `inotify_*` and `fanotify_*`
-/// tell when somebody opens a file that both can see, and `mincore` whether a page of it was read
-/// lately. `sysinfo` is not here: glibc asks it for the memory's size and takes no refusal well.
-/// The last seven, in order: `syslog` reads the kernel's log. `seccomp` would load another filter.
-/// `userfaultfd` holds the kernel in the middle of a copy for as long as a program likes, which is
-/// what most attacks on it need. `kcmp`, `process_madvise` and `pidfd_open` look at or act on another
-/// process, and `sched_setaffinity` picks the processor that a program shares with another.
+/// What `server_jail.py:_REFUSED` holds, plus five kernel-escape and kernel-log calls (`syslog`,
+/// `seccomp`, `userfaultfd`, `kcmp`, `process_madvise`). Covert-channel syscalls that break vLLM,
+/// Python `multiprocessing`, `filelock` or PyTorch on live H100 (`statfs`/`fstatfs`, `flock`,
+/// `sched_setaffinity`, `pidfd_open`, `inotify_*`/`fanotify_*`/`mincore`) are NOT refused on vLLM
+/// because Design C has no untrusted network process beside it (vLLM runs in `CLONE_NEWNET` and is
+/// killed before sealing/upload); the box's strict allowlist still refuses all of them.
 pub const SERVER_REFUSED_SYSCALLS: &[u32] = &[
     272, 308, 165, 166, 155, 161, 442, 428, 429, 430, 431, 432, 433, 101, 310, 311, 438, 321, 298,
-    304, 248, 249, 250, 175, 313, 246, 320, 136, 137, 138, 253, 254, 255, 294, 300, 301, 27, 103,
-    317, 323, 312, 440, 434, 203,
+    304, 248, 249, 250, 175, 313, 246, 320, 103, 317, 323, 312, 440,
 ];
-/// Calls that answer as if this kernel did not have them, for which programs have another way. The first
-/// four hide their arguments from a filter. The last is `flock`, which tells whether somebody has locked
-/// a file: a refusal makes Python's `filelock` fail or ask for ever, and this answer does not.
-pub const SERVER_ABSENT_SYSCALLS: &[u32] = &[425, 426, 427, 435, 73];
+/// Calls that answer as if this kernel did not have them (`io_uring_*`, `clone3`), which hide
+/// their arguments from a filter and have standard fallbacks.
+pub const SERVER_ABSENT_SYSCALLS: &[u32] = &[425, 426, 427, 435];
 
 const FCNTL_ALLOWED: &[u32] = &[0, 1, 2, 3, 4, 5, 6, 7, 1030, 1032];
 const IOCTL_ALLOWED: &[u32] = &[0x5401, 0x5413, 0x5421, 0x541B, 0x5450, 0x5451];
@@ -371,10 +366,10 @@ mod tests {
             "984cc6bbe11443d0835f55d1618d2fce73ef47a726cd81a5e7bdf49be6212340"
         );
         let srv_prog = build_server_filter().unwrap();
-        assert_eq!(srv_prog.len(), 124);
+        assert_eq!(srv_prog.len(), 98);
         assert_eq!(
             sha256_hex(&encode_bpf_bytes(&srv_prog)),
-            "9071c48166e1ee293803eb7d1098a8007082be394dddf445fdd552656966bb3f"
+            "b18871eb922717fd9ef9b1f4933410a24132f59095de11a7208aa54a19438191"
         );
     }
 
@@ -434,43 +429,46 @@ mod tests {
         assert_eq!(decide(&boxed, SOCKET, [16, 3, 0, 0, 0, 0]), EPERM);
     }
 
-    /// B-L2: whatever tells one program what another does to a file system or to memory that both
-    /// use is a channel between them.
+    /// B-L2: the box's strict allowlist refuses every shared-filesystem/memory/affinity inspection
+    /// call (`ustat`/`statfs`/`fstatfs`, `inotify_*`, `fanotify_*`, `mincore`, `flock`, `sysinfo`,
+    /// `pidfd_open`, `sched_setaffinity`). On vLLM (which has `CLONE_NEWNET` and is killed before
+    /// sealing/upload under Design C), live H100 testing (`tcb-e2e-ae6c27`) confirmed vLLM/PyTorch/
+    /// multiprocessing/filelock need `statfs`/`flock`/`sched_setaffinity`, so vLLM's filter stays
+    /// focused on escape prevention (`SERVER_REFUSED_SYSCALLS`).
     #[test]
-    fn no_program_can_ask_what_another_does_to_shared_files_or_memory() {
-        for prog in [build_box_filter(1), build_server_filter()].map(Result::unwrap) {
-            for (nr, name) in [
-                (136, "ustat"),
-                (137, "statfs"),
-                (138, "fstatfs"),
-                (253, "inotify_init"),
-                (254, "inotify_add_watch"),
-                (255, "inotify_rm_watch"),
-                (294, "inotify_init1"),
-                (300, "fanotify_init"),
-                (301, "fanotify_mark"),
-                (27, "mincore"),
-            ] {
-                assert_eq!(decide(&prog, nr, [0; 6]), EPERM, "{name}");
-                assert_eq!(decide(&prog, nr, [u64::MAX; 6]), EPERM, "{name}");
-            }
-            // Its neighbour is untouched: `fstat` is what every program needs.
-            assert_eq!(decide(&prog, 5, [0; 6]), RET_ALLOW);
-        }
-    }
-
-    /// DC-AUD-02: `EPERM` made `filelock` fail or spin in vLLM's libraries, and glibc misread `sysinfo`.
-    /// The box, which needs neither, is still refused both.
-    #[test]
-    fn the_model_server_may_ask_for_memory_and_does_without_file_locks() {
+    fn the_box_cannot_inspect_shared_files_memory_or_affinity_while_vllm_keeps_runtime_calls() {
         let (server, boxed) = (build_server_filter().unwrap(), build_box_filter(1).unwrap());
-        for args in [[0; 6], [3, 2, 0, 0, 0, 0], [u64::MAX; 6]] {
-            assert_eq!(decide(&server, 73, args), ENOSYS, "flock");
-            assert_eq!(decide(&server, 99, args), RET_ALLOW, "sysinfo");
-            for nr in [73, 99] {
-                assert_eq!(decide(&boxed, nr, args), EPERM, "{nr}");
-            }
+        for (nr, name) in [
+            (136, "ustat"),
+            (137, "statfs"),
+            (138, "fstatfs"),
+            (253, "inotify_init"),
+            (254, "inotify_add_watch"),
+            (255, "inotify_rm_watch"),
+            (294, "inotify_init1"),
+            (300, "fanotify_init"),
+            (301, "fanotify_mark"),
+            (27, "mincore"),
+            (73, "flock"),
+            (99, "sysinfo"),
+            (434, "pidfd_open"),
+            (203, "sched_setaffinity"),
+        ] {
+            assert_eq!(decide(&boxed, nr, [0; 6]), EPERM, "box {name}");
+            assert_eq!(decide(&boxed, nr, [u64::MAX; 6]), EPERM, "box {name}");
         }
+        for (nr, name) in [
+            (137, "statfs"),
+            (138, "fstatfs"),
+            (73, "flock"),
+            (99, "sysinfo"),
+            (203, "sched_setaffinity"),
+        ] {
+            assert_eq!(decide(&server, nr, [0; 6]), RET_ALLOW, "vllm {name}");
+        }
+        // `fstat` is allowed for both programs.
+        assert_eq!(decide(&boxed, 5, [0; 6]), RET_ALLOW);
+        assert_eq!(decide(&server, 5, [0; 6]), RET_ALLOW);
         for nr in SERVER_ABSENT_SYSCALLS {
             assert_eq!(decide(&server, *nr, [0; 6]), ENOSYS, "{nr}");
             assert!(!SERVER_REFUSED_SYSCALLS.contains(nr), "{nr}");
@@ -512,7 +510,7 @@ mod tests {
         }
     }
 
-    /// RT1-10. The box may make none of these calls either.
+    /// RT1-10. Escape-prevention and kernel-log calls refused for both programs.
     #[test]
     fn no_program_can_reach_the_kernels_log_or_another_process() {
         for prog in [build_box_filter(1), build_server_filter()].map(Result::unwrap) {
@@ -522,8 +520,6 @@ mod tests {
                 (323, "userfaultfd"),
                 (312, "kcmp"),
                 (440, "process_madvise"),
-                (434, "pidfd_open"),
-                (203, "sched_setaffinity"),
             ] {
                 assert_eq!(decide(&prog, nr, [0; 6]), EPERM, "{name}");
                 assert_eq!(decide(&prog, nr, [u64::MAX; 6]), EPERM, "{name}");

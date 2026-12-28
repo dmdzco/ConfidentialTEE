@@ -14,7 +14,7 @@ Rewards are paid per distinct root cause (first valid report wins). When we clos
 
 ## In scope
 
-The 10,097 lines of trusted code, at the latest commit of the default branch:
+The 10,096 lines of trusted code, at the latest commit of the default branch:
 
 - `crates/tl-tee-core`, `crates/tl-key-broker`, `crates/tl-enclave-kernel`, `crates/tl-ffi`
 - `stub/box_stub.py`

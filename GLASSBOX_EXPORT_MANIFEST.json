@@ -16,7 +16,7 @@
       ],
       "path": "stub/test_box_stub.py",
       "reason": "tests that compare with code outside this repository are left out",
-      "sha256_in_commit": "1dd2afa83bb87f441a0fd89327b89e027b1922daac437905ff8d3d3ef5f67c2d"
+      "sha256_in_commit": "6b0f45986283423fb7bb029b8baae1f8778ae684265304db63fcd838bd83849f"
     },
     {
       "left_out": [],
@@ -37,12 +37,12 @@
       "sha256_in_commit": "e5dcd80463daa5a2916319766cb3216436f0851644ff61bf4e228089633657bd"
     }
   ],
-  "commit": "62e43e9d9cc2ed4f2a2797e7c6e2f3e345749a1a",
+  "commit": "3667fdbc1dc19d53bfd566d1e97cd9b9e8d2946e",
   "docker_context": {
-    "bytes": 860147,
+    "bytes": 859704,
     "dockerfiles": {
       "Dockerfile.broker": {
-        "bytes": 850401,
+        "bytes": 849958,
         "examples_bytes": 0,
         "files": 45,
         "sources": [
@@ -94,7 +94,7 @@
         ]
       },
       "Dockerfile.kernel": {
-        "bytes": 860147,
+        "bytes": 859704,
         "examples_bytes": 0,
         "files": 46,
         "sources": [
@@ -174,7 +174,7 @@
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "27e7a832806dcd40d008d3eb420f4c1f8e9be4ed484823ae454435c6d5770ec9",
+      "sha256": "6267450f9b9e1d921453b5e59d930543e46b29d2444c60f6b54d3ad884e00dd8",
       "size": 3380
     },
     "Cargo.lock": {
@@ -204,12 +204,12 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "9d9bddc6270a3cfe32fe1e41fdcb7a59945228c1627c2023895679bb60b40568",
+      "sha256": "49466d47f11a2054d8833b0cd1140178eb76152b4f1467ce5a1060a0626866a2",
       "size": 9879
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "c6e97fb815a4650a34eac5d5ed5562a7a3191dcfd77d49938474055b300d44a3",
+      "sha256": "de37ff35625994474e338df56eeeeb445848bb0862aac6d920332660d383c72c",
       "size": 12352
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
@@ -259,8 +259,8 @@
     },
     "crates/tl-enclave-kernel/src/jail.rs": {
       "mode": "100644",
-      "sha256": "b212c5e2918e9514fe5f72cdcc0c5d6bbf74ee2bc2fbe18c45960847f0a99cf4",
-      "size": 26113
+      "sha256": "184d894cd3f4f7da2791c060128d378be51c3c6b6e8b747679377c4be5cf36a9",
+      "size": 25670
     },
     "crates/tl-enclave-kernel/src/job.rs": {
       "mode": "100644",
@@ -824,8 +824,8 @@
     },
     "tests_linux/jail_escape_tcb.py": {
       "mode": "100644",
-      "sha256": "7d03f4f796ff23ab72db88747ab81d36c387956c8bb6d0ec8eb462a63ec25911",
-      "size": 54222
+      "sha256": "c08f023f7bfcd5472d87d57825eb8b90e7b21248c3f76331a9883df2dd7f47a2",
+      "size": 54465
     }
   },
   "from_worktree": false,
@@ -887,10 +887,10 @@
     {
       "files": 20,
       "group": "tcb",
-      "lines": 11001,
+      "lines": 10997,
       "path": "crates/tl-enclave-kernel",
       "role": "PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload",
-      "sloc": 4955
+      "sloc": 4954
     },
     {
       "files": 1,

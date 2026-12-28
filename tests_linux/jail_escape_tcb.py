@@ -372,9 +372,12 @@ def wrong_pid_namespace(_: Folders) -> list[str]:
 def wrong_kernel_flags(_: Folders) -> list[str]:
     import resource
 
+    soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
     found = {
         "no_new_privs is off": prctl(39) != 1, "no filter is on": prctl(21) != 2, "dumpable": prctl(3) != 0,
-        "core files are allowed": resource.getrlimit(resource.RLIMIT_CORE) != (0, 0),
+        # `sandbox.rs:harden_pid1` sets `RLIMIT_CORE = 1` (smaller than any ELF core header, blocking both file and piped dumps;
+        # falls back to 0 when the container caps the hard limit at 0).
+        "core files are allowed": not (0 <= soft <= hard <= 1),
     }
     return [name for name, wrong in found.items() if wrong]
 
@@ -438,7 +441,7 @@ _CLONE_THREAD, _SIGCHLD = 0x00010000, 17
 _NEW = {"user": 0x10000000, "net": 0x40000000, "mount": 0x00020000, "pid": 0x20000000, "ipc": 0x08000000, "uts": 0x04000000,
         "cgroup": 0x02000000, "time": 0x00000080}
 _BOX_ROOT = {"bin", "lib", "lib64", "usr", "dev", "opt", "app"}
-_BOX_LAYOUT = {"/dev": {"null"}, "/opt": {"threadline", "tl", "tl-artifacts", "tl-run"}, "/opt/tl": {"box_stub.py"},
+_BOX_LAYOUT = {"/dev": {"null"}, "/opt": {"threadline", "tl", "tl-artifacts", "tl-run", "uv"}, "/opt/tl": {"box_stub.py"},
                "/opt/tl-artifacts": {"closed-code.tar", "runtime-manifest.json"}}
 
 CHECKS: tuple[Check, ...] = (
