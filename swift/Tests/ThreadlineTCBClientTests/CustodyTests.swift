@@ -825,14 +825,14 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
         let store = try openWithFloor()
         let lock = folder.appendingPathComponent("\(tenant).lock")
         #expect(try mode(folder) == 0o700 && mode(lock) == 0o600)
-        for (url, good, bad) in [(folder, 0o755, [0o720, 0o702, 0o777]), (lock, 0o600, [0o620, 0o602])] {
+        for (url, good, bad) in [(folder, 0o700, [0o755, 0o720, 0o702, 0o777]), (lock, 0o600, [0o640, 0o620, 0o602])] {
             for mode in bad {
                 try setMode(mode, url)
                 #expect(throws: TEELockError.notPrivate) { try store.state(for: tenant) }
             }
             try setMode(0o777, folder)
             #expect(throws: TEELockError.notPrivate) { try open() }
-            try setMode(0o755, folder)
+            try setMode(0o700, folder)
             try setMode(good, url)
             #expect(try store.state(for: tenant).revision == 1)
         }

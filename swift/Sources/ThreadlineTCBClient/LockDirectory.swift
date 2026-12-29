@@ -10,11 +10,18 @@ public enum TEELockError: Error, Equatable, Sendable {
 public struct TEELockDirectory: Sendable {
     private let path: String
 
-    /// Makes the folder if there is none. One that is a link, or that others can write to, is refused.
+    /// Makes the folder if there is none (atomically `0o700` so concurrent callers never observe a wider mode).
+    /// One that is a link, or that others can access, is refused.
     public init(_ folder: URL) throws {
         path = folder.path
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let parent = folder.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(
+                at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        if Darwin.mkdir(path, 0o700) != 0 && errno != EEXIST {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         try checkFolder()
     }
 
@@ -43,7 +50,7 @@ public struct TEELockDirectory: Sendable {
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { throw lastPOSIXError() }
-        let isPrivate = info.st_mode & S_IFMT == type && info.st_mode & 0o022 == 0
+        let isPrivate = info.st_mode & S_IFMT == type && info.st_mode & 0o077 == 0
         guard isPrivate, info.st_uid == getuid() else { throw TEELockError.notPrivate }
         return handle
     }

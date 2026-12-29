@@ -37,7 +37,7 @@
       "sha256_in_commit": "651208e759f6f3f53ed7b20c998dd78c582449b7271df3c0c05c125508714563"
     }
   ],
-  "commit": "21fa427173a0d62dfe86314d890c14c382076918",
+  "commit": "c06d7d1cd711ad2a53854be6b02c51decb0cfa52",
   "docker_context": {
     "bytes": 954515,
     "dockerfiles": {
@@ -174,7 +174,7 @@
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "3b6b52f38e179b1509c2d0151783063e9e89cd9a18590a4af10e787fd17ffaf2",
+      "sha256": "da367c9898a1293ab70af2d9550df3b5240e308597e27ec3b97527b022daebd2",
       "size": 3432
     },
     "Cargo.lock": {
@@ -204,12 +204,12 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "63c68f70f60f76434ce1c99d5a5aecdf020b9a9c49fd7e6b95d212938047168e",
+      "sha256": "62f89dfb152781200d5083ce6d0634f7bcb93211198973da8b6cada1b660dd78",
       "size": 9878
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "3a7a34cdcb6e554cca10b38c19148832739f16c40d2f342c3e1429b9a2abdeaf",
+      "sha256": "7fa4cb899b1c7929e327b48ca546ba0c0f8b085acd77daf3015911416f5b4824",
       "size": 13502
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
@@ -779,13 +779,13 @@
     },
     "swift/Sources/ThreadlineTCBClient/LockDirectory.swift": {
       "mode": "100644",
-      "sha256": "b809581f4bf84567a85a48d8368428fb32a67bc6f9044debc13978d8e1756f23",
-      "size": 2517
+      "sha256": "625ef39b15dad3331140f999e45b4138185d2cca45d90775679866f0d69a4551",
+      "size": 2876
     },
     "swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift": {
       "mode": "100644",
-      "sha256": "c73e9d1b745b2b841f8e90792d7533db30c72ba15e2f733df889a23db8d63e4c",
-      "size": 9699
+      "sha256": "911310470c44e302d94bf24c4755d1e8d5c1e0c1a7edab1219bc90ebc0cdf619",
+      "size": 10259
     },
     "swift/Sources/ThreadlineTCBClient/SecretBytes.swift": {
       "mode": "100644",
@@ -799,8 +799,8 @@
     },
     "swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift": {
       "mode": "100644",
-      "sha256": "cd61a79657e6fa3fb65c1ad61495b94cdcaa8b4d64bf7209088d7f53d0130fd5",
-      "size": 34232
+      "sha256": "a5852b800df7e543a75c953938cc255c29afda2ad811c92afd0def704dda5d96",
+      "size": 34559
     },
     "swift/Sources/tl-tcb-cli/CLI.swift": {
       "mode": "100644",
@@ -834,8 +834,8 @@
     },
     "swift/Tests/ThreadlineTCBClientTests/CustodyTests.swift": {
       "mode": "100644",
-      "sha256": "eb5dc241e30bf42bb26658c5972a4c88c32e0621f42d8f9faa0bf80f8e138a8b",
-      "size": 47504
+      "sha256": "cc42f024a0c80af71c227ac47f2b20bfa68feaaa15328cb4f9c77a2da49b1623",
+      "size": 47518
     },
     "swift/Tests/ThreadlineTCBClientTests/TestJSON.swift": {
       "mode": "100644",
@@ -946,10 +946,10 @@
     {
       "files": 5,
       "group": "tcb",
-      "lines": 1454,
+      "lines": 1478,
       "path": "swift/Sources/ThreadlineTCBClient",
       "role": "Mac client: key custody and rollback state",
-      "sloc": 1073
+      "sloc": 1094
     },
     {
       "files": 4,

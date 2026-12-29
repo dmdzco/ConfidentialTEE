@@ -130,7 +130,7 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 
 ## Size of each trusted file
 
-11,225 SLOC in all, 9,359 of them inside attested images.
+11,246 SLOC in all, 9,359 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
@@ -170,10 +170,10 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 | `stub/box_stub.py` | 157 | 201 |
 | `crates/tl-ffi/src/client_ops.rs` | 302 | 355 |
 | `crates/tl-ffi/src/lib.rs` | 491 | 1,775 |
-| `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 37 | 52 |
-| `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 138 | 189 |
+| `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 43 | 59 |
+| `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 147 | 199 |
 | `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 51 | 81 |
 | `swift/Sources/ThreadlineTCBClient/TEEKeyStoreV3.swift` | 241 | 329 |
-| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 606 | 803 |
+| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 612 | 810 |
 
 SLOC are lines that are neither blank, nor comments or docstrings, nor in `#[cfg(test)]`.

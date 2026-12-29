@@ -275,14 +275,17 @@ public struct TLCoreBridge: Sendable {
         }
         guard sha256(manifest) == terms.inputManifestSha256 else { return false }
         let named = try? read(SecretBytes(copying: manifest), manifest.count) { reader in
-            var (named, last) = ([String: String](), "")
+            var (named, last, seenLower) = ([String: String](), "", Set<String>())
             let count = try reader.count()
             guard (1...maxBundles).contains(count) else { throw TLCoreError.malformedAnswer }
             for _ in 0..<count {
                 let (name, meta) = (try reader.text(), try reader.meta())
                 // No id is empty, so the first one ascends too.
                 let ascends = last.utf8.lexicographicallyPrecedes(name.utf8)
-                guard ascends, isID(name), meta.isPossible else { throw TLCoreError.malformedAnswer }
+                let lower = name.lowercased()
+                guard ascends, isID(name), !reservedMemberNames.contains(lower), seenLower.insert(lower).inserted,
+                      meta.isPossible
+                else { throw TLCoreError.malformedAnswer }
                 (named[name], last) = (meta.keySha256, name)
             }
             return named
@@ -619,6 +622,10 @@ extension TLMemberMeta {
 
 private let wireVersion: UInt8 = 4
 private let keyBytes = 32
+private let reservedMemberNames: Set<String> = [
+    "manifest", "manifest.bin", "wrapped_keys.bin", "receipt.bin", "worker.jwt", "job.json",
+]
+
 /// As many as Rust takes, in a grant and in a manifest.
 private let maxBundles = 128
 

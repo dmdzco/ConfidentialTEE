@@ -116,7 +116,8 @@ public final class MonotonicSeqStoreV3: Sendable {
 
     // MARK: Loading and saving, always under the lock
 
-    /// A tenant new to this store continues the chain that the app's MonotonicSeqStore.swift kept.
+    /// Continues the chain that the app's MonotonicSeqStore.swift kept, on every load (not only first use),
+    /// so the older store and this store cannot split-brain or fork.
     private func load(_ tenantID: String) throws -> TEETenantState {
         var state = TEETenantState()
         if let data = try secrets.load(account: TEEKeychainNames.statePrefix + tenantID) {
@@ -124,12 +125,21 @@ public final class MonotonicSeqStoreV3: Sendable {
             guard state.revision > 0, state.floor == (try? state.floor.validated()) else {
                 throw MonotonicSeqV3Error.corruptedState
             }
-        } else if let old = try secrets.load(account: TEEKeychainNames.sequencePrefix + tenantID) {
-            state.chain = try decode(old)
         }
         let (seq, hash) = (state.chain.lastSeq, state.chain.lastManifestHash)
         guard hash.map(isLowercaseHex64) ?? true, (seq == 0) == (hash == nil), seq <= Int64.max else {
             throw MonotonicSeqV3Error.corruptedState
+        }
+        if let old = try secrets.load(account: TEEKeychainNames.sequencePrefix + tenantID) {
+            let legacy: TLChainState = try decode(old)
+            guard legacy.lastManifestHash.map(isLowercaseHex64) ?? true,
+                  (legacy.lastSeq == 0) == (legacy.lastManifestHash == nil), legacy.lastSeq <= Int64.max
+            else { throw MonotonicSeqV3Error.corruptedState }
+            if legacy.lastSeq > seq {
+                state.chain = legacy
+            } else if legacy.lastSeq == seq, legacy.lastManifestHash != hash {
+                throw MonotonicSeqV3Error.corruptedState
+            }
         }
         return state
     }
