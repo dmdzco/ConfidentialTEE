@@ -22,7 +22,7 @@ public struct TEELockDirectory: Sendable {
         if Darwin.mkdir(path, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try checkFolder()
+        try repairAndCheckFolder()
     }
 
     /// The one for whoever uses the Keychain items of `service`: another process must find the same folder.
@@ -39,6 +39,26 @@ public struct TEELockDirectory: Sendable {
             guard errno == EINTR else { throw lastPOSIXError() }
         }
         return try body()
+    }
+
+    /// Upgrades a user-owned directory with wider permissions (e.g. `0o755` from older versions) to `0o700` via `fchmod`.
+    /// Symlinks, non-directories, foreign owners, and failed `fchmod` calls fail closed.
+    private func repairAndCheckFolder() throws {
+        let descriptor = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw lastPOSIXError() }
+        defer { _ = Darwin.close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw lastPOSIXError() }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { throw TEELockError.notPrivate }
+        if (info.st_mode & 0o077) != 0 {
+            guard fchmod(descriptor, 0o700) == 0 else { throw TEELockError.notPrivate }
+            var recheck = stat()
+            guard fstat(descriptor, &recheck) == 0,
+                  recheck.st_mode & S_IFMT == S_IFDIR,
+                  recheck.st_uid == getuid(),
+                  (recheck.st_mode & 0o077) == 0
+            else { throw TEELockError.notPrivate }
+        }
     }
 
     private func checkFolder() throws { try open(path, O_RDONLY | O_DIRECTORY, S_IFDIR).close() }

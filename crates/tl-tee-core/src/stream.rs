@@ -49,6 +49,7 @@ pub struct PaddedResultReader<R> {
     header_pos: usize,
     raw_len: u64,
     body_read: u64,
+    eof_checked: bool,
     pad_left: u64,
 }
 
@@ -64,6 +65,7 @@ impl<R: Read> PaddedResultReader<R> {
             header_pos: 0,
             raw_len,
             body_read: 0,
+            eof_checked: false,
             pad_left: total - RESULT_PAD_HEADER_BYTES - raw_len,
         })
     }
@@ -92,6 +94,22 @@ impl<R: Read> Read for PaddedResultReader<R> {
             }
             self.body_read += n as u64;
             return Ok(n);
+        }
+        if !self.eof_checked {
+            let mut probe = [0u8; 1];
+            loop {
+                match self.inner.read(&mut probe) {
+                    Ok(0) => {
+                        self.eof_checked = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "output_changed"));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
         }
         if self.pad_left > 0 {
             let take = self.pad_left.min(buf.len() as u64) as usize;
@@ -287,14 +305,23 @@ impl MemberOpener {
             return Err(STREAM.err("poisoned"));
         }
         let remaining = self.expected.chunk_count.saturating_sub(self.stream.next);
-        STREAM.check(remaining > 0, "extra chunk")?;
+        if remaining == 0 {
+            self.failed = true;
+            return Err(STREAM.err("extra chunk"));
+        }
         let next_bytes = self.stream.bytes.checked_add(ct.len() as u64);
-        STREAM.check(
-            next_bytes.is_some_and(|n| n <= self.expected.total_ciphertext_bytes),
-            "extra bytes",
-        )?;
+        if !next_bytes.is_some_and(|n| n <= self.expected.total_ciphertext_bytes) {
+            self.failed = true;
+            return Err(STREAM.err("extra bytes"));
+        }
         let (nonce, aad) = self.stream.nonce_and_aad(remaining == 1);
-        let pt = aead_open(&self.stream.key, &nonce, &aad, ct)?;
+        let pt = match aead_open(&self.stream.key, &nonce, &aad, ct) {
+            Ok(pt) => pt,
+            Err(err) => {
+                self.failed = true;
+                return Err(err);
+            }
+        };
         if let Err(err) = self.stream.absorb(ct) {
             self.failed = true;
             return Err(err);
@@ -346,7 +373,7 @@ mod tests {
             out.extend_from_slice(&o.open_chunk(c).unwrap());
         }
         assert_eq!(o.open_chunk(&ct[0]), Err(STREAM.err("extra chunk")));
-        o.finish().unwrap();
+        assert_eq!(o.finish().err(), Some(STREAM.err("poisoned")));
         assert_eq!(out, b"part-0-part-1-");
 
         assert!(opener("b1", &meta).open_chunk(&ct[1]).is_err(), "reordered");
@@ -407,17 +434,17 @@ mod tests {
             Some(STREAM.err("bad meta"))
         );
         let (ct, real_key, real_meta) = sealed(&[b"hello"]);
-        let mut o = MemberOpener::new(scope("b1"), real_key, real_meta).unwrap();
+        let mut o = MemberOpener::new(scope("b1"), real_key.clone(), real_meta.clone()).unwrap();
         let mut bad = ct[0].clone();
         bad[0] ^= 1;
         assert!(o.open_chunk(&bad).is_err());
+        assert_eq!(o.open_chunk(&ct[0]).err(), Some(STREAM.err("poisoned")));
+        assert_eq!(o.finish().err(), Some(STREAM.err("poisoned")));
+        let mut o = MemberOpener::new(scope("b1"), real_key, real_meta).unwrap();
         let mut bigger = ct[0].clone();
         bigger.push(0);
         assert_eq!(o.open_chunk(&bigger).err(), Some(STREAM.err("extra bytes")));
-        assert_eq!(
-            o.finish().err(),
-            Some(STREAM.err("manifest ciphertext mismatch"))
-        );
+        assert_eq!(o.finish().err(), Some(STREAM.err("poisoned")));
     }
 
     #[test]
@@ -454,6 +481,21 @@ mod tests {
         let mut short_reader = PaddedResultReader::new(b"hi".as_slice(), 10).unwrap();
         let mut sink = Vec::new();
         assert!(short_reader.read_to_end(&mut sink).is_err());
+
+        // Grown input must fail with InvalidData("output_changed") even at exact bucket boundary.
+        for (raw, claimed) in [
+            (vec![0x11; 4], 3u64),
+            (
+                vec![0x22; (RESULT_PAD_MIN_BUCKET - RESULT_PAD_HEADER_BYTES + 1) as usize],
+                RESULT_PAD_MIN_BUCKET - RESULT_PAD_HEADER_BYTES,
+            ),
+        ] {
+            let mut grown_reader = PaddedResultReader::new(raw.as_slice(), claimed).unwrap();
+            let mut sink = Vec::new();
+            let err = grown_reader.read_to_end(&mut sink).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "output_changed");
+        }
 
         let mut padded = Vec::new();
         PaddedResultReader::new(b"abc".as_slice(), 3)

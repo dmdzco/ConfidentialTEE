@@ -208,42 +208,72 @@ fn wanted(cancelled: &AtomicBool) -> Result<(), String> {
 /// Brings the job's files, attests for it, runs it, and uploads what it made. The broker gives a VM the keys
 /// once, and only a few VMs per grant. So everything that the network has to bring is here before it is
 /// asked, and nothing that can wait or fail comes between its answer and the job.
-/// Sleeps until the next `quantum_secs` boundary from `started`, plus uniform CSPRNG jitter in
-/// `0..=jitter_max_ms`, returning early if `cancelled` is set.
-fn wait_finish_window(
+fn duration_from_nanos_u128(ns: u128) -> Option<Duration> {
+    let secs = u64::try_from(ns / 1_000_000_000).ok()?;
+    let subsec = (ns % 1_000_000_000) as u32;
+    Some(Duration::new(secs, subsec))
+}
+
+/// Sleeps until the next `quantum_secs` boundary anchored directly to `started`, plus uniform
+/// CSPRNG jitter in `0..=jitter_max_ms`. Never short-circuits on cancellation so post-box cleanup
+/// cannot leak true box completion time.
+fn wait_finish_window_with_rng<F>(
     started: Instant,
     second: Duration,
     quantum_secs: u64,
     jitter_max_ms: u64,
-    cancelled: &AtomicBool,
-) {
-    if quantum_secs == 0 || cancelled.load(Ordering::Acquire) {
-        return;
+    rng: F,
+) -> Result<(), &'static str>
+where
+    F: FnOnce() -> Result<[u8; 8], &'static str>,
+{
+    if quantum_secs == 0 {
+        return Ok(());
     }
     let quantum = second.saturating_mul(u32::try_from(quantum_secs).unwrap_or(u32::MAX));
     let quantum_ns = quantum.as_nanos();
     if quantum_ns == 0 {
-        return;
+        return Ok(());
     }
     let elapsed_ns = started.elapsed().as_nanos();
-    let rem_ns = quantum_ns - (elapsed_ns % quantum_ns);
+    let next_boundary_ns = (elapsed_ns / quantum_ns)
+        .checked_add(1)
+        .and_then(|k| k.checked_mul(quantum_ns))
+        .ok_or("finish_window_overflow")?;
     let jitter_ms = if jitter_max_ms > 0 {
-        random_bytes::<8>()
-            .map(|b| u64::from_le_bytes(b) % (jitter_max_ms + 1))
-            .unwrap_or(0)
+        let bytes = rng()?;
+        let span = u128::from(jitter_max_ms) + 1;
+        (u128::from(u64::from_le_bytes(bytes)) % span) as u64
     } else {
         0
     };
-    let wait = Duration::from_nanos(rem_ns.min(u64::MAX as u128) as u64)
-        .saturating_add(Duration::from_millis(jitter_ms));
-    let target = Instant::now() + wait;
-    while !cancelled.load(Ordering::Acquire) {
+    let jitter_ns = u128::from(jitter_ms).saturating_mul(1_000_000);
+    let total_ns = next_boundary_ns
+        .checked_add(jitter_ns)
+        .ok_or("finish_window_overflow")?;
+    let offset = duration_from_nanos_u128(total_ns).ok_or("finish_window_overflow")?;
+    let target = started
+        .checked_add(offset)
+        .ok_or("finish_window_overflow")?;
+    loop {
         let left = target.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
         }
         std::thread::sleep(left.min(Duration::from_millis(100)));
     }
+    Ok(())
+}
+
+fn wait_finish_window(
+    started: Instant,
+    second: Duration,
+    quantum_secs: u64,
+    jitter_max_ms: u64,
+) -> Result<(), &'static str> {
+    wait_finish_window_with_rng(started, second, quantum_secs, jitter_max_ms, || {
+        random_bytes::<8>().map_err(|_| "rng_failed")
+    })
 }
 
 fn work<B: BoxExecutor, L: LauncherClient>(
@@ -309,18 +339,18 @@ fn work<B: BoxExecutor, L: LauncherClient>(
     };
     let outcome = kernel.run_job(attested, &run, bundles, cancelled);
     done.wiped = clean(kernel);
-    wait_finish_window(
+    let window = wait_finish_window(
         job_started,
         machine.cloud.second(),
         machine.finish_quantum_secs,
         machine.finish_jitter_max_ms,
-        cancelled,
     );
     let word = match outcome.result {
         Ok(_) => "completed",
         Err(_) => "failed",
     };
     done.signed = outcome.slot_done_sig.map(|sig| (word, sig));
+    window?;
     let sealed = outcome.result.map_err(|code| format!("job_{code}"))?;
 
     carrier.stage("uploading")?;
@@ -1458,15 +1488,50 @@ mod tests {
     #[test]
     fn finish_window_quantizes_timing_and_seconds_rounds_down() {
         let started = Instant::now();
-        let cancel = AtomicBool::new(false);
-        wait_finish_window(started, Duration::from_millis(40), 1, 0, &cancel);
-        assert!(started.elapsed() >= Duration::from_millis(35));
+        wait_finish_window(started, Duration::from_millis(40), 1, 0).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(40));
         assert_eq!(seconds(started, 0), started.elapsed().as_secs() as i64);
         assert_eq!(seconds(Instant::now(), 60), 0);
-        // Cancelled returns immediately without waiting for the quantum boundary.
+        // u64::MAX jitter must not overflow jitter_max_ms + 1; RNG=0 waits only until boundary.
         let t0 = Instant::now();
-        let stop = AtomicBool::new(true);
-        wait_finish_window(t0, Duration::from_secs(60), 60, 5_000, &stop);
-        assert!(t0.elapsed() < Duration::from_millis(100));
+        wait_finish_window_with_rng(t0, Duration::from_millis(30), 1, u64::MAX, || Ok([0; 8]))
+            .unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(30));
+        // CSPRNG failure propagates cleanly instead of silently returning 0 jitter.
+        let err =
+            wait_finish_window_with_rng(Instant::now(), Duration::from_millis(10), 1, 100, || {
+                Err("rng_failed")
+            });
+        assert_eq!(err, Err("rng_failed"));
+    }
+
+    #[test]
+    fn post_box_cancellation_still_waits_finish_window() {
+        let rig = Arc::new(Rig::new("drive-cancel-window"));
+        let parked = rig.park();
+        let scheduler = queue(&parked, &[&claim(r#"["b0"]"#)]);
+        scheduler.cancelled.store(true, Ordering::Release);
+        let far = scheduled(&rig, &scheduler);
+        let (metadata, front) = (far.metadata.addr, far.front.addr.into());
+        let near = Cloud::loopback(metadata, front, &[&far.root], SECOND).unwrap();
+        let machine = Machine {
+            cloud: &near,
+            manifest: b"{}",
+            scratch: &rig.root,
+            finish_quantum_secs: 60, // 60 * 3ms = 180ms
+            finish_jitter_max_ms: 0,
+        };
+        let mut kernel = kernel(&rig, |_, cancelled| {
+            let t0 = Instant::now();
+            while !cancelled.load(Ordering::Acquire) {
+                assert!(t0.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err("cancelled")
+        });
+        let t0 = Instant::now();
+        let ended = run(&mut kernel, &machine);
+        assert_eq!(ended, Err("job_cancelled".into()));
+        assert!(t0.elapsed() >= Duration::from_millis(170));
     }
 }

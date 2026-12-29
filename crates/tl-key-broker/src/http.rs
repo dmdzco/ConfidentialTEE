@@ -590,15 +590,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let busy = vec![b'x'; 256];
-        let started = Instant::now();
+        let (tx, rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             drain_busy(stream, &busy);
+            tx.send(()).unwrap();
         });
         let client = TcpStream::connect(addr).unwrap();
-        std::thread::sleep(OVERFLOW_LINGER * 2);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_ok(),
+            "drain_busy did not finish while stalled peer kept socket open"
+        );
         drop(client);
         server.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

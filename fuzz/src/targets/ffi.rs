@@ -599,9 +599,10 @@ enum Kind {
         bytes: u64,
         done: bool,
     },
-    /// Opens the fixed member; `next` of its chunks are open.
+    /// Opens the fixed member; `next` of its chunks are open, and `failed` marks it poisoned.
     Opener {
         next: usize,
+        failed: bool,
     },
     /// Opened by a damaged request that still passed. Nothing is known but that it exists.
     Unknown,
@@ -732,7 +733,10 @@ impl Run {
             }
             TL_OP_OPENER_NEW => {
                 let kind = match read == Requests::get().open {
-                    true => Kind::Opener { next: 0 },
+                    true => Kind::Opener {
+                        next: 0,
+                        failed: false,
+                    },
                     false => Kind::Unknown,
                 };
                 return self.opened(&answer, kind);
@@ -798,7 +802,7 @@ impl Run {
                 }
                 self.note(answer.rc);
             }
-            Kind::Opener { next } => {
+            Kind::Opener { next, failed } => {
                 let member = &Requests::get().member;
                 let index = usize::from(size) % 4;
                 let mut input = member
@@ -817,18 +821,21 @@ impl Run {
                     _ if mode != TL_CHUNK_OPEN => TL_ERR_HANDLE_NOT_FOUND,
                     None => TL_ERR_CRYPTO,
                     Some(need) if cap < need => TL_ERR_BUFFER_TOO_SMALL,
-                    _ if harmed || index != *next => TL_ERR_CRYPTO,
+                    _ if *failed || harmed || index != *next => TL_ERR_CRYPTO,
                     _ => TL_OK,
                 };
                 let answer = chunk(stream.id, mode, &input, cap);
                 assert_eq!(
                     name(answer.rc),
                     name(want),
-                    "opener, chunk {index} after {next}"
+                    "opener, chunk {index} after {next} (failed={failed})"
                 );
                 if want == TL_OK {
                     assert_eq!(answer.bytes, member.plain[index]);
                     *next += 1;
+                } else if want == TL_ERR_CRYPTO && need.is_some() {
+                    // `output_len` refuses inputs shorter than TAG before entering `open_chunk`.
+                    *failed = true;
                 }
                 self.note(answer.rc);
             }
@@ -876,8 +883,15 @@ impl Run {
                     );
                 }
             }
-            Kind::Opener { next } => {
-                assert_eq!(answer.rc, if next == 3 { TL_OK } else { TL_ERR_CRYPTO });
+            Kind::Opener { next, failed } => {
+                assert_eq!(
+                    answer.rc,
+                    if !failed && next == 3 {
+                        TL_OK
+                    } else {
+                        TL_ERR_CRYPTO
+                    }
+                );
                 assert!(answer.bytes.is_empty());
             }
             Kind::Unknown => {}

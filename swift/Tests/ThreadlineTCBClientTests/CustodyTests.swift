@@ -830,9 +830,10 @@ extension TCBClientTests { @Suite final class MonotonicSeqStoreV3Tests {
                 try setMode(mode, url)
                 #expect(throws: TEELockError.notPrivate) { try store.state(for: tenant) }
             }
-            try setMode(0o777, folder)
-            #expect(throws: TEELockError.notPrivate) { try open() }
-            try setMode(0o700, folder)
+            try setMode(0o755, folder)
+            // `init` repairs a user-owned directory with wider permissions (e.g. 0o755 from older versions) to 0o700.
+            _ = try open()
+            #expect(try mode(folder) == 0o700)
             try setMode(good, url)
             #expect(try store.state(for: tenant).revision == 1)
         }

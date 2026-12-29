@@ -732,9 +732,9 @@ fn a_job_that_names_a_bundle_twice_is_refused_before_its_grant_is_spent() {
         let claim = claim(&changed(CLAIM, r#"["b0","b1"]"#, names));
         assert_eq!(claim, Err("bad_job_spec"), "{names}");
     }
-    // Upper and lower case are two names.
+    // Case-insensitive collisions are refused before grant release (matches wire.rs::validate_member_name_set).
     let job = changed(JOB, r#"["b0","b1"]"#, r#"["b0","B0"]"#);
-    assert!(JobSpec::parse(job.as_bytes()).is_ok());
+    assert_eq!(JobSpec::parse(job.as_bytes()), Err("bad_job_spec"));
 }
 
 #[test]

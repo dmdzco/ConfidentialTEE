@@ -59,6 +59,9 @@ pub const MIN_RELEASE_ATTEMPT: Duration = Duration::from_secs(25);
 pub const MAX_JOB_SECS: u64 = 86_100;
 const SEALED_CHUNK_BYTES: usize = MEMBER_CHUNK_BYTES + AEAD_TAG_LEN;
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024 - RESULT_PAD_HEADER_BYTES;
+/// Aggregate sealed ciphertext cap across all 5 result members (511 MiB), leaving 1 MiB headroom
+/// for the 4 protocol papers inside the scheduler's 512 MiB `max_result_bytes`.
+const MAX_TOTAL_SEALED_RESULT_BYTES: u64 = 512 * 1024 * 1024 - 1024 * 1024;
 const SLOT_DONE_DOMAIN: &[u8] = b"threadline/worker-slot-done/v1\0";
 const WIPE_TRIES: u32 = 40;
 const WIPE_PAUSE: Duration = Duration::from_millis(50);
@@ -554,20 +557,37 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
             Ok::<(), &'static str>(())
         };
         let out = self.cfg.job_dir.join("out");
-        let (mut graph, len) = open_output(&out.join("graph.db"))?;
-        seal("graph.db", &mut graph, len)?;
+        let (mut graph, graph_len) = open_output(&out.join("graph.db"))?;
+        let mut opt_inputs: Vec<(&str, Option<File>, u64)> =
+            Vec::with_capacity(OPTIONAL_OUTPUTS.len());
         for name in OPTIONAL_OUTPUTS {
             let path = out.join(name);
             if fs::symlink_metadata(&path).is_ok() {
-                let (mut file, len) = open_output(&path)?;
-                seal(name, &mut file, len)?;
+                let (file, len) = open_output(&path)?;
+                opt_inputs.push((name, Some(file), len));
             } else {
                 // Always emit all optional members padded to hide presence and exact sizes.
+                opt_inputs.push((name, None, 0));
+            }
+        }
+        let tel_len = telemetry.len() as u64;
+        let mut all_lens = Vec::with_capacity(2 + opt_inputs.len());
+        all_lens.push(graph_len);
+        for (_, _, len) in &opt_inputs {
+            all_lens.push(*len);
+        }
+        all_lens.push(tel_len);
+        check_total_sealed_result_bytes(&all_lens)?;
+
+        seal("graph.db", &mut graph, graph_len)?;
+        for (name, file, len) in opt_inputs {
+            if let Some(mut file) = file {
+                seal(name, &mut file, len)?;
+            } else {
                 seal(name, &mut io::empty(), 0)?;
             }
         }
-        let len = telemetry.len() as u64;
-        seal("kernel_telemetry.json", &mut { telemetry }, len)?;
+        seal("kernel_telemetry.json", &mut { telemetry }, tel_len)?;
 
         let finish = || -> CoreResult<SealedJobResult> {
             let manifest = manifest.sign_and_encode(&self.boot_key)?.to_vec();
@@ -676,6 +696,28 @@ fn open_release(
 
 fn seal_failed<E>(_: E) -> &'static str {
     "seal_failed"
+}
+
+fn sealed_member_bytes(raw_len: u64) -> CoreResult<u64> {
+    let padded = padded_result_len(raw_len)?;
+    let chunks = padded.div_ceil(MEMBER_CHUNK_BYTES as u64);
+    let tags = chunks
+        .checked_mul(AEAD_TAG_LEN as u64)
+        .ok_or(tl_tee_core::Domain("seal").err("overflow"))?;
+    padded
+        .checked_add(tags)
+        .ok_or(tl_tee_core::Domain("seal").err("overflow"))
+}
+
+fn check_total_sealed_result_bytes(raw_lens: &[u64]) -> Result<u64, &'static str> {
+    let mut total = 0u64;
+    for &raw_len in raw_lens {
+        ensure(raw_len <= MAX_OUTPUT_BYTES, "output_not_a_small_file")?;
+        let member = sealed_member_bytes(raw_len).map_err(seal_failed)?;
+        total = total.checked_add(member).ok_or("result_too_large")?;
+    }
+    ensure(total <= MAX_TOTAL_SEALED_RESULT_BYTES, "result_too_large")?;
+    Ok(total)
 }
 
 /// What `in/job.json` holds.
@@ -1629,5 +1671,33 @@ pub(crate) mod tests {
             assert_eq!(done.result.err(), Some("failed"));
             assert!(done.wiped);
         }
+    }
+
+    #[test]
+    fn aggregate_sealed_result_cap_enforces_headroom_and_telemetry_size() {
+        const MIB: u64 = 1024 * 1024;
+        // Two 129 MiB members each pad to 256 MiB => 512 MiB + tags > 511 MiB.
+        assert_eq!(
+            check_total_sealed_result_bytes(&[129 * MIB, 129 * MIB, 0, 0, 0]),
+            Err("result_too_large")
+        );
+        // 256 MiB (padded) + 128 MiB (padded) + 3 * 64 KiB (padded) fits comfortably under 511 MiB.
+        let under = check_total_sealed_result_bytes(&[129 * MIB, 65 * MIB, 0, 0, 0]).unwrap();
+        assert!(under < MAX_TOTAL_SEALED_RESULT_BYTES);
+        // Telemetry (last member) above MAX_OUTPUT_BYTES fails closed.
+        assert_eq!(
+            check_total_sealed_result_bytes(&[0, 0, 0, 0, MAX_OUTPUT_BYTES + 1]),
+            Err("output_not_a_small_file")
+        );
+        // Exact boundary: 256 MiB + 128 MiB + 64 MiB + 64 MiB = 512 MiB + tags > 511 MiB.
+        assert_eq!(
+            check_total_sealed_result_bytes(&[129 * MIB, 65 * MIB, 33 * MIB, 33 * MIB, 0]),
+            Err("result_too_large")
+        );
+        // 256 MiB + 128 MiB + 64 MiB + 32 MiB + 16 MiB = 496 MiB (+ 496 * 16 = 7,936 B tags) <= 511 MiB.
+        let near =
+            check_total_sealed_result_bytes(&[129 * MIB, 65 * MIB, 33 * MIB, 17 * MIB, 9 * MIB])
+                .unwrap();
+        assert!(near <= MAX_TOTAL_SEALED_RESULT_BYTES);
     }
 }

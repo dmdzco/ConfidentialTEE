@@ -472,9 +472,14 @@ final class StreamHandle: @unchecked Sendable {
                         out.bindMemory(to: UInt8.self).baseAddress, out.count, &written)
                 }
             }
-            try TLCoreError.check(status, needed: written)
-            guard written == outputBytes else { throw TLCoreError.malformedAnswer }
-            return output
+            do {
+                try TLCoreError.check(status, needed: written)
+                guard written == outputBytes else { throw TLCoreError.malformedAnswer }
+                return output
+            } catch {
+                output.zeroize()
+                throw error
+            }
         }
     }
 }
@@ -542,6 +547,42 @@ public final class TLSealer: Sendable {
     public func close() { stream.close() }
 }
 
+/// Power-of-2 `TLPAD\0\u{04}\0` framing applied to sealed result members.
+public enum TLResultPadding {
+    public static let magic = Data("TLPAD\0\u{04}\0".utf8)
+    public static let headerBytes = 16
+    public static let minBucket: UInt64 = 64 * 1024
+
+    public static func paddedLength(rawLength: UInt64) throws -> UInt64 {
+        let (needed, overflow) = rawLength.addingReportingOverflow(UInt64(headerBytes))
+        guard !overflow else { throw TLCoreError.crypto }
+        let target = max(needed, minBucket)
+        var power = minBucket
+        while power < target {
+            let (next, wrap) = power.multipliedReportingOverflow(by: 2)
+            guard !wrap else { throw TLCoreError.crypto }
+            power = next
+        }
+        return power
+    }
+
+    public static func unpad(_ padded: Data) throws -> Data {
+        guard padded.count >= Int(minBucket),
+              padded.count >= headerBytes,
+              padded.prefix(8) == magic
+        else { throw TLCoreError.crypto }
+        var rawLength: UInt64 = 0
+        for byte in padded.dropFirst(8).prefix(8) { rawLength = (rawLength << 8) | UInt64(byte) }
+        guard try paddedLength(rawLength: rawLength) == UInt64(padded.count),
+              let rawCount = Int(exactly: rawLength)
+        else { throw TLCoreError.crypto }
+        let bodyStart = padded.index(padded.startIndex, offsetBy: headerBytes)
+        let bodyEnd = padded.index(bodyStart, offsetBy: rawCount)
+        guard padded[bodyEnd...].allSatisfy({ $0 == 0 }) else { throw TLCoreError.crypto }
+        return Data(padded[bodyStart..<bodyEnd])
+    }
+}
+
 /// Decrypts one member of a verified result.
 public final class TLOpener: Sendable {
     let stream: StreamHandle
@@ -560,12 +601,16 @@ public final class TLOpener: Sendable {
 
     /// The plaintext is provisional: do not act on it until `finish` returns, and delete it if that fails.
     public func openChunk(_ ciphertext: Data) throws -> Data {
-        try stream.chunk(TL_CHUNK_OPEN, ciphertext, outputBytes: max(0, ciphertext.count - tagBytes))
+        guard ciphertext.count >= tagBytes, ciphertext.count <= tlChunkBytes + tagBytes else {
+            throw TLCoreError.invalidArgument
+        }
+        return try stream.chunk(TL_CHUNK_OPEN, ciphertext, outputBytes: ciphertext.count - tagBytes)
     }
 
     public func finish() throws { _ = try stream.finish() }
 
-    /// Opens a whole member and returns it only once `finish` has confirmed all of it.
+    /// Opens a whole member as raw decrypted member bytes and returns them only once `finish` has confirmed all of it.
+    /// For `TLPAD\0\u{04}\0`-framed worker result members, prefer `openResult(_:)`.
     public func open(_ ciphertext: Data) throws -> Data {
         // All the room at once: a buffer that grows leaves its old bytes behind in memory that nobody wipes.
         var (rest, plaintext) = (ciphertext, Data())
@@ -584,6 +629,14 @@ public final class TLOpener: Sendable {
             close()
             throw error
         }
+    }
+
+    /// Opens a `TLPAD\0\u{04}\0`-framed result member, verifies bucket size and zero trailing padding,
+    /// zeroizes the padded buffer, and returns only the raw member bytes.
+    public func openResult(_ ciphertext: Data) throws -> Data {
+        var padded = try open(ciphertext)
+        defer { padded.zeroize() }
+        return try TLResultPadding.unpad(padded)
     }
 
     /// What `ciphertextBytes` hold without the tag of each chunk.

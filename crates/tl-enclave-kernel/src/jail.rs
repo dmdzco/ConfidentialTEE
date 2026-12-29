@@ -92,24 +92,24 @@ pub fn verify_sysrq_knob(raw: &str) -> Result<(), &'static str> {
     )
 }
 
-/// Validates `/proc/cmdline` does not contain `sysrq_always_enabled` (or an enabled assignment).
+/// Validates `/proc/cmdline` does not contain any `sysrq_always_enabled` token regardless of
+/// quoting, `-`/`_` normalization, case, suffix, or assigned value.
 pub fn verify_cmdline_no_sysrq_always(raw: &str) -> Result<(), &'static str> {
     const FLAG: &str = "SYSRQ_ALWAYS_ENABLED";
     for tok in raw.split_whitespace() {
-        let (key, val) = tok
-            .split_once('=')
-            .map_or((tok, None), |(k, v)| (k, Some(v)));
-        if key.eq_ignore_ascii_case(FLAG) {
-            let on = val.is_none_or(|v| {
-                let v = v.trim();
-                v == "1"
-                    || v.eq_ignore_ascii_case("true")
-                    || v.eq_ignore_ascii_case("yes")
-                    || v.eq_ignore_ascii_case("on")
-            });
-            if on {
-                return Err("sysrq_cmdline_enabled");
-            }
+        let tok = tok.trim_matches('"');
+        let key = tok.split_once('=').map_or(tok, |(k, _)| k);
+        let norm: String = key
+            .bytes()
+            .map(|b| {
+                char::from(match b {
+                    b'-' => b'_',
+                    _ => b.to_ascii_uppercase(),
+                })
+            })
+            .collect();
+        if norm.starts_with(FLAG) {
+            return Err("sysrq_cmdline_enabled");
         }
     }
     Ok(())
@@ -1038,16 +1038,18 @@ mod tests {
 
     #[test]
     fn boot_hardening_validators_fail_closed() {
-        for ok in [
-            "",
-            "console=ttyS0 quiet",
-            "sysrq_always_enabled=0",
-            "sysrq_always_enabled=false",
-        ] {
+        for ok in ["", "console=ttyS0 quiet", "sysrq=1"] {
             assert_eq!(verify_cmdline_no_sysrq_always(ok), Ok(()), "{ok:?}");
         }
         for bad in [
             "sysrq_always_enabled",
+            "sysrq_always_enabled=0",
+            "sysrq_always_enabled=false",
+            "sysrq-always-enabled",
+            "sysrq-always-enabled=0",
+            "\"sysrq_always_enabled=0\"",
+            "\"SYSRQ-ALWAYS-ENABLED\"",
+            "sysrq_always_enabledx",
             "console=ttyS0 sysrq_always_enabled=1",
             "sysrq_always_enabled=true",
             "sysrq_always_enabled=ON",

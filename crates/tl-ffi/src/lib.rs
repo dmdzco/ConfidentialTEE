@@ -2,7 +2,8 @@
 //! streams. `include/tl_ffi.h` is the contract.
 //!
 //! - Requests and answers are v4 binary messages. The caller owns every buffer, and no pointer
-//!   outlives its call. An answer buffer that is too small is refused before anything changes.
+//!   outlives its call; input, output, and `out_written` must all be valid and mutually disjoint.
+//!   An answer buffer that is too small is refused before anything changes.
 //! - Rust makes every stream key and counts every chunk, so no AEAD nonce repeats.
 //! - Cryptography runs outside the one lock. A stream that is out for a chunk leaves its slot marked
 //!   busy, so nothing else can use, finish or bring back what was dropped meanwhile. A panic under

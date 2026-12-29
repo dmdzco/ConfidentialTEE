@@ -157,6 +157,8 @@ struct Retired {
 }
 
 struct ParkAck {
+    job_id: String,
+    grant_digest: String,
     reply: Vec<u8>,
     request_digest: String,
     expires: i64,
@@ -215,6 +217,10 @@ pub struct BrokerState {
     sign_pub: [u8; 32],
     signing_key: Ed25519KeyPair,
     inner: Mutex<Inner>,
+    #[cfg(test)]
+    test_before_park_lock2: tests::TestLock2Hook,
+    #[cfg(test)]
+    test_before_release_lock2: tests::TestLock2Hook,
 }
 
 impl BrokerState {
@@ -234,6 +240,10 @@ impl BrokerState {
             sign_pub,
             signing_key,
             inner: Mutex::default(),
+            #[cfg(test)]
+            test_before_park_lock2: Mutex::default(),
+            #[cfg(test)]
+            test_before_release_lock2: Mutex::default(),
         })
     }
 
@@ -378,6 +388,10 @@ impl BrokerState {
             (HpkeKey::from_secret(&challenge.key), g.now)
         };
         let opened = self.open_grant(key, &req, now);
+        #[cfg(test)]
+        if let Some(hook) = self.test_before_park_lock2.lock().unwrap().take() {
+            hook(self);
+        }
 
         let mut g = self.lock_serving(now)?;
         if let Some(ack) = g.park_acks.get(&req.grant_id) {
@@ -415,6 +429,8 @@ impl BrokerState {
         let parts = [&b.grant_id, &b.job_id, &grant_digest, &not_after];
         let reply = self.acknowledge(PARK_ACK_V4, parts.map(String::as_str))?;
         let entry = ParkAck {
+            job_id: b.job_id.clone(),
+            grant_digest: grant_digest.clone(),
             reply: reply.clone(),
             request_digest: digest,
             expires: g.now + PARK_ACK_TTL_SECS,
@@ -490,8 +506,17 @@ impl BrokerState {
             },
         };
         let att = verify_cs_pki_jwt(&req.worker_jwt, &self.roots.cs_anchors, &exp)?;
+        #[cfg(test)]
+        if let Some(hook) = self.test_before_release_lock2.lock().unwrap().take() {
+            hook(self);
+        }
 
         let mut g = self.lock_serving(now)?;
+        let now = g.now;
+        let att_time_ok = now < att.expires
+            && now >= att.iat.saturating_sub(MAX_CLOCK_SKEW_SECS)
+            && now.saturating_sub(att.iat) <= WORKER_TOKEN_MAX_AGE_SECS;
+        check(att_time_ok, 401, "worker_token_expired")?;
         let instance = &att.instance_id;
         let cache_key = (req.job_id.clone(), instance.clone(), req.worker.x25519_pub);
         if let Some(cached) = g.releases.get(&cache_key) {
@@ -508,7 +533,6 @@ impl BrokerState {
         check(!burned, 409, "instance_id_already_burned")?;
         let room = g.burned_instances.len() < self.cfg.max_burned_instances;
         check(room, 503, "burned_table_full")?;
-        let now = g.now;
         let parked = g.grants.get_mut(&req.job_id);
         let parked = parked.ok_or(refuse(409, "grant_not_found_or_consumed"))?;
         let grant = &parked.grant;
@@ -583,7 +607,12 @@ impl BrokerState {
         ed25519_verify(&known.tenant_pub, &signed, &req.tenant_sig)?;
 
         g.releases.retain(|(j, _, _), _| j != job);
-        g.park_acks.remove(&known.grant_id);
+        if g.park_acks
+            .get(&known.grant_id)
+            .is_some_and(|ack| ack.job_id == *job && ack.grant_digest == known.digest)
+        {
+            g.park_acks.remove(&known.grant_id);
+        }
         g.retire(job);
         let (used, max) = (known.releases_used, known.max_instances);
         let (used, max) = (used.to_string(), max.to_string());
@@ -619,7 +648,11 @@ impl BrokerState {
     /// Locks the state, moves its clock forward and drops what has expired.
     fn lock(&self, now: i64) -> MutexGuard<'_, Inner> {
         let mut g = self.held();
-        let now = now.max(g.now);
+        let now = if let Some(clock) = &g.clock {
+            clock.now().max(now).max(g.now)
+        } else {
+            now.max(g.now)
+        };
         g.now = now;
         g.challenges.retain(|_, c| now < c.expires);
         g.park_acks.retain(|_, a| now < a.expires);
@@ -691,6 +724,7 @@ fn make_room<K: Hash + Eq + Clone>(
 pub(crate) mod tests {
     pub(crate) use super::BrokerConfig;
     pub(crate) use crate::testkit::World;
+    pub(super) type TestLock2Hook = Mutex<Option<Box<dyn FnOnce(&BrokerState) + Send>>>;
 
     use super::*;
     use crate::testkit::{claims, grant, other_worker_image, set, tenant, weights, NOW};
@@ -1737,18 +1771,124 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn park_rejects_grant_that_expired_before_lock_two() {
-        let (world, b) = setup(BrokerConfig::default());
+    fn park_rejects_grant_that_expired_between_lock_one_and_lock_two() {
+        let (_, b) = setup(BrokerConfig::default());
         let (ch, _) = challenge(&b, NOW);
         let mut g = grant(&ch, "job-exp", [9; 32]);
         g.not_after = NOW + 60;
         let req = seal(&ch, &g);
-        let _ = world;
-        // Advance trusted clock past not_after before park takes Lock 2.
-        held(&b).clock = Some(Clock::starting(NOW + 120));
+        let ch_id = ch.challenge_id.clone();
+        // Advance g.clock past grant.not_after right between Lock 1 and Lock 2.
+        *b.test_before_park_lock2.lock().unwrap() = Some(Box::new(|broker| {
+            held(broker).clock = Some(Clock::starting(NOW + 60));
+        }));
         assert_eq!(
-            b.park(req, NOW + 120),
+            b.park(req, NOW),
             Err(refuse(400, "grant_not_after_invalid"))
         );
+        let inner = held(&b);
+        assert!(inner.grants.is_empty());
+        assert!(inner.park_acks.is_empty());
+        // The challenge expired with the grant (or was consumed on permanent rejection), never parked.
+        assert!(!inner.challenges.contains_key(&ch_id));
+    }
+
+    #[test]
+    fn release_rejects_token_and_challenge_that_expired_between_lock_one_and_lock_two() {
+        // Case 1: worker attestation expires between Lock 1 and Lock 2 while challenge is still live.
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |_| ()).unwrap();
+        let vm = Vm::new(&world, &b, "111");
+        let req = vm.request("job-1", NOW, |c| {
+            set(c, "exp", JsonValue::Int(NOW + 10));
+        });
+        let ch_id = req.challenge_id.clone();
+        *b.test_before_release_lock2.lock().unwrap() = Some(Box::new(|broker| {
+            held(broker).clock = Some(Clock::starting(NOW + 10));
+        }));
+        assert_eq!(
+            b.release(&req, NOW),
+            Err(refuse(401, "worker_token_expired"))
+        );
+        {
+            let inner = held(&b);
+            assert!(inner.challenges.contains_key(&ch_id));
+            assert!(inner.burned_instances.is_empty());
+            assert_eq!(inner.grants["job-1"].releases_used, 0);
+        }
+
+        // Case 2: challenge expires between Lock 1 and Lock 2 while worker attestation is still live.
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-2", NOW, |_| ()).unwrap();
+        let vm = Vm::new(&world, &b, "222");
+        let req = vm.request("job-2", NOW, |_| ());
+        let ch_id = req.challenge_id.clone();
+        *b.test_before_release_lock2.lock().unwrap() = Some(Box::new(|broker| {
+            held(broker).clock = Some(Clock::starting(NOW + CHALLENGE_TTL_SECS));
+        }));
+        assert_eq!(
+            b.release(&req, NOW),
+            Err(refuse(409, "challenge_unknown_or_used"))
+        );
+        {
+            let inner = held(&b);
+            assert!(!inner.challenges.contains_key(&ch_id));
+            assert!(inner.burned_instances.is_empty());
+            assert_eq!(inner.grants["job-2"].releases_used, 0);
+        }
+
+        // Case 3: worker token age exceeds WORKER_TOKEN_MAX_AGE_SECS between Lock 1 and Lock 2.
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-3", NOW, |g| g.not_after = NOW + 3600).unwrap();
+        let vm = Vm::new(&world, &b, "333");
+        let req = vm.request("job-3", NOW, |c| {
+            set(
+                c,
+                "iat",
+                JsonValue::Int(NOW - WORKER_TOKEN_MAX_AGE_SECS + 5),
+            );
+            set(
+                c,
+                "nbf",
+                JsonValue::Int(NOW - WORKER_TOKEN_MAX_AGE_SECS + 5),
+            );
+            set(c, "exp", JsonValue::Int(NOW + 1800));
+        });
+        let ch_id = req.challenge_id.clone();
+        *b.test_before_release_lock2.lock().unwrap() = Some(Box::new(|broker| {
+            held(broker).clock = Some(Clock::starting(NOW + 10));
+        }));
+        assert_eq!(
+            b.release(&req, NOW),
+            Err(refuse(401, "worker_token_expired"))
+        );
+        {
+            let inner = held(&b);
+            assert!(inner.challenges.contains_key(&ch_id));
+            assert!(inner.burned_instances.is_empty());
+            assert_eq!(inner.grants["job-3"].releases_used, 0);
+        }
+    }
+
+    #[test]
+    fn cancelling_job_a_never_evicts_job_b_park_ack_on_grant_id_reuse() {
+        let (_, b) = setup(BrokerConfig::default());
+        // Park job-a with grant_id "shared-grant".
+        let (ch_a, _) = challenge(&b, NOW);
+        let mut ga = grant(&ch_a, "job-a", [9; 32]);
+        ga.binding.grant_id = "shared-grant".into();
+        let req_a = seal(&ch_a, &ga);
+        let _ack_a = b.park(req_a, NOW).unwrap();
+        // Simulate grant_id reuse on job-b with the same grant_id (e.g. after ack expiry or table state).
+        held(&b).park_acks.remove("shared-grant");
+        let (ch_b, _) = challenge(&b, NOW + 1);
+        let mut gb = grant(&ch_b, "job-b", [8; 32]);
+        gb.binding.grant_id = "shared-grant".into();
+        let req_b = seal(&ch_b, &gb);
+        let ack_b = b.park(req_b.clone(), NOW + 1).unwrap();
+        // Cancel job-a; job-b's live ParkAck must remain untouched.
+        cancel(&b, "job-a", NOW + 2).unwrap();
+        assert_eq!(b.park(req_b, NOW + 3).unwrap(), ack_b);
+        assert!(held(&b).park_acks.contains_key("shared-grant"));
     }
 }

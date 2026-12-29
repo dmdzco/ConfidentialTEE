@@ -4,21 +4,20 @@ import ThreadlineTCBClient
 
 let collectFlags = ["--park-state", "--outputs-dir", "--decrypt-dir"]
 private let sealedChunkBytes = tlChunkBytes + 16
-private let resultPadMagic = Data("TLPAD\0\u{04}\0".utf8)
-private let resultPadHeaderBytes = 16
-private let resultPadMinBucket: UInt64 = 64 * 1024
 
-private func paddedResultLength(rawLength: UInt64) throws -> UInt64 {
-    let (needed, overflow) = rawLength.addingReportingOverflow(UInt64(resultPadHeaderBytes))
-    guard !overflow else { throw CLIError("bad_pad_bucket") }
-    let target = max(needed, resultPadMinBucket)
-    var power: UInt64 = resultPadMinBucket
-    while power < target {
-        let (next, wrap) = power.multipliedReportingOverflow(by: 2)
-        guard !wrap else { throw CLIError("bad_pad_bucket") }
-        power = next
+private func writeAll(_ fd: Int32, _ buffer: UnsafeRawBufferPointer) throws {
+    guard let base = buffer.baseAddress, buffer.count > 0 else { return }
+    var offset = 0
+    while offset < buffer.count {
+        let written = Darwin.write(fd, base.advanced(by: offset), buffer.count - offset)
+        if written > 0 {
+            offset += written
+        } else if written < 0 && errno == EINTR {
+            continue
+        } else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
-    return power
 }
 
 extension CLI {
@@ -73,38 +72,53 @@ extension CLI {
         guard let source = try? FileHandle(forReadingFrom: file) else { throw CLIError("member_missing") }
         guard let meta = result.members[name] else { throw CLIError("member_missing") }
         let totalPlaintext = meta.totalCiphertextBytes - 16 * meta.chunkCount
-        guard totalPlaintext >= resultPadMinBucket else { throw CLIError("bad_pad_size") }
+        guard totalPlaintext >= TLResultPadding.minBucket else { throw CLIError("bad_pad_size") }
         let opener = try TLOpener(result, member: name)
         defer { opener.close() }
+        var header = Data()
+        header.reserveCapacity(TLResultPadding.headerBytes)
+        defer { header.zeroize() }
         var rawLength: UInt64?
         var bodyRemaining: UInt64 = 0
         var written: UInt64 = 0
         while case let chunk = try next(sealedChunkBytes, of: source), !chunk.isEmpty {
             var part = try opener.openChunk(chunk)
             defer { part.zeroize() }
-            var slice = part[...]
-            if rawLength == nil {
-                guard slice.count >= resultPadHeaderBytes,
-                      Data(slice.prefix(8)) == resultPadMagic
-                else { throw CLIError("bad_pad_magic") }
-                var parsed: UInt64 = 0
-                for byte in slice.dropFirst(8).prefix(8) { parsed = (parsed << 8) | UInt64(byte) }
-                guard try paddedResultLength(rawLength: parsed) == totalPlaintext else {
-                    throw CLIError("bad_pad_bucket")
+            try part.withUnsafeBytes { raw in
+                var pos = 0
+                if rawLength == nil {
+                    let need = TLResultPadding.headerBytes - header.count
+                    let copyCount = min(need, raw.count)
+                    if copyCount > 0 {
+                        header.append(contentsOf: UnsafeRawBufferPointer(rebasing: raw[pos..<(pos + copyCount)]).bindMemory(to: UInt8.self))
+                        pos += copyCount
+                    }
+                    if header.count < TLResultPadding.headerBytes { return }
+                    guard header.prefix(8) == TLResultPadding.magic else { throw CLIError("bad_pad_magic") }
+                    var parsed: UInt64 = 0
+                    for byte in header[8..<16] { parsed = (parsed << 8) | UInt64(byte) }
+                    let expectedTotal: UInt64
+                    do {
+                        expectedTotal = try TLResultPadding.paddedLength(rawLength: parsed)
+                    } catch {
+                        throw CLIError("bad_pad_bucket")
+                    }
+                    guard expectedTotal == totalPlaintext else { throw CLIError("bad_pad_bucket") }
+                    rawLength = parsed
+                    bodyRemaining = parsed
                 }
-                rawLength = parsed
-                bodyRemaining = parsed
-                slice = slice.dropFirst(resultPadHeaderBytes)
-            }
-            let take = Int(min(bodyRemaining, UInt64(slice.count)))
-            if take > 0 {
-                try target.write(contentsOf: slice.prefix(take))
-                bodyRemaining -= UInt64(take)
-                written += UInt64(take)
-            }
-            let pad = slice.dropFirst(take)
-            if !pad.isEmpty {
-                guard pad.allSatisfy({ $0 == 0 }) else { throw CLIError("nonzero_pad") }
+                let avail = raw.count - pos
+                if avail <= 0 { return }
+                let take = Int(min(bodyRemaining, UInt64(avail)))
+                if take > 0 {
+                    try writeAll(target.fileDescriptor, UnsafeRawBufferPointer(rebasing: raw[pos..<(pos + take)]))
+                    pos += take
+                    bodyRemaining -= UInt64(take)
+                    written += UInt64(take)
+                }
+                for idx in pos..<raw.count {
+                    guard raw[idx] == 0 else { throw CLIError("nonzero_pad") }
+                }
             }
         }
         try opener.finish()

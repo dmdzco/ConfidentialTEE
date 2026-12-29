@@ -130,7 +130,7 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 
 ## Size of each trusted file
 
-11,246 SLOC in all, 9,359 of them inside attested images.
+11,436 SLOC in all, 9,487 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
@@ -138,25 +138,25 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 | `crates/tl-tee-core/src/crypto.rs` | 165 | 305 |
 | `crates/tl-tee-core/src/json.rs` | 297 | 437 |
 | `crates/tl-tee-core/src/lib.rs` | 96 | 133 |
-| `crates/tl-tee-core/src/stream.rs` | 265 | 486 |
+| `crates/tl-tee-core/src/stream.rs` | 292 | 528 |
 | `crates/tl-tee-core/src/trust.rs` | 421 | 838 |
-| `crates/tl-tee-core/src/wire.rs` | 583 | 1,240 |
-| `crates/tl-key-broker/src/http.rs` | 229 | 604 |
+| `crates/tl-tee-core/src/wire.rs` | 590 | 1,273 |
+| `crates/tl-key-broker/src/http.rs` | 229 | 607 |
 | `crates/tl-key-broker/src/http1.rs` | 237 | 605 |
 | `crates/tl-key-broker/src/lib.rs` | 4 | 18 |
 | `crates/tl-key-broker/src/main.rs` | 199 | 477 |
-| `crates/tl-key-broker/src/state.rs` | 552 | 1,754 |
+| `crates/tl-key-broker/src/state.rs` | 585 | 1,894 |
 | `crates/tl-key-broker/src/uds_peer.rs` | 167 | 326 |
 | `crates/tl-enclave-kernel/build.rs` | 66 | 81 |
 | `crates/tl-enclave-kernel/src/artifacts.rs` | 172 | 300 |
 | `crates/tl-enclave-kernel/src/clock.rs` | 10 | 80 |
-| `crates/tl-enclave-kernel/src/drive.rs` | 623 | 1,472 |
+| `crates/tl-enclave-kernel/src/drive.rs` | 650 | 1,537 |
 | `crates/tl-enclave-kernel/src/fatal.rs` | 52 | 230 |
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 55 | 201 |
-| `crates/tl-enclave-kernel/src/gcp.rs` | 660 | 1,451 |
+| `crates/tl-enclave-kernel/src/gcp.rs` | 658 | 1,481 |
 | `crates/tl-enclave-kernel/src/http_client.rs` | 582 | 1,519 |
-| `crates/tl-enclave-kernel/src/jail.rs` | 420 | 1,144 |
-| `crates/tl-enclave-kernel/src/job.rs` | 625 | 1,633 |
+| `crates/tl-enclave-kernel/src/jail.rs` | 419 | 1,146 |
+| `crates/tl-enclave-kernel/src/job.rs` | 662 | 1,703 |
 | `crates/tl-enclave-kernel/src/json_out.rs` | 85 | 105 |
 | `crates/tl-enclave-kernel/src/lib.rs` | 23 | 39 |
 | `crates/tl-enclave-kernel/src/live.rs` | 206 | 398 |
@@ -169,11 +169,11 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 | `crates/tl-enclave-kernel/src/uds_connect.rs` | 200 | 349 |
 | `stub/box_stub.py` | 157 | 201 |
 | `crates/tl-ffi/src/client_ops.rs` | 302 | 355 |
-| `crates/tl-ffi/src/lib.rs` | 491 | 1,775 |
-| `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 43 | 59 |
+| `crates/tl-ffi/src/lib.rs` | 491 | 1,776 |
+| `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 60 | 79 |
 | `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 147 | 199 |
 | `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 51 | 81 |
 | `swift/Sources/ThreadlineTCBClient/TEEKeyStoreV3.swift` | 241 | 329 |
-| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 612 | 810 |
+| `swift/Sources/ThreadlineTCBClient/TLCoreBridge.swift` | 657 | 863 |
 
 SLOC are lines that are neither blank, nor comments or docstrings, nor in `#[cfg(test)]`.

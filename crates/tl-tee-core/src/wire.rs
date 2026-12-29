@@ -77,6 +77,19 @@ pub fn validate_member_name(s: &str) -> CoreResult<()> {
     WIRE.check(!reserved, "reserved member name")
 }
 
+/// Validates every member/bundle name and enforces ASCII case-insensitive uniqueness.
+pub fn validate_member_name_set<'a>(names: impl IntoIterator<Item = &'a str>) -> CoreResult<()> {
+    let mut seen_lower = std::collections::BTreeSet::new();
+    for name in names {
+        validate_member_name(name)?;
+        WIRE.check(
+            seen_lower.insert(name.to_ascii_lowercase()),
+            "duplicate member name",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn validate_digits_id(s: &str) -> CoreResult<()> {
     let ok = (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
     WIRE.check(ok, "bad instance_id")
@@ -191,19 +204,15 @@ impl Codec<'_> {
         let len = self.len_capped(v.len(), MAX_BUNDLES, "too many bundles")?;
         WIRE.check(len > 0, "empty map")?;
         let mut items = mem::take(v).into_iter();
-        let mut seen_lower = std::collections::BTreeSet::new();
         for _ in 0..len {
             let (mut key, mut value) = items.next().unwrap_or_default();
             key.fields(self)?;
-            validate_member_name(&key)?;
             value.fields(self)?;
             let ascends = v.last_key_value().is_none_or(|(last, _)| *last < key);
             WIRE.check(ascends, "map order")?;
-            let folded = key.to_ascii_lowercase();
-            WIRE.check(seen_lower.insert(folded), "duplicate member name")?;
             v.insert(key, value);
         }
-        Ok(())
+        validate_member_name_set(v.keys().map(String::as_str))
     }
 }
 
@@ -1022,14 +1031,38 @@ mod tests {
         let manifest_with = |names: &[&str]| InputManifestV4 {
             bundles: names.iter().map(|n| ((*n).into(), m.clone())).collect(),
         };
-        assert_eq!(
-            encode_message(&manifest_with(&["manifest.bin"])).err(),
-            Some(WIRE.err("reserved member name"))
-        );
-        assert_eq!(
-            encode_message(&manifest_with(&["Graph.db", "graph.db"])).err(),
-            Some(WIRE.err("duplicate member name"))
-        );
+        let key_bundle_with = |names: &[&str]| KeyBundle {
+            bundle_keys: names
+                .iter()
+                .map(|n| ((*n).into(), Zeroizing::new([1; 32])))
+                .collect(),
+            client_export_pubkey: [5; 32],
+        };
+        let result_with = |names: &[&str]| ResultManifestV4 {
+            binding: binding(),
+            image_digest: digest("aa"),
+            weights_hash: digest("bb"),
+            runtime_manifest_hash: "66".repeat(32),
+            members: names.iter().map(|n| ((*n).into(), m.clone())).collect(),
+        };
+        let invalid_corpus: &[(&[&str], &'static str)] = &[
+            (&["manifest"], "reserved member name"),
+            (&["manifest.bin"], "reserved member name"),
+            (&["Manifest.BIN"], "reserved member name"),
+            (&["wrapped_keys.bin"], "reserved member name"),
+            (&["receipt.bin"], "reserved member name"),
+            (&["worker.jwt"], "reserved member name"),
+            (&["job.json"], "reserved member name"),
+            (&["../x"], "bad id"),
+            (&["Graph.db", "graph.db"], "duplicate member name"),
+        ];
+        for (names, err) in invalid_corpus {
+            let want = Some(WIRE.err(err));
+            assert_eq!(validate_member_name_set(names.iter().copied()).err(), want);
+            assert_eq!(encode_message(&manifest_with(names)).err(), want);
+            assert_eq!(encode_message(&key_bundle_with(names)).err(), want);
+            assert_eq!(encode_message(&result_with(names)).err(), want);
+        }
         let mut raw = vec![WIRE_VERSION];
         raw.extend_from_slice(&(MAX_BUNDLES as u32 + 1).to_be_bytes());
         assert_eq!(

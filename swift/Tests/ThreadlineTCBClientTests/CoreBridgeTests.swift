@@ -409,7 +409,7 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         }
         #expect(throws: TLCoreError.crypto) { try open(chunks[0]) }  // truncated
         #expect(throws: TLCoreError.crypto) { try open(chunks[1] + chunks[0]) }
-        #expect(throws: TLCoreError.crypto) { try open(Data([1, 2, 3])) }
+        #expect(throws: TLCoreError.invalidArgument) { try open(Data([1, 2, 3])) }
         #expect(throws: TLCoreError.crypto) { try open(chunks[0] + chunks[1] + chunks[1]) }
         #expect(throws: TLCoreError.crypto) { try open(job.inputCiphertext) }  // an input is not a result
         #expect(throws: TLCoreError.invalidArgument) {
@@ -753,6 +753,56 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
 
     private func newSealer(bundle: String = "bundle-1") throws -> TLSealer {
         try TLSealer(jobID: "job-1", tenantID: String(repeating: "ab", count: 32), bundleID: bundle)
+    }
+
+    @Test func resultPaddingRoundTripsAndRejectsMalformedFrames() throws {
+        func frame(_ body: Data) throws -> Data {
+            let total = try TLResultPadding.paddedLength(rawLength: UInt64(body.count))
+            var out = Data()
+            out.reserveCapacity(Int(total))
+            out.append(TLResultPadding.magic)
+            withUnsafeBytes(of: UInt64(body.count).bigEndian) { out.append(contentsOf: $0) }
+            out.append(body)
+            out.append(Data(count: Int(total) - out.count))
+            return out
+        }
+
+        // Empty payload -> minimum 64 KiB bucket
+        let emptyFrame = try frame(Data())
+        #expect(emptyFrame.count == 64 * 1024)
+        #expect(try TLResultPadding.unpad(emptyFrame) == Data())
+
+        // Exact bucket boundary (raw + 16 == 64 KiB)
+        let exact = Data((0..<(64 * 1024 - 16)).map { UInt8($0 & 0xFF) })
+        let exactFrame = try frame(exact)
+        #expect(exactFrame.count == 64 * 1024)
+        #expect(try TLResultPadding.unpad(exactFrame) == exact)
+
+        // Multi-chunk (> 1 MiB) rounds up to 2 MiB bucket
+        let multi = Data((0..<(tlChunkBytes + 123)).map { UInt8(($0 * 31) & 0xFF) })
+        let multiFrame = try frame(multi)
+        #expect(multiFrame.count == 2 * 1024 * 1024)
+        #expect(try TLResultPadding.unpad(multiFrame) == multi)
+
+        // Malformed: too short, bad magic, wrong bucket size, non-zero tail pad, overflow length
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.unpad(Data(count: 16)) }
+        var badMagic = emptyFrame
+        badMagic[0] ^= 0x01
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.unpad(badMagic) }
+
+        var badLen = emptyFrame
+        withUnsafeBytes(of: UInt64(64 * 1024).bigEndian) { badLen.replaceSubrange(8..<16, with: $0) }
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.unpad(badLen) }
+
+        var nonzeroTail = emptyFrame
+        nonzeroTail[nonzeroTail.count - 1] = 0x01
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.unpad(nonzeroTail) }
+
+        var overflowLen = emptyFrame
+        withUnsafeBytes(of: UInt64.max.bigEndian) { overflowLen.replaceSubrange(8..<16, with: $0) }
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.unpad(overflowLen) }
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.paddedLength(rawLength: UInt64.max) }
+        #expect(throws: TLCoreError.crypto) { try TLResultPadding.paddedLength(rawLength: UInt64(1) << 63) }
     }
 } }
 

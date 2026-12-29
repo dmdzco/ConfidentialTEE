@@ -11,7 +11,6 @@
 //! checked by its hash or signature elsewhere.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -23,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use tl_tee_core::json::{JsonProfile, JsonValue, Obj, PROFILE_STRICT};
-use tl_tee_core::wire::{validate_digits_id, validate_id, MAX_BUNDLES};
+use tl_tee_core::wire::{validate_digits_id, validate_id, validate_member_name_set, MAX_BUNDLES};
 use zeroize::Zeroizing;
 
 use crate::ensure;
@@ -827,8 +826,7 @@ impl JobSpec {
         // PID 1 refuses these later, too, but then the broker may have released the job's only grant.
         let names = &spec.bundle_names;
         let ok = (1..=MAX_BUNDLES).contains(&names.len())
-            && names.iter().all(|name| validate_id(name).is_ok())
-            && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+            && validate_member_name_set(names.iter().map(String::as_str)).is_ok()
             && (1..=MAX_JOB_SECS).contains(&spec.deadline_secs)
             && is_gcs_prefix(&spec.job_gcs_prefix)
             && is_gcs_prefix(&spec.artifacts_gcs_prefix);
@@ -1447,5 +1445,37 @@ mod tests {
             Err("attest_claim_expired".into())
         );
         assert_eq!(seen_direct.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn job_spec_rejects_reserved_and_case_colliding_bundle_names() {
+        let spec_json = |names: &[&str]| {
+            let arr = names
+                .iter()
+                .map(|n| format!(r#""{n}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"job_id":"job-1","batch_id":"batch-1","attempt_id":"attempt-1","broker_url":"https://b.test","job_gcs_prefix":"gs://bucket/j","artifacts_gcs_prefix":"gs://bucket/a","bundle_names":[{arr}],"deadline_secs":60,"min_policy_version":1,"min_broker_release_version":1}}"#
+            )
+        };
+        assert!(JobSpec::parse(spec_json(&["b0", "b1"]).as_bytes()).is_ok());
+        for bad in [
+            &["manifest"][..],
+            &["manifest.bin"][..],
+            &["Manifest.BIN"][..],
+            &["wrapped_keys.bin"][..],
+            &["receipt.bin"][..],
+            &["worker.jwt"][..],
+            &["job.json"][..],
+            &["../x"][..],
+            &["Bundle1", "bundle1"][..],
+        ] {
+            assert_eq!(
+                JobSpec::parse(spec_json(bad).as_bytes()).err(),
+                Some(BAD_SPEC),
+                "{bad:?}"
+            );
+        }
     }
 }

@@ -6,7 +6,7 @@ AI personalization is incredible, but only as far as we can trust it.
 
 GlassBoxTEE runs one AI job on one person's data in one fresh confidential VM, then throws the VM away. The client
 encrypts its input to a machine whose code it has checked. The operator who runs the machine, the storage and the
-network sees ciphertext. The trusted part is 11,246 lines of code, small enough to read.
+network sees ciphertext. The trusted part is 11,436 lines of code, small enough to read.
 
 Your workload does not have to be public. It runs in a jail without a network, pinned by hash, and the open code around
 it decides what goes in and what comes out.
@@ -50,15 +50,15 @@ walks through each piece.
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 2,115 | 4,207 |
-| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 6 | 1,388 | 3,784 |
-| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload | 20 | 5,699 | 12,615 |
+| `crates/tl-tee-core` | Cryptography, attestation, trust documents, wire format, chunk streams | 7 | 2,149 | 4,282 |
+| `crates/tl-key-broker` | Holds a job's keys in memory, releases them to one attested VM | 6 | 1,421 | 3,927 |
+| `crates/tl-enclave-kernel` | PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload | 20 | 5,760 | 12,782 |
 | `stub/box_stub.py` | First Python code in the jail: system-call filter, then the pinned workload | 1 | 157 | 201 |
-| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 793 | 2,130 |
-| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 1,094 | 1,478 |
-| **Trusted code** | | **41** | **11,246** | **24,415** |
+| `crates/tl-ffi` | The client's checks behind a C ABI | 2 | 793 | 2,131 |
+| `swift/Sources/ThreadlineTCBClient` | Mac client: key custody and rollback state | 5 | 1,156 | 1,551 |
+| **Trusted code** | | **41** | **11,436** | **24,874** |
 
-The first four rows run inside attested images: **9,359** lines. SLOC are lines that are neither blank, nor
+The first four rows run inside attested images: **9,487** lines. SLOC are lines that are neither blank, nor
 comments or docstrings, nor in `#[cfg(test)]`; `wc -l` counts everything, tests in the same file included. The export
 measures both from the exact files you see here. [SECURITY.md](SECURITY.md#size-of-each-trusted-file) has them per file.
 
@@ -66,7 +66,7 @@ Not trusted, and not counted above:
 
 | Component | What it does | Files | SLOC | `wc -l` |
 | --- | --- | ---: | ---: | ---: |
-| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 704 | 904 |
+| `swift/Sources/tl-tcb-cli` | Command-line client for test machines | 4 | 718 | 918 |
 
 ## Quickstart
 

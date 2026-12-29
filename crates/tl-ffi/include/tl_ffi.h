@@ -26,11 +26,12 @@ extern "C" {
 #define TL_MAX_ANSWER_BYTES 262144
 
 /*
- * Buffers belong to the caller. No pointer is kept after a call, the output must not overlap the
- * input, and out_written must be aligned. On success *out_written is the answer's length. On error
- * it is 0, except that TL_ERR_BUFFER_TOO_SMALL writes the size needed. That error is always given
- * before anything changes: no nonce is spent, no stream opened, advanced or finished. Answers may
- * hold keys, so wipe the buffer after use.
+ * Buffers belong to the caller. No pointer is kept after a call. Across every buffer-taking
+ * function (tl_call, tl_stream_chunk, tl_stream_finish), input, output, and out_written must all
+ * be valid and mutually disjoint (no pair may overlap), and out_written must be aligned. On success
+ * *out_written is the answer's length. On error it is 0, except that TL_ERR_BUFFER_TOO_SMALL writes
+ * the size needed. That error is always given before anything changes: no nonce is spent, no stream
+ * opened, advanced or finished. Answers may hold keys, so wipe the buffer after use.
  *
  * Messages are v4 binary: the version byte 4, then the fields below in order. Integers are 64-bit
  * big-endian. "text" and "bytes" start with a 32-bit length; "text" is UTF-8. "32" is 32 bytes with
