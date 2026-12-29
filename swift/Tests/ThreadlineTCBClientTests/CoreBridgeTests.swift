@@ -371,7 +371,7 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         let grant = try job.park()
         let output = [Data(repeating: 1, count: oneMiB), Data(repeating: 2, count: oneMiB), input.suffix(9), Data()]
             .filter { !$0.isEmpty } + [Data()]
-        let (documents, ciphertext) = try job.run(grant, output: output)
+        let (documents, ciphertext) = try job.run(grant, output: output, pad: false)
         let result = try job.collect(documents, grant.job)
         #expect(result.imageDigest == workerImage && result.weightsHash == weights)
         #expect(result.runtimeManifestHash == runtimeHash && result.instanceId == instance && result.job == grant.job)
@@ -389,7 +389,7 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
         let job = try TestJob()
         let grant = try job.park()
         let output = [Data(repeating: 7, count: oneMiB), Data("the end".utf8)]
-        let (documents, chunks) = try job.run(grant, output: output)
+        let (documents, chunks) = try job.run(grant, output: output, pad: false)
         let result = try job.collect(documents, grant.job)
         func open(_ ciphertext: Data) throws -> Data {
             try TLOpener(result, member: TestJob.member).open(ciphertext)
@@ -430,9 +430,9 @@ extension TCBClientTests { @Suite struct CoreBridgeTests {
     @Test func memberNamesArriveExactlyAsTheWorkerSignedThem() throws {
         let job = try TestJob()
         let grant = try job.park()
-        let names = ["graph_updates.json", "graphUpdates.json", "a_b", "aB", "A_B"]
+        let names = ["graph_updates.json", "graphUpdates.json", "a_b", "aB", "a_b_2"]
         let plain = Dictionary(uniqueKeysWithValues: names.map { ($0, [Data("this is \($0)".utf8)]) })
-        let (documents, ciphertexts) = try job.run(grant, members: plain)
+        let (documents, ciphertexts) = try job.run(grant, members: plain, pad: false)
         let result = try job.collect(documents, grant.job)
         #expect(Set(result.members.keys) == Set(names) && Set(result.memberKeys.keys) == Set(names))
         for name in names {

@@ -139,6 +139,7 @@ fn fetch_relay_token(server: SocketAddr, limit: Duration) -> Result<String, &'st
     let (head, token) = raw.split_once("\r\n\r\n").ok_or("relay_token_unreadable")?;
     let found = head.starts_with("HTTP/1.0 200 ") || head.starts_with("HTTP/1.1 200 ");
     ensure(found, "relay_token_required")?;
+    ensure(has_metadata_flavor_google(head), "relay_token_unreadable")?;
     // A connection that broke off must not pass for a shorter token.
     let whole = body_length(head) == Some(token.len());
     ensure(whole, "relay_token_unreadable")?;
@@ -147,6 +148,23 @@ fn fetch_relay_token(server: SocketAddr, limit: Duration) -> Result<String, &'st
     ensure(long_enough, "relay_token_too_short")?;
     let ok = token.len() <= MAX_RELAY_TOKEN_BYTES && token.bytes().all(|b| b.is_ascii_graphic());
     ok.then(|| token.into()).ok_or("relay_token_malformed")
+}
+
+/// Requires exactly one `Metadata-Flavor: Google` header on the response.
+fn has_metadata_flavor_google(head: &str) -> bool {
+    let mut seen = false;
+    for line in head.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("metadata-flavor") {
+            if seen || value.trim_matches([' ', '\t']) != "Google" {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
 }
 
 /// The body's length as an answer's head gives it: once, in digits alone, and in no other coding.
@@ -269,7 +287,7 @@ mod tests {
 
     fn whole(token: &[u8]) -> Vec<u8> {
         let head = format!(
-            "HTTP/1.0 200 OK\r\nETag: x\r\nContent-Length: {}\r\n\r\n",
+            "HTTP/1.0 200 OK\r\nMetadata-Flavor: Google\r\nETag: x\r\nContent-Length: {}\r\n\r\n",
             token.len()
         );
         [head.as_bytes(), token].concat()
@@ -322,8 +340,12 @@ mod tests {
             ask(format!("{status}\r\n{headers}\r\n{body}").into_bytes()).0
         };
         let ok = "HTTP/1.1 200 OK";
-        let length = "content-length:\t40 \r\n";
+        let length = "Metadata-Flavor: Google\r\ncontent-length:\t40 \r\n";
         assert_eq!(answer(ok, length, &token), Ok(token.clone()));
+        assert_eq!(
+            answer(ok, "content-length: 40\r\n", &token),
+            Err("relay_token_unreadable")
+        );
         for status in [
             "HTTP/1.1 200",
             "HTTP/1.1 2000 OK",
@@ -435,5 +457,21 @@ mod tests {
         let code = ended.and_then(|status| status.code());
         assert_eq!(code, Some(PANIC_EXIT_CODE), "it waited for a reader");
         assert!(log.len() > 1000 && log.ends_with(b"x"), "the pipe was full");
+    }
+
+    #[test]
+    fn fetch_relay_token_requires_single_metadata_flavor_google_header() {
+        assert!(has_metadata_flavor_google(
+            "HTTP/1.0 200 OK\r\nMetadata-Flavor: Google\r\nContent-Length: 32"
+        ));
+        assert!(!has_metadata_flavor_google(
+            "HTTP/1.0 200 OK\r\nContent-Length: 32"
+        ));
+        assert!(!has_metadata_flavor_google(
+            "HTTP/1.0 200 OK\r\nMetadata-Flavor: Evil\r\nContent-Length: 32"
+        ));
+        assert!(!has_metadata_flavor_google(
+            "HTTP/1.0 200 OK\r\nMetadata-Flavor: Google\r\nMetadata-Flavor: Google"
+        ));
     }
 }

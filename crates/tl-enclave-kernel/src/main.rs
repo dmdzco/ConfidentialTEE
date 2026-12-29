@@ -7,8 +7,11 @@ fn main() {
     // A panicking thread may have left a job half cleaned up, so end the VM instead.
     tl_enclave_kernel::fatal::on_panic(linux::job_dir());
     // Whoever runs the job has been told the reason already. The console is told none.
-    if linux::run().is_err() {
-        tl_enclave_kernel::fatal::end(linux::job_dir());
+    if let Err(code) = linux::run() {
+        tl_enclave_kernel::fatal::end_with_code(
+            linux::job_dir(),
+            tl_enclave_kernel::fatal::exit_code_for(&code),
+        );
     }
 }
 
@@ -213,7 +216,7 @@ mod linux {
             reap_all_but(&kept);
             // F1: fail closed if an x86 kernel oops calls `console_verbose()` and re-enables ttyS0 printk.
             if verify_console_silenced().is_err() {
-                tl_enclave_kernel::fatal::end(job_dir());
+                tl_enclave_kernel::fatal::end(self::job_dir());
             }
             std::thread::sleep(Duration::from_millis(100));
         });
@@ -241,7 +244,22 @@ mod linux {
             cloud: &cloud,
             manifest: COMPILED_MANIFEST,
             scratch: run_dir,
+            finish_quantum_secs: 60,
+            finish_jitter_max_ms: 5_000,
         };
         drive::run(&mut kernel, &machine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn linux_reaper_does_not_call_shadowed_job_dir() {
+        let src = include_str!("main.rs");
+        assert!(
+            !src.contains(concat!("fatal::end(", "job_dir())")),
+            "call self::job_dir() inside linux::run so local job_dir PathBuf cannot shadow it"
+        );
+        assert!(src.contains("fatal::end(self::job_dir())"));
     }
 }

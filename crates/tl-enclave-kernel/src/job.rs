@@ -21,7 +21,10 @@ use tl_tee_core::crypto::{
     AEAD_TAG_LEN,
 };
 use tl_tee_core::json::{JsonValue, Obj};
-use tl_tee_core::stream::{ChunkScope, MemberOpener, MemberSealer, MEMBER_CHUNK_BYTES};
+use tl_tee_core::stream::{
+    padded_result_len, ChunkScope, MemberOpener, MemberSealer, PaddedResultReader,
+    MEMBER_CHUNK_BYTES, RESULT_PAD_HEADER_BYTES,
+};
 use tl_tee_core::trust::TrustDocs;
 use tl_tee_core::wire::{
     decode_message, encode_message, lists_weights, validate_id, Document, InputManifestV4,
@@ -49,12 +52,13 @@ const RELEASE_MARGIN: Duration = Duration::from_secs(120);
 /// still clears `run_attested`'s `elapsed() <= CLAIM_TTL` check without burning a single-use grant.
 const RELEASE_DEADLINE_BUFFER: Duration = Duration::from_secs(5);
 /// Minimum viable budget required before `release_deadline()` to start or retry a `/release` HTTP
-/// call, preventing a doomed attempt with milliseconds left from spending a single-use grant at
-/// the broker while timing out locally past `CLAIM_TTL`.
-pub const MIN_RELEASE_ATTEMPT: Duration = Duration::from_secs(10);
+/// call, strictly above `BrokerV4Client`'s 20 s timeout and the broker's 10 s read + 10 s write
+/// budget, preventing a doomed attempt from spending a single-use grant at the broker while timing
+/// out locally past `CLAIM_TTL`.
+pub const MIN_RELEASE_ATTEMPT: Duration = Duration::from_secs(25);
 pub const MAX_JOB_SECS: u64 = 86_100;
 const SEALED_CHUNK_BYTES: usize = MEMBER_CHUNK_BYTES + AEAD_TAG_LEN;
-const MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_OUTPUT_BYTES: u64 = 256 * 1024 * 1024 - RESULT_PAD_HEADER_BYTES;
 const SLOT_DONE_DOMAIN: &[u8] = b"threadline/worker-slot-done/v1\0";
 const WIPE_TRIES: u32 = 40;
 const WIPE_PAUSE: Duration = Duration::from_millis(50);
@@ -212,6 +216,8 @@ pub struct Attested {
     broker_nonce: [u8; 32],
     /// This VM's own token, verified as the broker will verify it: the VM's identity and image.
     token: VerifiedAttestation,
+    /// Optional pinned scheduler hosts from the verified worker policy.
+    allowed_scheduler_hosts: Vec<String>,
 }
 
 impl Attested {
@@ -226,6 +232,11 @@ impl Attested {
     /// retry backoff) must finish so `run_job` does not spend a single-use grant past `CLAIM_TTL`.
     pub fn release_deadline(&self) -> Instant {
         self.since + CLAIM_TTL.saturating_sub(RELEASE_DEADLINE_BUFFER)
+    }
+
+    /// Pinned scheduler hostnames from the verified worker policy (empty when unconstrained).
+    pub fn allowed_scheduler_hosts(&self) -> &[String] {
+        &self.allowed_scheduler_hosts
     }
 }
 
@@ -385,6 +396,7 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
             broker_boot_id: challenge.broker_boot_id,
             broker_nonce,
             token,
+            allowed_scheduler_hosts: trust.worker_policy.allowed_scheduler_hosts,
         };
         Ok((release.map_err(|e| e.detail)?.to_vec(), attested))
     }
@@ -427,23 +439,31 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
         verify_snapshot_unchanged(&self.cfg.artifacts_dir, &self.snapshot)?;
         let (receipt, keys) = open_release(attested, &request.release)?;
         self.open_inputs(&receipt.binding, &keys, &request.input_manifest, bundles)?;
-
-        let started = Instant::now();
-        let deadline = Duration::from_secs(request.deadline_secs);
-        let ran = self.box_exec.run_box(deadline, cancelled);
-        let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        // From here on nobody but PID 1 runs. The model server has read every prompt, and nothing that
-        // it still did could be told from the job's own results.
-        self.box_exec.stop_model()?;
-        ran?;
-        // What was opened goes before anything is sealed; only the results are still needed.
-        let mut opened = JOB_FOLDERS.into_iter().filter(|name| *name != "out");
-        let gone = opened.all(|name| wipe_dir(&self.cfg.job_dir.join(name)));
-        ensure(gone, "slot_scrub_failed")?;
-        let telemetry = Obj::default()
-            .i("box_elapsed_ms", elapsed)
-            .val("fresh_vm", JsonValue::Bool(true));
-        self.seal_results(receipt, &keys.client_export_pubkey, &telemetry.encode())
+        // Once plaintext is handed to the untrusted box, collapse non-cancel execution/output
+        // failures to `"failed"` so untrusted children cannot leak bits via error codes.
+        let post = (|| -> Result<SealedJobResult, &'static str> {
+            let started = Instant::now();
+            let deadline = Duration::from_secs(request.deadline_secs);
+            let ran = self.box_exec.run_box(deadline, cancelled);
+            let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+            // From here on nobody but PID 1 runs. The model server has read every prompt, and nothing that
+            // it still did could be told from the job's own results.
+            self.box_exec.stop_model()?;
+            ran?;
+            // What was opened goes before anything is sealed; only the results are still needed.
+            let mut opened = JOB_FOLDERS.into_iter().filter(|name| *name != "out");
+            let gone = opened.all(|name| wipe_dir(&self.cfg.job_dir.join(name)));
+            ensure(gone, "slot_scrub_failed")?;
+            let telemetry = Obj::default()
+                .i("box_elapsed_ms", elapsed)
+                .val("fresh_vm", JsonValue::Bool(true));
+            self.seal_results(receipt, &keys.client_export_pubkey, &telemetry.encode())
+        })();
+        match post {
+            Ok(sealed) => Ok(sealed),
+            Err(code @ ("cancelled" | "job_cancelled")) => Err(code),
+            Err(_) => Err("failed"),
+        }
     }
 
     /// Decrypts every input into the job folder. The manifest, whose hash the tenant signed, the
@@ -520,11 +540,13 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
             members: BTreeMap::new(),
         };
         let (mut members, mut keys) = (Vec::new(), BTreeMap::new());
-        let mut seal = |name: &str, plain: &mut dyn Read, len: u64| {
+        let mut seal = |name: &str, plain: &mut dyn Read, raw_len: u64| {
             let (image, weights) = (&manifest.image_digest, &manifest.weights_hash);
             let scope = ChunkScope::result(image, weights, &manifest.binding, name);
             let scope = scope.map_err(seal_failed)?;
-            let (key, meta, ciphertext) = self.seal_member(scope, plain, len)?;
+            let padded_len = padded_result_len(raw_len).map_err(seal_failed)?;
+            let mut padded = PaddedResultReader::new(plain, raw_len).map_err(seal_failed)?;
+            let (key, meta, ciphertext) = self.seal_member(scope, &mut padded, padded_len)?;
             let name = name.to_string();
             manifest.members.insert(name.clone(), meta);
             keys.insert(name.clone(), key);
@@ -539,6 +561,9 @@ impl<B: BoxExecutor, L: LauncherClient> EnclaveKernel<B, L> {
             if fs::symlink_metadata(&path).is_ok() {
                 let (mut file, len) = open_output(&path)?;
                 seal(name, &mut file, len)?;
+            } else {
+                // Always emit all optional members padded to hide presence and exact sizes.
+                seal(name, &mut io::empty(), 0)?;
             }
         }
         let len = telemetry.len() as u64;
@@ -841,7 +866,9 @@ pub(crate) mod tests {
             let mut opener = MemberOpener::new(scope.unwrap(), key, meta).unwrap();
             let plain = opener.open_chunk(sealed).unwrap();
             opener.finish().unwrap();
-            plain.to_vec()
+            tl_tee_core::stream::unpad_result_member(&plain)
+                .unwrap()
+                .to_vec()
         }
     }
 
@@ -1034,7 +1061,16 @@ pub(crate) mod tests {
         assert!(done.wiped && !rig.root.join("job").exists());
         assert!(kernel.box_exec.3, "the model was stopped");
         let names: Vec<_> = sealed.members.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, ["graph.db", "kernel_telemetry.json"]);
+        assert_eq!(
+            names,
+            [
+                "graph.db",
+                "graph-state.json",
+                "answers.bin",
+                "box_telemetry.json",
+                "kernel_telemetry.json"
+            ]
+        );
         assert_ne!(bundle, b"messages");
         let boot_pub = &kernel.boot_pub;
         let manifest = ResultManifestV4::decode_and_verify(&sealed.manifest, boot_pub).unwrap();
@@ -1288,7 +1324,10 @@ pub(crate) mod tests {
             attested.since = ago(secs);
             assert_eq!(attested.check_time_left(), want, "{secs}");
         }
-        // `release_deadline()` always sits strictly before `since + CLAIM_TTL`.
+        // `release_deadline()` always sits strictly before `since + CLAIM_TTL`, and
+        // `MIN_RELEASE_ATTEMPT` clears the scheduler's 20 s relay timeout within `RELEASE_MARGIN`.
+        assert!(MIN_RELEASE_ATTEMPT >= Duration::from_secs(25));
+        assert!(MIN_RELEASE_ATTEMPT < RELEASE_MARGIN);
         let now = Instant::now();
         attested.since = now;
         assert_eq!(
@@ -1403,7 +1442,7 @@ pub(crate) mod tests {
         let mut kernel = kernel(&rig, |_, _| Ok(()));
         kernel.box_exec.4 = Err("model_process_remained");
         let done = deliver(&rig, &mut kernel).run(&mut kernel, &["b0"]);
-        assert_eq!(done.result.err(), Some("model_process_remained"));
+        assert_eq!(done.result.err(), Some("failed"));
         assert!(done.wiped);
         check_slot_done(&kernel, done.slot_done_sig, "failed");
 
@@ -1433,7 +1472,7 @@ pub(crate) mod tests {
                 mode(0o500);
             }
             let done = delivery.run(&mut kernel, &["b0"]);
-            assert_eq!(done.result.err(), Some("slot_scrub_failed"), "{folder}");
+            assert_eq!(done.result.err(), Some("failed"), "{folder}");
             assert!(kernel.box_exec.3 && !done.wiped);
             mode(0o700);
         };
@@ -1455,7 +1494,7 @@ pub(crate) mod tests {
         let want = if cfg!(target_os = "linux") {
             "chown_failed"
         } else {
-            "output_open_failed"
+            "failed"
         };
         let error = done.result.err();
         assert_eq!(error, Some(want), "run tests as a normal user");
@@ -1483,7 +1522,7 @@ pub(crate) mod tests {
             Err("program_deadline_exceeded")
         });
         let done = deliver(&rig, &mut kernel).run(&mut kernel, &["b0"]);
-        assert_eq!(done.result.err(), Some("program_deadline_exceeded"));
+        assert_eq!(done.result.err(), Some("failed"));
         assert!(done.wiped && !rig.root.join("job").exists());
     }
 
@@ -1583,11 +1622,11 @@ pub(crate) mod tests {
                 "output_not_a_small_file",
             ),
         ];
-        for (run, want) in cases {
+        for (run, _want) in cases {
             let rig = Rig::new("outputs");
             let mut kernel = kernel(&rig, run);
             let done = deliver(&rig, &mut kernel).run(&mut kernel, &["b0"]);
-            assert_eq!(done.result.err(), Some(want));
+            assert_eq!(done.result.err(), Some("failed"));
             assert!(done.wiped);
         }
     }

@@ -23,23 +23,31 @@ const LONGEST_PAUSE: u32 = 15;
 
 /// The reasons of the broker and the scheduler that are passed on. Any other word of a server stays
 /// here: PID 1 says nothing that was not written into it.
-const REASONS: [&str; 34] = [
+const REASONS: [&str; 49] = [
     "attempt_id_mismatch",
+    "attestation_rate_limited",
     "batch_id_mismatch",
     "batch_not_found",
     "batch_not_reserved",
     "batch_worker_mismatch",
+    "boot_token_stale",
     "broker_bad_response",
+    "broker_timeout",
     "broker_unattested",
     "broker_unavailable",
     "bundle_not_found",
     "burned_table_full",
+    "challenge_superseded",
     "challenge_table_full",
     "challenge_unknown_or_used",
+    "clock_behind_attestation",
+    "clock_jumped",
+    "conn_deadline_exceeded",
     "grant_not_found",
     "grant_not_found_or_consumed",
     "instance_id_already_burned",
     "invalid_slot_done_signature",
+    "job_binding_mismatch",
     "job_not_claimed",
     "job_not_found",
     "missing_nonce",
@@ -47,16 +55,23 @@ const REASONS: [&str; 34] = [
     "release_superseded",
     "result_part_too_large",
     "result_too_large",
+    "server_busy",
     "stale_attempt",
     "unauthorized",
     "unexpected_body",
     "unknown_route",
+    "v4_not_configured",
+    "worker_attestation_invalid",
     "worker_image_rejected_by_grant",
+    "worker_instance_id_mismatch",
+    "worker_key_already_pinned",
+    "worker_key_not_attested",
     "worker_not_found",
     "worker_not_registered",
     "worker_policy_expired",
     "worker_protocol_mismatch",
     "worker_terminated",
+    "worker_upload_failed",
     "worker_weights_rejected_by_grant",
 ];
 
@@ -1485,5 +1500,20 @@ mod tests {
         );
         assert_eq!(ok, Ok(42));
         assert_eq!(tries, 2);
+    }
+
+    #[test]
+    fn added_v4_diagnostic_reasons_are_preserved() {
+        for code in [
+            "server_busy",
+            "broker_timeout",
+            "clock_behind_attestation",
+            "clock_jumped",
+            "boot_token_stale",
+            "v4_not_configured",
+            "worker_upload_failed",
+        ] {
+            assert!(REASONS.contains(&code), "missing {code}");
+        }
     }
 }

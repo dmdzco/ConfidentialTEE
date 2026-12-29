@@ -17,10 +17,47 @@ pub fn on_panic(job_dir: &'static Path) {
     std::panic::set_hook(Box::new(move |_| end(job_dir)));
 }
 
-/// Ends the other programs, deletes the job's folder as far as that goes, says [`LAST_WORD`] and exits.
+/// Maps static pre-job boot errors to distinct exit codes (71..=87) so operators can identify a
+/// failed `harden_pid1` / boot invariant from the container exit status without printing anything
+/// sensitive to the console. Unknown or runtime errors map to [`EXIT_CODE`] (70).
+pub fn exit_code_for(code: &str) -> i32 {
+    match code {
+        "unexpected_capabilities" => 71,
+        "missing_cap_syslog" => 72,
+        "syslog_console_off_failed" => 73,
+        "console_printk_active" => 74,
+        "printk_unreadable" => 75,
+        "ignore_loglevel_set" => 76,
+        "ignore_loglevel_unreadable" => 77,
+        "sysrq_enabled" | "sysrq_trigger_writable" | "sysrq_cmdline_enabled" => 78,
+        "sysrq_unreadable" | "sysrq_trigger_stat_failed" => 79,
+        "cap_ambient_clear_failed" => 80,
+        "cap_syslog_drop_failed" => 81,
+        "cap_syslog_remained" => 82,
+        "swap_active" | "proc_swaps_unreadable" => 83,
+        "dir_not_tmpfs" | "statfs_failed" => 84,
+        "prctl_dumpable_failed"
+        | "rlimit_core_failed"
+        | "core_pattern_piped"
+        | "core_pattern_unreadable"
+        | "suid_dumpable_enabled"
+        | "suid_dumpable_unreadable" => 85,
+        "no_roots_in_image" | "no_build_time_in_image" => 86,
+        "capget_failed" | "capbset_read_failed" => 87,
+        _ => EXIT_CODE,
+    }
+}
+
+/// Ends the other programs, deletes the job's folder as far as that goes, says [`LAST_WORD`] and exits
+/// with [`EXIT_CODE`].
+pub fn end(job_dir: &Path) -> ! {
+    end_with_code(job_dir, EXIT_CODE)
+}
+
+/// Like [`end`], exiting with the caller's fixed status code (see [`exit_code_for`]).
 /// A program that was just killed needs a moment to die, so the folder is tried for two seconds. What is
 /// left then is in the VM's memory, and goes with it.
-pub fn end(job_dir: &Path) -> ! {
+pub fn end_with_code(job_dir: &Path, exit_code: i32) -> ! {
     /// Held until the process is gone. A second thread that panics waits here for the first one's wipe,
     /// which its own exit would otherwise cut short.
     static ENDING: Mutex<()> = Mutex::new(());
@@ -35,7 +72,7 @@ pub fn end(job_dir: &Path) -> ! {
         if flags >= 0 && libc::fcntl(2, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0 {
             libc::write(2, LAST_WORD.as_ptr().cast(), LAST_WORD.len());
         }
-        libc::_exit(EXIT_CODE)
+        libc::_exit(exit_code)
     }
 }
 
@@ -148,5 +185,46 @@ mod tests {
         assert_eq!(ended.stderr, LAST_WORD);
         assert!(!String::from_utf8_lossy(&ended.stdout).contains("private"));
         assert!(!job.exists());
+    }
+
+    #[test]
+    fn boot_error_exit_codes_are_distinct_and_default_to_exit_code() {
+        let cases = [
+            ("unexpected_capabilities", 71),
+            ("missing_cap_syslog", 72),
+            ("syslog_console_off_failed", 73),
+            ("console_printk_active", 74),
+            ("printk_unreadable", 75),
+            ("ignore_loglevel_set", 76),
+            ("ignore_loglevel_unreadable", 77),
+            ("sysrq_enabled", 78),
+            ("sysrq_trigger_writable", 78),
+            ("sysrq_unreadable", 79),
+            ("sysrq_trigger_stat_failed", 79),
+            ("cap_ambient_clear_failed", 80),
+            ("cap_syslog_drop_failed", 81),
+            ("cap_syslog_remained", 82),
+            ("swap_active", 83),
+            ("proc_swaps_unreadable", 83),
+            ("dir_not_tmpfs", 84),
+            ("statfs_failed", 84),
+            ("prctl_dumpable_failed", 85),
+            ("rlimit_core_failed", 85),
+            ("no_roots_in_image", 86),
+            ("no_build_time_in_image", 86),
+            ("capget_failed", 87),
+            ("capbset_read_failed", 87),
+        ];
+        for (code, want) in cases {
+            assert_eq!(exit_code_for(code), want, "{code}");
+        }
+        let mut unique: Vec<i32> = (71..=87).collect();
+        let mut got: Vec<i32> = cases.iter().map(|(_, c)| *c).collect();
+        got.sort_unstable();
+        got.dedup();
+        unique.sort_unstable();
+        assert_eq!(got, unique);
+        assert_eq!(exit_code_for("some_runtime_error"), EXIT_CODE);
+        assert_eq!(exit_code_for(""), EXIT_CODE);
     }
 }

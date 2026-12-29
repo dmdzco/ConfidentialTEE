@@ -11,10 +11,11 @@ use libc::{MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RD
 
 use crate::ensure;
 use crate::jail::{
-    build_server_filter, check_optional_knob, check_pid1_caps, is_gpu_device, limit_cores,
-    verify_cap_syslog_dropped, verify_console_loglevel, verify_ignore_loglevel_off,
-    verify_sysrq_disabled, ProfileKind, SandboxProfile, SockFilter, CAP_SYSLOG,
-    D703_RO_SYSTEM_PATHS,
+    build_server_filter, check_optional_knob, check_pid1_caps, is_gpu_device,
+    limit_cores_reporting, verify_cap_syslog_dropped, verify_cmdline_no_sysrq_always,
+    verify_console_loglevel, verify_core_pattern_not_piped, verify_ignore_loglevel_off,
+    verify_suid_dumpable_with_core_pattern, verify_sysrq_knob, ProfileKind, SandboxProfile,
+    SockFilter, CAP_SYSLOG, D703_RO_SYSTEM_PATHS,
 };
 use crate::spawn::{close_from, CONFIG_FD, ERR_FD, PEER_FD};
 
@@ -104,9 +105,9 @@ fn cap_masks(data: &[libc::__user_cap_data_struct; 2]) -> (u64, u64, u64) {
 
 /// Verifies that kernel console `printk` remains silenced (`console_loglevel <= 1`),
 /// `ignore_loglevel` is disabled (failing closed on any non-`NotFound` read error), and
-/// `/proc/sys/kernel/sysrq` is `0` when present (failing closed on nonzero or non-`NotFound`
-/// read error). Called at boot and periodically in the PID-1 reaper loop so an x86 kernel oops
-/// calling `console_verbose()` or an enabled SysRq trigger cannot write kernel state to `ttyS0`.
+/// `/proc/sys/kernel/sysrq` is `0`, CS `261100`'s read-only `1`, or a safe `0xb0` mask when present.
+/// Called at boot and periodically in the PID-1 reaper loop so an x86 kernel oops calling
+/// `console_verbose()` cannot write kernel state to `ttyS0`.
 pub fn verify_console_silenced() -> Result<(), &'static str> {
     check_optional_knob(
         Path::new("/sys/module/printk/parameters/ignore_loglevel"),
@@ -115,12 +116,32 @@ pub fn verify_console_silenced() -> Result<(), &'static str> {
     )?;
     check_optional_knob(
         Path::new("/proc/sys/kernel/sysrq"),
-        verify_sysrq_disabled,
+        verify_sysrq_knob,
         "sysrq_unreadable",
     )?;
     let printk =
         std::fs::read_to_string("/proc/sys/kernel/printk").map_err(|_| "printk_unreadable")?;
     verify_console_loglevel(&printk)
+}
+
+/// Verifies `/proc/sys` and `/proc/sysrq-trigger` are mounted read-only in PID 1 as well as in
+/// `vLLM`, ensuring CS `261100`'s stock `kernel.sysrq = 1` cannot be triggered or altered via procfs.
+fn verify_sysrq_trigger_ro() -> Result<(), &'static str> {
+    for path in ["/proc/sys", "/proc/sysrq-trigger"] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err("sysrq_trigger_stat_failed"),
+        }
+        let path = cstr(path)?;
+        // SAFETY: `path` ends in null, and a zeroed statvfs is valid for the call to fill in.
+        let read_only = unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            libc::statvfs(path.as_ptr(), &mut st) == 0 && st.f_flag & libc::ST_RDONLY != 0
+        };
+        ensure(read_only, "sysrq_trigger_writable")?;
+    }
+    Ok(())
 }
 
 /// RT1-01: Verifies PID 1 received ONLY the expected baseline capabilities plus `CAP_SYSLOG`,
@@ -206,9 +227,15 @@ pub fn harden_pid1() -> Result<(), &'static str> {
     assert_single_threaded()?;
     verify_no_swap()?;
     silence_console_printk()?;
+    verify_sysrq_trigger_ro()?;
+    check_optional_knob(
+        Path::new("/proc/cmdline"),
+        verify_cmdline_no_sysrq_always,
+        "sysrq_unreadable",
+    )?;
     // Linux ignores `RLIMIT_CORE = 0` when `/proc/sys/kernel/core_pattern` is piped (`|...`),
     // whereas `1` byte is smaller than any ELF core header and stops both file and piped dumps.
-    let no_core = limit_cores(|bytes| {
+    let no_core = limit_cores_reporting(|bytes| {
         let limit = libc::rlimit {
             rlim_cur: bytes,
             rlim_max: bytes,
@@ -224,7 +251,21 @@ pub fn harden_pid1() -> Result<(), &'static str> {
     // Best-effort zeroing of the coredump VMA filter alongside `PR_SET_DUMPABLE = 0`.
     let _ = std::fs::write("/proc/self/coredump_filter", "0");
     zero(undumpable, "prctl_dumpable_failed")?;
-    no_core
+    let _set_one = no_core?;
+    let core_pattern = match std::fs::read_to_string("/proc/sys/kernel/core_pattern") {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("core_pattern_unreadable"),
+    };
+    if let Some(ref pattern) = core_pattern {
+        verify_core_pattern_not_piped(pattern)?;
+    }
+    check_optional_knob(
+        Path::new("/proc/sys/fs/suid_dumpable"),
+        |raw| verify_suid_dumpable_with_core_pattern(raw, core_pattern.as_deref()),
+        "suid_dumpable_unreadable",
+    )?;
+    Ok(())
 }
 
 fn zero_caps_and_verify() -> Result<(), &'static str> {

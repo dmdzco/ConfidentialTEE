@@ -63,12 +63,12 @@ fn aead_key(key: &[u8; 32]) -> CoreResult<LessSafeKey> {
 
 pub fn aead_seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> CoreResult<Vec<u8>> {
     let nonce = Nonce::assume_unique_for_key(*nonce);
-    let mut buf = Vec::with_capacity(pt.len() + AEAD_TAG_LEN);
+    let mut buf = Zeroizing::new(Vec::with_capacity(pt.len() + AEAD_TAG_LEN));
     buf.extend_from_slice(pt);
     aead_key(key)?
-        .seal_in_place_append_tag(nonce, Aad::from(aad), &mut buf)
+        .seal_in_place_append_tag(nonce, Aad::from(aad), &mut *buf)
         .map_err(|_| CRYPTO.err("AEAD seal"))?;
-    Ok(buf)
+    Ok(std::mem::take(&mut *buf))
 }
 
 pub fn aead_open(

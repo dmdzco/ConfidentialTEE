@@ -37,12 +37,12 @@
       "sha256_in_commit": "651208e759f6f3f53ed7b20c998dd78c582449b7271df3c0c05c125508714563"
     }
   ],
-  "commit": "91d907f4db78ef48cd0b8e2bcea01f4e54d71f6f",
+  "commit": "21fa427173a0d62dfe86314d890c14c382076918",
   "docker_context": {
-    "bytes": 901052,
+    "bytes": 954515,
     "dockerfiles": {
       "Dockerfile.broker": {
-        "bytes": 891306,
+        "bytes": 944769,
         "examples_bytes": 0,
         "files": 45,
         "sources": [
@@ -94,7 +94,7 @@
         ]
       },
       "Dockerfile.kernel": {
-        "bytes": 901052,
+        "bytes": 954515,
         "examples_bytes": 0,
         "files": 46,
         "sources": [
@@ -174,7 +174,7 @@
     },
     "BOUNTY.md": {
       "mode": "100644",
-      "sha256": "937aa9cfbf7140ff0ad6b9165d2595c52105fb1a1f691653ae89b5d236dfd001",
+      "sha256": "3b6b52f38e179b1509c2d0151783063e9e89cd9a18590a4af10e787fd17ffaf2",
       "size": 3432
     },
     "Cargo.lock": {
@@ -204,13 +204,13 @@
     },
     "README.md": {
       "mode": "100644",
-      "sha256": "6235eb0b17202594efc8cef56aa982095be89fb61951fc355b560ff7f16caa87",
+      "sha256": "63c68f70f60f76434ce1c99d5a5aecdf020b9a9c49fd7e6b95d212938047168e",
       "size": 9878
     },
     "SECURITY.md": {
       "mode": "100644",
-      "sha256": "0a192e96819bbd45d67ae828d62b341435cbe50fe9139653e4b4ae0ee0c9897a",
-      "size": 13500
+      "sha256": "3a7a34cdcb6e554cca10b38c19148832739f16c40d2f342c3e1429b9a2abdeaf",
+      "size": 13502
     },
     "crates/tl-enclave-kernel/Cargo.toml": {
       "mode": "100644",
@@ -234,13 +234,13 @@
     },
     "crates/tl-enclave-kernel/src/drive.rs": {
       "mode": "100644",
-      "sha256": "27b942b43ee0238bcc3d629b20accca917b50a6b3fdb09a8aeb3dbb3ede980eb",
-      "size": 55517
+      "sha256": "7949030036a41cd49b4360ef03542435b42926d798beefe7e30ad18b173fcc6c",
+      "size": 59506
     },
     "crates/tl-enclave-kernel/src/fatal.rs": {
       "mode": "100644",
-      "sha256": "6835fa9a02b94e87aa6c3759f27860878a0870c3272db11a93b36a33c92a8992",
-      "size": 6237
+      "sha256": "fbcd926579c9d0a6f4f42844fc19e451d3df1028ea8a9b71009cc1e02729b714",
+      "size": 9368
     },
     "crates/tl-enclave-kernel/src/fd_pass.rs": {
       "mode": "100644",
@@ -249,23 +249,23 @@
     },
     "crates/tl-enclave-kernel/src/gcp.rs": {
       "mode": "100644",
-      "sha256": "084872045bde30d41c4b88c1098c45148cf9f62be96d8458977b2c8201ef99ee",
-      "size": 58917
+      "sha256": "d545978b2cd1a6e166fd967475dd6119005d42a995d2875ba2cd725e9fa20028",
+      "size": 59045
     },
     "crates/tl-enclave-kernel/src/http_client.rs": {
       "mode": "100644",
-      "sha256": "b4f6324034c4aeeb8fc406850a4a3bd254b27744c9e5af9679cc7f8dc0a5774a",
-      "size": 56795
+      "sha256": "1f5070c3510a466c02c138e01153d17218fdfd3f4119749e3b74038c5692a5bd",
+      "size": 57622
     },
     "crates/tl-enclave-kernel/src/jail.rs": {
       "mode": "100644",
-      "sha256": "453ed49d32259e1479571bb9e036a9e5340a154d0e24734c6ce6132f5a13fac9",
-      "size": 38091
+      "sha256": "31652d6dfad76415b2cd0d40a2ea958e862a94b6e3bf8e7856470ebf9c240a12",
+      "size": 44609
     },
     "crates/tl-enclave-kernel/src/job.rs": {
       "mode": "100644",
-      "sha256": "3c4cf48a839e020160485a7347a146c679f19610f52f774921748697846a88e2",
-      "size": 69137
+      "sha256": "5050956db8e1f792ce67988b7bcced126c638caabf29505734fe75f4b82b11e2",
+      "size": 71006
     },
     "crates/tl-enclave-kernel/src/json_out.rs": {
       "mode": "100644",
@@ -284,8 +284,8 @@
     },
     "crates/tl-enclave-kernel/src/main.rs": {
       "mode": "100644",
-      "sha256": "a4fa279dfaa57d1a465da342c6acf4825d1b4b00bdda7516529692e87857eb20",
-      "size": 10824
+      "sha256": "c3c7b36b9f0f484d959916251b67345e6006852845da37b3f09dceb82776e815",
+      "size": 11402
     },
     "crates/tl-enclave-kernel/src/model_link.rs": {
       "mode": "100644",
@@ -319,13 +319,13 @@
     },
     "crates/tl-enclave-kernel/src/sandbox.rs": {
       "mode": "100644",
-      "sha256": "91e3e639c361c6af64f706b5cfc6b771733da02c09a9b4b3d0bf6691c41fb8cd",
-      "size": 28063
+      "sha256": "7715861c0b9449537605741e7addc5631638be18944ecfe8473443f4f981c29e",
+      "size": 29824
     },
     "crates/tl-enclave-kernel/src/spawn.rs": {
       "mode": "100644",
-      "sha256": "4bb7238bf6373b4231d991bcd98eae068dcc3de302d855d6961d27f20bb7c56e",
-      "size": 40192
+      "sha256": "5cd879c0f56570a8cfed2562fefb3940167028843bf91ed0e0ac25c63a604421",
+      "size": 40402
     },
     "crates/tl-enclave-kernel/src/tls.rs": {
       "mode": "100644",
@@ -334,8 +334,8 @@
     },
     "crates/tl-enclave-kernel/src/uds_connect.rs": {
       "mode": "100644",
-      "sha256": "6e0157ab983b69bdbeb7adf01049a47bde44ca5e54ee0db0f7090f051f15901d",
-      "size": 11577
+      "sha256": "8eec9e23eeb3f7ec7ccf57d4592f5ddec385adea599211302c06aff214aa5130",
+      "size": 13571
     },
     "crates/tl-enclave-kernel/tests/closed-pins.example.json": {
       "mode": "100644",
@@ -349,8 +349,8 @@
     },
     "crates/tl-enclave-kernel/tests/common/mod.rs": {
       "mode": "100644",
-      "sha256": "b76b0fbba06f2bb8e91c02d436f02f4355199c0d22acc24947ae4b5c21759e22",
-      "size": 30398
+      "sha256": "bf4f5ece487bdf7be1c96c7dd10b7dc50d3f269fff3ac7793dad2e983cf56e0f",
+      "size": 30559
     },
     "crates/tl-enclave-kernel/tests/e2e/closed_box_entry.py": {
       "mode": "100644",
@@ -374,8 +374,8 @@
     },
     "crates/tl-enclave-kernel/tests/e2e_four_crates.rs": {
       "mode": "100644",
-      "sha256": "53b1060ede518d32303718d9e0c5541017af0336bd715bea2b8d3f3236ad3162",
-      "size": 16884
+      "sha256": "7c9a4d6a396b43dcdf94f786b00580bcb7ba68ac8a7f6e9d4ca65d974199fff7",
+      "size": 17450
     },
     "crates/tl-enclave-kernel/tests/http_gcp_fuzz_regression.rs": {
       "mode": "100644",
@@ -394,13 +394,13 @@
     },
     "crates/tl-ffi/src/client_ops.rs": {
       "mode": "100644",
-      "sha256": "2686a9f9a2ea7fe3d8027cd6f526d6c740acc207c1405797b3feb25447f61219",
-      "size": 14149
+      "sha256": "65312043996e8447b3286b975e1da9ab498ee187f5837bd5da93bce69466d7a2",
+      "size": 14363
     },
     "crates/tl-ffi/src/lib.rs": {
       "mode": "100644",
-      "sha256": "d650762c002afe731fb36f9dc2156f7d7435d2a5807b415f02f916da1f69695c",
-      "size": 74446
+      "sha256": "1505e287dfcfe6f4e8b41c40ee3356f48cc5edb7bda4c220218d0a121de65a10",
+      "size": 75144
     },
     "crates/tl-ffi/tests/ffi_fuzz_regression.rs": {
       "mode": "100644",
@@ -414,13 +414,13 @@
     },
     "crates/tl-key-broker/src/http.rs": {
       "mode": "100644",
-      "sha256": "63f6f2cb03df45d8783aa887e13baf98ffe4a6cf826e7b2802c7d5281fad6d4d",
-      "size": 19785
+      "sha256": "5d1495a0fddb97a9f128dc12db688407f402cb24f0241a66e64ace80dce710e2",
+      "size": 25276
     },
     "crates/tl-key-broker/src/http1.rs": {
       "mode": "100644",
-      "sha256": "90f613636206c36a87af930cb719265ab4f64f4cbba132c09a7062ec502fe899",
-      "size": 23182
+      "sha256": "3f312ed8bef740c15e2a39090ca57563ffaea0cddd598a806e85d46c09e2eae6",
+      "size": 25199
     },
     "crates/tl-key-broker/src/lib.rs": {
       "mode": "100644",
@@ -429,18 +429,18 @@
     },
     "crates/tl-key-broker/src/main.rs": {
       "mode": "100644",
-      "sha256": "7a8a9ae32595c1d637185650b592719bbf7e569aee99cceabdd8c56132a9b097",
-      "size": 18957
+      "sha256": "7c899973d10c9e39944012981546b9be40e8e95ed437c96a2fe260d319d80d5f",
+      "size": 20349
     },
     "crates/tl-key-broker/src/state.rs": {
       "mode": "100644",
-      "sha256": "67e3141e2072c609282efd24eff6341a2bd5c5fdb48088a64a3b04d9e1793915",
-      "size": 73696
+      "sha256": "cefae90800678543d4ab6f6599ba68ea1cd3cc2200cae686fac7051e6dc6762c",
+      "size": 75993
     },
     "crates/tl-key-broker/src/uds_peer.rs": {
       "mode": "100644",
-      "sha256": "b45d734f27c3284caa7ea104f356d7781414626fcbda577c00b4ff078320a854",
-      "size": 11463
+      "sha256": "7906ef8f141fddf8112d9b527fae9eacd73ab9bc018c6e22a0957621e32afbce",
+      "size": 13504
     },
     "crates/tl-key-broker/tests/http1_fuzz_regression.rs": {
       "mode": "100644",
@@ -454,13 +454,13 @@
     },
     "crates/tl-tee-core/src/attest.rs": {
       "mode": "100644",
-      "sha256": "09858e4a2ee7ad122e5a1122449fe8be5b068edc8fbda5e5c3d7dc66e9fc4c9b",
-      "size": 30867
+      "sha256": "532f222cc084b9630d1c0b092cc0edceb4b272f3b935f3e2f63437b83acf7d74",
+      "size": 33026
     },
     "crates/tl-tee-core/src/crypto.rs": {
       "mode": "100644",
-      "sha256": "2ecae2b79dab3d13baaf37d3af6660083ac3068501eb48528f0f0f456170a22b",
-      "size": 11028
+      "sha256": "34c0bbf629963fe41ed3f9ac9651c571933d95455b55153cec96d3efe611b098",
+      "size": 11067
     },
     "crates/tl-tee-core/src/json.rs": {
       "mode": "100644",
@@ -474,18 +474,18 @@
     },
     "crates/tl-tee-core/src/stream.rs": {
       "mode": "100644",
-      "sha256": "42ef1039378e1db8213dd83eccaedeeee111f2a62ecdee5993c20466ca53debe",
-      "size": 9368
+      "sha256": "a4feafec08291e79c2c04c9fd0e6b8a07bee0a826d4c904cfe0d717e782f226c",
+      "size": 17937
     },
     "crates/tl-tee-core/src/trust.rs": {
       "mode": "100644",
-      "sha256": "2f7a76d8f26b1390fe392455e9003d8461823e6a953b1cdced1e4cc005690bdd",
-      "size": 31160
+      "sha256": "2c1b2b5a6d7b79ee471e7ae411e0f12a080825351bb8aabc49507232c72b29a4",
+      "size": 35102
     },
     "crates/tl-tee-core/src/wire.rs": {
       "mode": "100644",
-      "sha256": "ee4e2e55f51b98608f8ccdcda2f81245742fe322d2904097b7a0d57b3ad00c29",
-      "size": 44044
+      "sha256": "509cd8ce54d93103d68951e376bc6f99fffcac58e8a14df4e3eeae4f7e33cd8b",
+      "size": 47643
     },
     "crates/tl-tee-core/tests/fuzz_regression.rs": {
       "mode": "100644",
@@ -549,8 +549,8 @@
     },
     "examples/hello_glassbox/test_hello_glassbox.py": {
       "mode": "100644",
-      "sha256": "17129f28a82382ac49ff9afa1bb81f26451e0d97edf5c7efa1ef1f2174635633",
-      "size": 7085
+      "sha256": "43d3d699833e66295e3525d0ae4e508b2bd7282c05958f6472d22bb358644462",
+      "size": 7173
     },
     "examples/hello_glassbox/tests/e2e/stub_without_seccomp.py": {
       "mode": "100644",
@@ -809,8 +809,8 @@
     },
     "swift/Sources/tl-tcb-cli/Collect.swift": {
       "mode": "100644",
-      "sha256": "b98211a63e0e85e5ba79a0d04fb94460465fcd478307adcdbb084da01e715e0a",
-      "size": 3886
+      "sha256": "e25e08323fc7362acd4bd6445bc7bba90d5cc6c3848631b6dec298bbf0c72323",
+      "size": 6204
     },
     "swift/Sources/tl-tcb-cli/Files.swift": {
       "mode": "100644",
@@ -829,8 +829,8 @@
     },
     "swift/Tests/ThreadlineTCBClientTests/CoreBridgeTests.swift": {
       "mode": "100644",
-      "sha256": "537bf8c63d68c0f278e7699aee78a55ea8f284e15d2ae5f9deacf056e84955c9",
-      "size": 42471
+      "sha256": "733ec3f4fd4932a9209d640abb8e2483c1100fce37cdb8546b1d59c3ffc9d6f5",
+      "size": 42509
     },
     "swift/Tests/ThreadlineTCBClientTests/CustodyTests.swift": {
       "mode": "100644",
@@ -854,8 +854,8 @@
     },
     "swift/Tests/ThreadlineTCBClientTests/TestWorld.swift": {
       "mode": "100644",
-      "sha256": "d29697cca2521cc3214329e79b8b91302a12a5fd101cb85cfa44f0c5ab2a33b5",
-      "size": 22072
+      "sha256": "327a808391264e06257392675d5a62cac317c7a56650026ae23644a585681fb8",
+      "size": 22809
     },
     "tests_linux/jail_escape_tcb.py": {
       "mode": "100644",
@@ -906,26 +906,26 @@
     {
       "files": 7,
       "group": "tcb",
-      "lines": 3720,
+      "lines": 4207,
       "path": "crates/tl-tee-core",
       "role": "Cryptography, attestation, trust documents, wire format, chunk streams",
-      "sloc": 1900
+      "sloc": 2115
     },
     {
       "files": 6,
       "group": "tcb",
-      "lines": 3434,
+      "lines": 3784,
       "path": "crates/tl-key-broker",
       "role": "Holds a job's keys in memory, releases them to one attested VM",
-      "sloc": 1231
+      "sloc": 1388
     },
     {
       "files": 20,
       "group": "tcb",
-      "lines": 12045,
+      "lines": 12615,
       "path": "crates/tl-enclave-kernel",
       "role": "PID 1 of the GPU VM: fetch, attest, open, jail, seal, wipe, upload",
-      "sloc": 5391
+      "sloc": 5699
     },
     {
       "files": 1,
@@ -938,10 +938,10 @@
     {
       "files": 2,
       "group": "tcb",
-      "lines": 2105,
+      "lines": 2130,
       "path": "crates/tl-ffi",
       "role": "The client's checks behind a C ABI",
-      "sloc": 782
+      "sloc": 793
     },
     {
       "files": 5,
@@ -954,10 +954,10 @@
     {
       "files": 4,
       "group": "other",
-      "lines": 854,
+      "lines": 904,
       "path": "swift/Sources/tl-tcb-cli",
       "role": "Command-line client for test machines",
-      "sloc": 655
+      "sloc": 704
     }
   ]
 }

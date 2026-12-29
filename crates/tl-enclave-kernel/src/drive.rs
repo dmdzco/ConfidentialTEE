@@ -62,6 +62,10 @@ pub struct Machine<'a> {
     pub manifest: &'a [u8],
     /// A folder in memory that only PID 1 can write to. No file keeps a name there.
     pub scratch: &'a Path,
+    /// Quantizes post-box completion/upload start to fixed intervals from job start (0 disables).
+    pub finish_quantum_secs: u64,
+    /// Maximum random CSPRNG jitter added after the quantized finish boundary (ms).
+    pub finish_jitter_max_ms: u64,
 }
 
 /// Runs the VM's one job. Whatever happens, no program of the VM runs any more when this returns, and
@@ -204,11 +208,50 @@ fn wanted(cancelled: &AtomicBool) -> Result<(), String> {
 /// Brings the job's files, attests for it, runs it, and uploads what it made. The broker gives a VM the keys
 /// once, and only a few VMs per grant. So everything that the network has to bring is here before it is
 /// asked, and nothing that can wait or fail comes between its answer and the job.
+/// Sleeps until the next `quantum_secs` boundary from `started`, plus uniform CSPRNG jitter in
+/// `0..=jitter_max_ms`, returning early if `cancelled` is set.
+fn wait_finish_window(
+    started: Instant,
+    second: Duration,
+    quantum_secs: u64,
+    jitter_max_ms: u64,
+    cancelled: &AtomicBool,
+) {
+    if quantum_secs == 0 || cancelled.load(Ordering::Acquire) {
+        return;
+    }
+    let quantum = second.saturating_mul(u32::try_from(quantum_secs).unwrap_or(u32::MAX));
+    let quantum_ns = quantum.as_nanos();
+    if quantum_ns == 0 {
+        return;
+    }
+    let elapsed_ns = started.elapsed().as_nanos();
+    let rem_ns = quantum_ns - (elapsed_ns % quantum_ns);
+    let jitter_ms = if jitter_max_ms > 0 {
+        random_bytes::<8>()
+            .map(|b| u64::from_le_bytes(b) % (jitter_max_ms + 1))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let wait = Duration::from_nanos(rem_ns.min(u64::MAX as u128) as u64)
+        .saturating_add(Duration::from_millis(jitter_ms));
+    let target = Instant::now() + wait;
+    while !cancelled.load(Ordering::Acquire) {
+        let left = target.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
 fn work<B: BoxExecutor, L: LauncherClient>(
     kernel: &mut EnclaveKernel<B, L>,
     (spec, claim): (&JobSpec, Claim),
     carrier: &impl Carrier,
     cancelled: &AtomicBool,
+    (machine, scheduler_host, job_started): (&Machine<'_>, Option<&str>, Instant),
     done: &mut Done,
 ) -> Result<(), String> {
     carrier.stage("attesting")?;
@@ -237,6 +280,12 @@ fn work<B: BoxExecutor, L: LauncherClient>(
     };
     let attested = kernel.attest(claim, &attest);
     let (request, attested) = attested.map_err(|code| format!("attest_{code}"))?;
+    if let Some(host) = scheduler_host {
+        let pinned = attested.allowed_scheduler_hosts();
+        if !pinned.is_empty() && !pinned.iter().any(|h| h == host) {
+            return Err("scheduler_host_not_allowed".into());
+        }
+    }
     carrier.stage("running")?;
     let in_time = attested.check_time_left();
     in_time.map_err(|code| format!("attest_{code}"))?;
@@ -260,6 +309,13 @@ fn work<B: BoxExecutor, L: LauncherClient>(
     };
     let outcome = kernel.run_job(attested, &run, bundles, cancelled);
     done.wiped = clean(kernel);
+    wait_finish_window(
+        job_started,
+        machine.cloud.second(),
+        machine.finish_quantum_secs,
+        machine.finish_jitter_max_ms,
+        cancelled,
+    );
     let word = match outcome.result {
         Ok(_) => "completed",
         Err(_) => "failed",
@@ -292,14 +348,25 @@ struct Single<'a> {
     started: Instant,
 }
 
-fn seconds(started: Instant) -> i64 {
-    i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX)
+fn seconds(started: Instant, quantum_secs: u64) -> i64 {
+    let s = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
+    if quantum_secs > 0 {
+        let q = i64::try_from(quantum_secs).unwrap_or(i64::MAX).max(1);
+        (s / q) * q
+    } else {
+        s
+    }
 }
 
 impl Carrier for Single<'_> {
     fn stage(&self, name: &'static str) -> Result<(), String> {
         let status = Obj::default().s("stage", name);
-        let status = status.i("seconds", seconds(self.started)).encode();
+        let status = status
+            .i(
+                "seconds",
+                seconds(self.started, self.machine.finish_quantum_secs),
+            )
+            .encode();
         self.folder
             .write("outputs/status.json", Body::Bytes(&status))
     }
@@ -375,7 +442,7 @@ fn run_single<B: BoxExecutor, L: LauncherClient>(
         .val("wiped", JsonValue::Bool(done.wiped))
         .s("slot_done_sig_b64", &done.signature())
         .val("members", done.members())
-        .i("seconds", seconds(started));
+        .i("seconds", seconds(started, machine.finish_quantum_secs));
     folder.write("outputs/done.json", Body::Bytes(&last.encode()))?;
     done.result()
 }
@@ -399,7 +466,14 @@ fn single_job<B: BoxExecutor, L: LauncherClient>(
     let artifacts = GcsClient::read_only(cloud, &spec.artifacts_gcs_prefix)?;
     let claim = load(kernel, machine, &artifacts, |name| carrier.stage(name))?;
     let nobody = AtomicBool::new(false);
-    work(kernel, (spec, claim), &carrier, &nobody, done)
+    work(
+        kernel,
+        (spec, claim),
+        &carrier,
+        &nobody,
+        (machine, None, started),
+        done,
+    )
 }
 
 // ---- A VM of the scheduler -------------------------------------------------------------------
@@ -555,7 +629,14 @@ fn scheduled_job<B: BoxExecutor, L: LauncherClient>(
         let (over, rx) = channel::<()>();
         let (job, cancelled) = (&spec.job_id, &cancelled);
         scope.spawn(move || beat(scheduler, job, (pause, until), &rx, cancelled));
-        if let Err(code) = work(kernel, (&spec, claim), &carrier, cancelled, &mut done) {
+        if let Err(code) = work(
+            kernel,
+            (&spec, claim),
+            &carrier,
+            cancelled,
+            (machine, Some(scheduler.host()), Instant::now()),
+            &mut done,
+        ) {
             done.code = code;
         }
         // A cancel is why the job failed, but not why the result of a whole one could not be uploaded.
@@ -730,6 +811,8 @@ mod tests {
             cloud: &near,
             manifest: b"{}",
             scratch: &rig.root,
+            finish_quantum_secs: 0,
+            finish_jitter_max_ms: 0,
         };
         let ended = run(kernel, &machine);
         assert!(!rig.root.join("job").exists(), "the job's folder is gone");
@@ -824,9 +907,23 @@ mod tests {
         assert!(done.take::<bool>("wiped").unwrap());
         assert_eq!(done.take::<Vec<u8>>("slot_done_sig_b64").unwrap().len(), 64);
         let members: Vec<String> = done.take("members").unwrap();
-        assert_eq!(members, ["graph.db", "kernel_telemetry.json"]);
+        assert_eq!(
+            members,
+            [
+                "graph.db",
+                "graph-state.json",
+                "answers.bin",
+                "box_telemetry.json",
+                "kernel_telemetry.json",
+            ]
+        );
         assert!(done.take::<i64>("seconds").unwrap() >= 0);
-        assert_eq!(made.len(), 8, "nothing else left the VM: {:?}", made.keys());
+        assert_eq!(
+            made.len(),
+            11,
+            "nothing else left the VM: {:?}",
+            made.keys()
+        );
     }
 
     /// The files come eight at a time, and one whose connection breaks goes on where it stopped.
@@ -1047,7 +1144,7 @@ mod tests {
         let scheduler = queue(&rig.park(), &[&claim(r#"["b0"]"#)]);
         let far = slow(&rig, &scheduler, &["/result-parts/graph.db/", "/slot-done"]);
         assert_eq!(drive(&mut good_kernel(&rig), &far, &rig), Ok(()));
-        assert_eq!(scheduler.result().len(), 6);
+        assert_eq!(scheduler.result().len(), 9);
         let words = scheduler.words.lock().unwrap();
         let words: Vec<_> = words.iter().map(|(action, _)| action.as_str()).collect();
         // It was held back before the scheduler noted it, so its own two are before it as well.
@@ -1116,7 +1213,17 @@ mod tests {
             "worker.jwt",
             "wrapped_keys.bin",
         ];
-        let mut want = [&["graph.db", "kernel_telemetry.json"][..], &papers].concat();
+        let mut want = [
+            &[
+                "graph.db",
+                "graph-state.json",
+                "answers.bin",
+                "box_telemetry.json",
+                "kernel_telemetry.json",
+            ][..],
+            &papers,
+        ]
+        .concat();
         want.sort();
         assert_eq!(names, want);
         // DC-4: nothing was asked of the bucket with a token that could write.
@@ -1142,7 +1249,16 @@ mod tests {
         assert!(done.take::<bool>("wiped").unwrap());
         assert!(matches!(done.0.remove("error_code"), Some(JsonValue::Null)));
         let members: Vec<String> = done.take("members").unwrap();
-        assert_eq!(members, ["graph.db", "kernel_telemetry.json"]);
+        assert_eq!(
+            members,
+            [
+                "graph.db",
+                "graph-state.json",
+                "answers.bin",
+                "box_telemetry.json",
+                "kernel_telemetry.json",
+            ]
+        );
         assert!(done.0.is_empty());
         assert_eq!(scheduler.said("shutdown"), [r#"{"reason":"clean_exit"}"#]);
     }
@@ -1198,7 +1314,7 @@ mod tests {
         let mut kernel = good_kernel(&rig);
         kernel.box_exec.4 = Err("model_process_remained");
         let ended = drive(&mut kernel, &far, &rig);
-        assert_eq!(ended, Err("job_model_process_remained".into()));
+        assert_eq!(ended, Err("job_failed".into()));
         assert!(scheduler.result().is_empty());
         let done = &scheduler.said("slot-done")[0];
         for part in [r#""outcome":"failed""#, r#""wiped":false"#] {
@@ -1263,7 +1379,7 @@ mod tests {
             ("scheduler_404", false, vec![claim(r#"["b9"]"#)]),
             ("foreign_url", false, vec![elsewhere(JOB_ROUTES)]),
             ("foreign_url", false, vec![elsewhere(BROKER_ROUTES)]),
-            ("job_box_failed", true, vec![good.clone()]),
+            ("job_failed", true, vec![good.clone()]),
         ];
         for (i, (want, signed, claims)) in cases.into_iter().enumerate() {
             let rig = Arc::new(Rig::new(&format!("drive-queue-{i}")));
@@ -1337,5 +1453,20 @@ mod tests {
             all,
             "as the core reads it"
         );
+    }
+
+    #[test]
+    fn finish_window_quantizes_timing_and_seconds_rounds_down() {
+        let started = Instant::now();
+        let cancel = AtomicBool::new(false);
+        wait_finish_window(started, Duration::from_millis(40), 1, 0, &cancel);
+        assert!(started.elapsed() >= Duration::from_millis(35));
+        assert_eq!(seconds(started, 0), started.elapsed().as_secs() as i64);
+        assert_eq!(seconds(Instant::now(), 60), 0);
+        // Cancelled returns immediately without waiting for the quantum boundary.
+        let t0 = Instant::now();
+        let stop = AtomicBool::new(true);
+        wait_finish_window(t0, Duration::from_secs(60), 60, 5_000, &stop);
+        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 }

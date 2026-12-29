@@ -130,46 +130,46 @@ We thank the security researchers who have responsibly disclosed vulnerabilities
 
 ## Size of each trusted file
 
-10,534 SLOC in all, 8,679 of them inside attested images.
+11,225 SLOC in all, 9,359 of them inside attested images.
 
 | File | SLOC | `wc -l` |
 | --- | ---: | ---: |
-| `crates/tl-tee-core/src/attest.rs` | 282 | 717 |
+| `crates/tl-tee-core/src/attest.rs` | 288 | 768 |
 | `crates/tl-tee-core/src/crypto.rs` | 165 | 305 |
 | `crates/tl-tee-core/src/json.rs` | 297 | 437 |
 | `crates/tl-tee-core/src/lib.rs` | 96 | 133 |
-| `crates/tl-tee-core/src/stream.rs` | 133 | 248 |
-| `crates/tl-tee-core/src/trust.rs` | 381 | 729 |
-| `crates/tl-tee-core/src/wire.rs` | 546 | 1,151 |
-| `crates/tl-key-broker/src/http.rs` | 159 | 460 |
-| `crates/tl-key-broker/src/http1.rs` | 221 | 547 |
+| `crates/tl-tee-core/src/stream.rs` | 265 | 486 |
+| `crates/tl-tee-core/src/trust.rs` | 421 | 838 |
+| `crates/tl-tee-core/src/wire.rs` | 583 | 1,240 |
+| `crates/tl-key-broker/src/http.rs` | 229 | 604 |
+| `crates/tl-key-broker/src/http1.rs` | 237 | 605 |
 | `crates/tl-key-broker/src/lib.rs` | 4 | 18 |
-| `crates/tl-key-broker/src/main.rs` | 183 | 439 |
-| `crates/tl-key-broker/src/state.rs` | 546 | 1,697 |
-| `crates/tl-key-broker/src/uds_peer.rs` | 118 | 273 |
+| `crates/tl-key-broker/src/main.rs` | 199 | 477 |
+| `crates/tl-key-broker/src/state.rs` | 552 | 1,754 |
+| `crates/tl-key-broker/src/uds_peer.rs` | 167 | 326 |
 | `crates/tl-enclave-kernel/build.rs` | 66 | 81 |
 | `crates/tl-enclave-kernel/src/artifacts.rs` | 172 | 300 |
 | `crates/tl-enclave-kernel/src/clock.rs` | 10 | 80 |
-| `crates/tl-enclave-kernel/src/drive.rs` | 547 | 1,341 |
-| `crates/tl-enclave-kernel/src/fatal.rs` | 22 | 152 |
+| `crates/tl-enclave-kernel/src/drive.rs` | 623 | 1,472 |
+| `crates/tl-enclave-kernel/src/fatal.rs` | 52 | 230 |
 | `crates/tl-enclave-kernel/src/fd_pass.rs` | 55 | 201 |
-| `crates/tl-enclave-kernel/src/gcp.rs` | 657 | 1,446 |
-| `crates/tl-enclave-kernel/src/http_client.rs` | 567 | 1,489 |
-| `crates/tl-enclave-kernel/src/jail.rs` | 352 | 975 |
-| `crates/tl-enclave-kernel/src/job.rs` | 606 | 1,594 |
+| `crates/tl-enclave-kernel/src/gcp.rs` | 660 | 1,451 |
+| `crates/tl-enclave-kernel/src/http_client.rs` | 582 | 1,519 |
+| `crates/tl-enclave-kernel/src/jail.rs` | 420 | 1,144 |
+| `crates/tl-enclave-kernel/src/job.rs` | 625 | 1,633 |
 | `crates/tl-enclave-kernel/src/json_out.rs` | 85 | 105 |
 | `crates/tl-enclave-kernel/src/lib.rs` | 23 | 39 |
 | `crates/tl-enclave-kernel/src/live.rs` | 206 | 398 |
-| `crates/tl-enclave-kernel/src/main.rs` | 201 | 247 |
+| `crates/tl-enclave-kernel/src/main.rs` | 206 | 265 |
 | `crates/tl-enclave-kernel/src/model_link.rs` | 23 | 81 |
 | `crates/tl-enclave-kernel/src/proxy.rs` | 427 | 828 |
-| `crates/tl-enclave-kernel/src/sandbox.rs` | 525 | 654 |
-| `crates/tl-enclave-kernel/src/spawn.rs` | 442 | 980 |
+| `crates/tl-enclave-kernel/src/sandbox.rs` | 562 | 695 |
+| `crates/tl-enclave-kernel/src/spawn.rs` | 449 | 987 |
 | `crates/tl-enclave-kernel/src/tls.rs` | 253 | 757 |
-| `crates/tl-enclave-kernel/src/uds_connect.rs` | 152 | 297 |
+| `crates/tl-enclave-kernel/src/uds_connect.rs` | 200 | 349 |
 | `stub/box_stub.py` | 157 | 201 |
-| `crates/tl-ffi/src/client_ops.rs` | 296 | 349 |
-| `crates/tl-ffi/src/lib.rs` | 486 | 1,756 |
+| `crates/tl-ffi/src/client_ops.rs` | 302 | 355 |
+| `crates/tl-ffi/src/lib.rs` | 491 | 1,775 |
 | `swift/Sources/ThreadlineTCBClient/LockDirectory.swift` | 37 | 52 |
 | `swift/Sources/ThreadlineTCBClient/MonotonicSeqStoreV3.swift` | 138 | 189 |
 | `swift/Sources/ThreadlineTCBClient/SecretBytes.swift` | 51 | 81 |

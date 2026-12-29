@@ -266,8 +266,9 @@ impl Rig {
         let (made, members): Collected = call(TL_OP_VERIFY_RESULT, &request).unwrap();
         assert!(vm.members.keys().eq(members.keys()));
         let open = |(name, sealed): (&String, &Vec<u8>)| {
-            let plain = open_member(parked, &members[name], name, sealed);
-            (name.clone(), plain.unwrap())
+            let plain = open_member(parked, &members[name], name, sealed).unwrap();
+            let raw = tl_tee_core::stream::unpad_result_member(&plain).unwrap();
+            (name.clone(), raw.to_vec())
         };
         (made, vm.members.iter().map(open).collect())
     }
@@ -715,6 +716,8 @@ impl Vm {
             cloud: &near,
             manifest: &self.manifest,
             scratch: &scratch,
+            finish_quantum_secs: 0,
+            finish_jitter_max_ms: 0,
         };
         let ended = drive::run(&mut self.kernel, &machine);
         assert!(!self.job_dir.exists() && !self.dir.join("vllm.sock").exists());

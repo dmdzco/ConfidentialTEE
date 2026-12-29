@@ -190,7 +190,10 @@ pub fn verify_cs_pki_jwt(
     exp: &AttestationExpectation<'_>,
 ) -> CoreResult<VerifiedAttestation> {
     let (earliest, latest, live_at) = match exp.time_check {
-        TimeCheck::Live { now, max_age } => (now.saturating_sub(max_age), now, Some(now)),
+        TimeCheck::Live { now, max_age } => {
+            ATTEST.check(max_age >= 0, "max_age")?;
+            (now.saturating_sub(max_age), now, Some(now))
+        }
         TimeCheck::Issued { from, to } => {
             let window = -MAX_CLOCK_SKEW_SECS..=MAX_HISTORICAL_WINDOW_SECS;
             let span_ok = to.checked_sub(from).is_some_and(|s| window.contains(&s));
@@ -334,11 +337,16 @@ impl BrokerEvidence {
         client_nonce: &[u8; 32],
         now: i64,
     ) -> CoreResult<(BrokerChallengeV4, VerifiedAttestation)> {
-        let challenge = BrokerChallengeV4::open_self_signed(&self.challenge, |c| &c.sign_pub)?;
+        let mut challenge = BrokerChallengeV4::open_self_signed(&self.challenge, |c| &c.sign_pub)?;
         let policy = &trust.worker_policy.workload;
         let policy_ok = challenge.policy_sha256 == policy.sha256_hex
             && challenge.policy_version == policy.version;
         ATTEST.check(policy_ok, "broker policy")?;
+        // The broker boots without broker_release, so it advertises the protocol maximum; clamp
+        // here so no caller of BrokerEvidence::verify can exceed the signed broker release's TTL.
+        challenge.max_grant_ttl_seconds = challenge
+            .max_grant_ttl_seconds
+            .min(trust.broker_release.max_grant_ttl_seconds);
         let max_age = BROKER_TOKEN_MAX_AGE_SECS;
         let (boot, sign_pub) = (&challenge.broker_boot_id, &challenge.sign_pub);
         let exp = AttestationExpectation {
@@ -712,6 +720,49 @@ mod tests {
         assert_eq!(
             k.check(&worker_claims()).map_err(|e| e.detail).err(),
             Some("x5c chain")
+        );
+    }
+
+    #[test]
+    fn negative_max_age_is_rejected_and_excess_challenge_ttl_is_clamped() {
+        let mut k = Checker::new();
+        k.time = TimeCheck::Live {
+            now: NOW,
+            max_age: -1,
+        };
+        assert_eq!(
+            k.check(&worker_claims()).map_err(|e| e.detail).err(),
+            Some("max_age")
+        );
+
+        let world = crate::testkit::World::new();
+        let trust = world.verify();
+        let (kp, sign_pub) = crate::crypto::ed25519_from_seed(&[9; 32]).unwrap();
+        let boot = "0a".repeat(32);
+        let policy_sha = trust.worker_policy.workload.sha256_hex.clone();
+        let ch = BrokerChallengeV4 {
+            challenge_id: "c1".into(),
+            client_nonce: [1; 32],
+            eph_x25519_pub: [2; 32],
+            broker_boot_id: boot.clone(),
+            sign_pub,
+            policy_sha256: policy_sha.clone(),
+            policy_version: trust.worker_policy.workload.version,
+            max_grant_ttl_seconds: trust.broker_release.max_grant_ttl_seconds + 10_000,
+            issued_at: NOW,
+            expires_at: NOW + 60,
+        };
+        let nonces = broker_boot_eat_nonces(&boot, &sign_pub, &policy_sha).unwrap();
+        let claims = crate::testkit::claims(AttestationRole::Broker, "111", NOW, &nonces);
+        let (leaf, inter) = pki::issue_through_intermediate(true, 2030);
+        let ev = BrokerEvidence {
+            jwt: pki::sign_jwt(&[&leaf, &inter], &claims),
+            challenge: ch.sign_and_encode(&kp).unwrap().to_vec(),
+        };
+        let (verified, _) = ev.verify(&trust, &[1; 32], NOW).unwrap();
+        assert_eq!(
+            verified.max_grant_ttl_seconds,
+            trust.broker_release.max_grant_ttl_seconds
         );
     }
 }

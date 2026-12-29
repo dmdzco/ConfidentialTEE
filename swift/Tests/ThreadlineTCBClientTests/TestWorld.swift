@@ -339,15 +339,18 @@ struct TestJob {
         return try seal(nonce: nonce, evidence: broker.evidence(for: nonce), floor: floor)
     }
 
-    func run(_ grant: TLSealedGrant, output: [Data]) throws -> (documents: TLResultDocuments, ciphertext: [Data]) {
-        let (documents, ciphertexts) = try run(grant, members: [Self.member: output])
+    func run(
+        _ grant: TLSealedGrant, output: [Data], pad: Bool = true
+    ) throws -> (documents: TLResultDocuments, ciphertext: [Data]) {
+        let (documents, ciphertexts) = try run(grant, members: [Self.member: output], pad: pad)
         return (documents, ciphertexts[Self.member]!)
     }
 
     func run(
-        _ grant: TLSealedGrant, members: [String: [Data]]
+        _ grant: TLSealedGrant, members: [String: [Data]], pad: Bool = true
     ) throws -> (documents: TLResultDocuments, ciphertexts: [String: [Data]]) {
-        let done = try TestWorker(world: world, broker: broker).run(grant, inputs: ["bundle-1": inputCiphertext], members: members)
+        let done = try TestWorker(world: world, broker: broker).run(
+            grant, inputs: ["bundle-1": inputCiphertext], members: members, pad: pad)
         guard done.opened == ["bundle-1": input] else { throw FixtureError("the worker read other input") }
         return (done.documents, done.ciphertexts)
     }
@@ -368,7 +371,7 @@ struct TestWorker {
 
     /// Opens the inputs with the granted keys, then seals `members` as the results.
     func run(
-        _ grant: TLSealedGrant, inputs: [String: Data], members: [String: [Data]]
+        _ grant: TLSealedGrant, inputs: [String: Data], members: [String: [Data]], pad: Bool = true
     ) throws -> (opened: [String: Data], documents: TLResultDocuments, ciphertexts: [String: [Data]]) {
         let granted = try broker.open(grant)
         let (terms, tenantID) = (grant.job.terms, grant.job.terms.tenantID)
@@ -386,11 +389,25 @@ struct TestWorker {
             let scope = aad(
                 "tl.member-chunk/v4", workerImage, weights, "job-1", tenantID, "\(terms.seq)",
                 terms.prevManifestHash ?? "none", name)
-            let ciphertext = try ChunkCipher(key: key, name: name, scope: scope).seal(output)
+            let parts: [Data]
+            if pad {
+                let raw = output.reduce(Data(), +)
+                var padded = Data("TLPAD\0\u{04}\0".utf8)
+                var lenBE = UInt64(raw.count).bigEndian
+                withUnsafeBytes(of: &lenBE) { padded.append(contentsOf: $0) }
+                padded.append(raw)
+                var target: Int = 64 * 1024
+                while target < padded.count { target *= 2 }
+                padded.append(Data(repeating: 0, count: target - padded.count))
+                parts = split(padded, every: tlChunkBytes)
+            } else {
+                parts = output
+            }
+            let ciphertext = try ChunkCipher(key: key, name: name, scope: scope).seal(parts)
             let whole = ciphertext.reduce(Data(), +)
             keys[name] = [.raw(key)]
             metas[name] = [
-                .text(hex(sha256(whole))), .text(hex(sha256(key))), .int(Int64(output.count)),
+                .text(hex(sha256(whole))), .text(hex(sha256(key))), .int(Int64(parts.count)),
                 .int(Int64(whole.count)),
             ]
             ciphertexts[name] = ciphertext

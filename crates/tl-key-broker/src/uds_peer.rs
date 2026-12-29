@@ -7,6 +7,7 @@
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "linux"))]
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -31,7 +32,7 @@ pub fn vllm_peer() -> Option<Peer> {
 /// given. The credentials are those of whoever called `listen`, so they also cover a path that is
 /// exchanged after it was looked at. Nothing has been written when this returns.
 pub fn connect(path: &Path, expected: Option<Peer>) -> Result<UnixStream, &'static str> {
-    checked(path, expected, || UnixStream::connect(path))
+    checked(path, expected, |target| UnixStream::connect(target))
 }
 
 /// The same, given up at `deadline`.
@@ -40,23 +41,75 @@ pub fn connect_by(
     expected: Option<Peer>,
     deadline: Instant,
 ) -> Result<UnixStream, &'static str> {
-    checked(path, expected, || open_by(path, deadline))
+    checked(path, expected, |target| open_by(target, deadline))
 }
 
 fn checked(
     path: &Path,
     expected: Option<Peer>,
-    open: impl FnOnce() -> io::Result<UnixStream>,
+    open: impl FnOnce(&Path) -> io::Result<UnixStream>,
 ) -> Result<UnixStream, &'static str> {
-    let kind = std::fs::symlink_metadata(path).map_err(|_| "uds_connect")?;
-    let is_socket = kind.file_type().is_socket();
-    is_socket.then_some(()).ok_or("uds_not_a_socket")?;
-    let stream = open().map_err(|_| "uds_connect")?;
+    #[cfg(target_os = "linux")]
+    let (_pinned, target_buf) = pin_socket_path(path)?;
+    #[cfg(target_os = "linux")]
+    let target = target_buf.as_path();
+    #[cfg(not(target_os = "linux"))]
+    let target = {
+        let kind = std::fs::symlink_metadata(path).map_err(|_| "uds_connect")?;
+        let is_socket = kind.file_type().is_socket();
+        is_socket.then_some(()).ok_or("uds_not_a_socket")?;
+        path
+    };
+    let stream = open(target).map_err(|_| "uds_connect")?;
     if let Some(expected) = expected {
         let found = peer_of(&stream).map_err(|_| "uds_peer_unknown")?;
         (found == expected).then_some(()).ok_or("uds_wrong_peer")?;
     }
     Ok(stream)
+}
+
+#[cfg(target_os = "linux")]
+fn pin_socket_path(path: &Path) -> Result<(OwnedFd, std::path::PathBuf), &'static str> {
+    use std::ffi::CString;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or("uds_connect")?;
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| "uds_connect")?;
+    let name_c = CString::new(name.as_bytes()).map_err(|_| "uds_connect")?;
+    // SAFETY: both C strings are null-terminated and outlive the calls; returned fds are owned once.
+    let dir_fd = unsafe {
+        let fd = libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err("uds_connect");
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    // SAFETY: `dir_fd` is open and `name_c` is null-terminated; returned fd is owned once.
+    let sock_fd = unsafe {
+        let fd = libc::openat(
+            dir_fd.as_raw_fd(),
+            name_c.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err("uds_connect");
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    // SAFETY: `sock_fd` is open and `st` is zeroed before `fstat`.
+    let is_socket = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(sock_fd.as_raw_fd(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+    };
+    is_socket.then_some(()).ok_or("uds_not_a_socket")?;
+    let proc_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", sock_fd.as_raw_fd()));
+    Ok((sock_fd, proc_path))
 }
 
 /// Connects to whoever listens on `path`, and gives up at `deadline`. On Linux a listener whose queue

@@ -263,6 +263,12 @@ pub fn verify_result(
     let policy = &trust.worker_policy.workload.sha256_hex;
     let same_policy = ct_eq(policy, &job.approved_worker_policy_sha256);
     TRUST.check(same_policy, "not the policy of the grant")?;
+    let broker_allowed = trust
+        .broker_release
+        .workload
+        .allowed_image_digests
+        .contains(&job.broker_image_digest);
+    TRUST.check(broker_allowed, "broker image not in release")?;
     let receipt = ReleaseReceiptV4::decode_and_verify(&docs.receipt, &job.broker_sign_pub)?;
     // Whose receipt it is comes first: the relay could swap in another job's revoked one, and the
     // client would report a revocation that never touched this job.

@@ -486,6 +486,11 @@ impl<'a> SchedulerClient<'a> {
         format!("{}/v1/teegen/jobs/{job_id}/worker", self.url)
     }
 
+    /// The verified scheduler hostname (`<service>.run.app`).
+    pub fn host(&self) -> &str {
+        self.host.host()
+    }
+
     /// Where the scheduler passes on what is meant for the broker.
     pub fn broker_url(&self, batch_id: &str) -> String {
         format!("{}/v1/teegen/batches/{batch_id}/worker/v4", self.url)

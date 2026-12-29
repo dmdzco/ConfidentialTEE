@@ -374,7 +374,12 @@ impl Fields for VerifyRequest {
 }
 
 fn verify_result(req: VerifyRequest) -> CoreResult<Answer> {
-    let trust = req.trust.1.verify(&req.trust.0, req.job.park_time_unix)?;
+    let trust = req.trust.1.verify_with_floors(
+        &req.trust.0,
+        req.trust.1.min_policy_version,
+        req.trust.1.min_broker_release_version,
+        req.job.park_time_unix,
+    )?;
     let (docs, secret) = (&req.docs, &req.client_export_sk);
     let done = client_ops::verify_result(&trust, &req.job, &req.revocations, docs, secret)?;
     let manifest = done.manifest;
@@ -1752,5 +1757,19 @@ mod tests {
             assert_eq!(chunk(h, mode, ct, &mut pt), (TL_ERR_CRYPTO, 0));
             assert_eq!(finish(h), (TL_ERR_CRYPTO, vec![]));
         }
+    }
+
+    #[test]
+    fn verify_result_refuses_broker_image_not_in_broker_release() {
+        let _serial = exclusive_state();
+        let (_, nonce) = begin(NOW).unwrap();
+        let job = Job::new(nonce);
+        let mut altered = job.collect(&"11".repeat(32), &MEMBER_KEYS);
+        // Replace job.broker_image_digest with a valid digest absent from broker_release.
+        altered.1 .0 .0 .0 .1 .0 = format!("sha256:{}", "ef".repeat(32));
+        assert_eq!(
+            call::<Collected>(TL_OP_VERIFY_RESULT, &altered).err(),
+            Some(TL_ERR_TRUST)
+        );
     }
 }

@@ -8,6 +8,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(not(target_os = "linux"))]
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -50,14 +51,65 @@ pub fn connect(
     path: &Path,
     expected: Option<Peer>,
 ) -> Result<(), &'static str> {
-    let kind = std::fs::symlink_metadata(path).map_err(|_| "uds_connect")?;
-    ensure(kind.file_type().is_socket(), "uds_not_a_socket")?;
-    connect_to(stream, path).map_err(|_| "uds_connect")?;
+    #[cfg(target_os = "linux")]
+    let (_pinned, target_buf) = pin_socket_path(path)?;
+    #[cfg(target_os = "linux")]
+    let target = target_buf.as_path();
+    #[cfg(not(target_os = "linux"))]
+    let target = {
+        let kind = std::fs::symlink_metadata(path).map_err(|_| "uds_connect")?;
+        ensure(kind.file_type().is_socket(), "uds_not_a_socket")?;
+        path
+    };
+    connect_to(stream, target).map_err(|_| "uds_connect")?;
     let Some(expected) = expected else {
         return Ok(());
     };
     let found = peer_of(stream).map_err(|_| "uds_peer_unknown")?;
     ensure(found == expected, "uds_wrong_peer")
+}
+
+#[cfg(target_os = "linux")]
+fn pin_socket_path(
+    path: &Path,
+) -> Result<(std::os::fd::OwnedFd, std::path::PathBuf), &'static str> {
+    use std::ffi::CString;
+    use std::os::fd::OwnedFd;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or("uds_connect")?;
+    let parent_c = CString::new(parent.as_os_str().as_bytes()).map_err(|_| "uds_connect")?;
+    let name_c = CString::new(name.as_bytes()).map_err(|_| "uds_connect")?;
+    // SAFETY: both C strings are null-terminated and outlive the calls; returned fds are owned once.
+    let dir_fd = unsafe {
+        let fd = libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        ensure(fd >= 0, "uds_connect")?;
+        OwnedFd::from_raw_fd(fd)
+    };
+    // SAFETY: `dir_fd` is open and `name_c` is null-terminated; returned fd is owned once.
+    let sock_fd = unsafe {
+        let fd = libc::openat(
+            dir_fd.as_raw_fd(),
+            name_c.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        ensure(fd >= 0, "uds_connect")?;
+        OwnedFd::from_raw_fd(fd)
+    };
+    // SAFETY: `sock_fd` is open and `st` is zeroed before `fstat`.
+    let is_socket = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(sock_fd.as_raw_fd(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+    };
+    ensure(is_socket, "uds_not_a_socket")?;
+    let proc_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", sock_fd.as_raw_fd()));
+    Ok((sock_fd, proc_path))
 }
 
 fn connect_to(stream: &UnixStream, path: &Path) -> io::Result<()> {

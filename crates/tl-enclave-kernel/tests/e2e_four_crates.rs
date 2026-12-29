@@ -118,7 +118,18 @@ fn check_result(
     let state = format!(r#"{{"answer": "{ANSWER}"}}"#);
     assert_eq!(opened["graph-state.json"], state.as_bytes());
     assert_eq!(opened["box_telemetry.json"], b"{}");
-    assert!(opened.contains_key("kernel_telemetry.json") && opened.len() == 4);
+    assert_eq!(opened["answers.bin"], b"");
+    assert!(opened.contains_key("kernel_telemetry.json") && opened.len() == 5);
+    // Every uploaded member ciphertext must be padded to a power-of-two bucket >= 64 KiB (+ AEAD tags).
+    for (name, ct) in &vm.members {
+        let chunks = (ct.len() / (MEMBER_CHUNK_BYTES + 16))
+            + usize::from(!ct.len().is_multiple_of(MEMBER_CHUNK_BYTES + 16));
+        let pt_len = ct.len() - chunks * 16;
+        assert!(
+            pt_len >= 64 * 1024 && pt_len.is_power_of_two(),
+            "{name}: {pt_len}"
+        );
+    }
     chain.advance(seq, &made[0]);
 }
 
@@ -135,7 +146,10 @@ fn a_vm_of_the_scheduler_takes_a_job_from_its_queue_and_back() {
     for (name, parts) in held(&scheduler.parts).iter() {
         let sizes: Vec<_> = parts.values().map(Vec::len).collect();
         match name.as_str() {
-            "graph.db" => assert!(sizes.len() == 2 && sizes[0] == PART_BYTES, "{sizes:?}"),
+            "graph.db" => assert!(
+                sizes.len() == 3 && sizes[0] == PART_BYTES && sizes[1] == PART_BYTES,
+                "{sizes:?}"
+            ),
             _ => assert_eq!(sizes.len(), 1, "{name}"),
         }
     }

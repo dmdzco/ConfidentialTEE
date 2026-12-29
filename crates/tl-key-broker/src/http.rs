@@ -4,7 +4,7 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tl_tee_core::crypto::ct_eq;
@@ -12,8 +12,8 @@ use tl_tee_core::hex_decode_fixed;
 use tl_tee_core::wire::decode_message;
 
 use crate::http1::{
-    answer, check, error_body, now_unix_checked, read_error, read_head, refuse, serve_pool,
-    DeadlineStream, ParsedHead, Refusal,
+    answer, check, error_body, now_unix_checked, read_error, read_head, refuse,
+    serve_pool_with_full, DeadlineStream, ParsedHead, Refusal,
 };
 use crate::state::{BrokerState, Reply};
 
@@ -26,6 +26,9 @@ const LINGER: Duration = Duration::from_millis(200);
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const WORKER_THREADS: usize = 16;
+const OVERFLOW_THREADS: usize = 2;
+const OVERFLOW_QUEUE: usize = 64;
+const OVERFLOW_LINGER: Duration = Duration::from_millis(50);
 
 /// Reads a whole request: its head by `head_by`, its body by `body_by`. Not one byte of the body is
 /// read, nor any memory set aside for it, before `admit` has accepted the head.
@@ -174,16 +177,87 @@ impl Server {
                 deadline: Instant::now() + LINGER,
                 set_timeout,
             };
-            let _ = io::copy(&mut rest.take(MAX_BODY_BYTES as u64), &mut io::sink());
+            let _ = io::copy(
+                &mut rest.take((MAX_HEADER_BYTES + MAX_BODY_BYTES) as u64),
+                &mut io::sink(),
+            );
         }
     }
 
-    /// Serves until the process ends.
+    /// Serves until the process ends. Overflow connections go to a bounded drainer pool that sends
+    /// `503 {"error":"server_busy"}` with a short drain so peers read it cleanly without TCP `RST`,
+    /// falling back to a non-blocking send/drain if even the overflow queue is saturated.
     pub fn serve(&self, listener: &TcpListener) {
         let accept = || Some(listener.accept().map(|(stream, _)| stream));
         let idle = Duration::from_millis(50);
         let handle = |stream| self.serve_one(stream);
-        serve_pool(WORKER_THREADS, WORKER_THREADS * 4, idle, accept, handle);
+        let busy = answer(503, &error_body("error", "server_busy"));
+        let (busy_tx, busy_rx) = mpsc::sync_channel::<TcpStream>(OVERFLOW_QUEUE);
+        let busy_rx = Mutex::new(busy_rx);
+        std::thread::scope(|scope| {
+            for _ in 0..OVERFLOW_THREADS {
+                scope.spawn(|| loop {
+                    let next = busy_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    let Ok(stream) = next else { return };
+                    drain_busy(stream, &busy);
+                });
+            }
+            let on_full = |stream: TcpStream| {
+                if let Err(mpsc::TrySendError::Full(s) | mpsc::TrySendError::Disconnected(s)) =
+                    busy_tx.try_send(stream)
+                {
+                    send_busy_nonblocking(s, &busy);
+                }
+            };
+            serve_pool_with_full(
+                WORKER_THREADS,
+                WORKER_THREADS * 4,
+                idle,
+                accept,
+                on_full,
+                handle,
+            );
+            drop(busy_tx);
+        });
+    }
+}
+
+fn drain_busy(mut stream: TcpStream, busy: &[u8]) {
+    let deadline = Instant::now() + OVERFLOW_LINGER;
+    let mut out = DeadlineStream {
+        inner: &mut stream,
+        deadline,
+        set_timeout: |s: &mut TcpStream, left| s.set_write_timeout(Some(left)),
+    };
+    if out.write_all(busy).is_ok() {
+        let _ = stream.shutdown(Shutdown::Write);
+        let rest = DeadlineStream {
+            inner: &mut stream,
+            deadline,
+            set_timeout: |s: &mut TcpStream, left| s.set_read_timeout(Some(left)),
+        };
+        let _ = io::copy(
+            &mut rest.take((MAX_HEADER_BYTES + MAX_BODY_BYTES) as u64),
+            &mut io::sink(),
+        );
+    }
+}
+
+fn send_busy_nonblocking(mut stream: TcpStream, busy: &[u8]) {
+    if stream.set_nonblocking(true).is_err() || stream.write_all(busy).is_err() {
+        return;
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_HEADER_BYTES + MAX_BODY_BYTES {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
     }
 }
 
@@ -456,5 +530,75 @@ mod tests {
             stream.read_to_string(&mut answer).unwrap();
             assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
         }
+    }
+
+    #[test]
+    fn overflow_busy_response_is_503_server_busy_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let busy = answer(503, &error_body("error", "server_busy"));
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            send_busy_nonblocking(stream, &busy);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut got = String::new();
+        client.read_to_string(&mut got).unwrap();
+        server.join().unwrap();
+        assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
+        assert!(
+            got.ends_with("\r\n\r\n{\"error\":\"server_busy\"}"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn drain_busy_delivers_503_for_full_256k_post_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let busy = answer(503, &error_body("error", "server_busy"));
+        let server = std::thread::spawn(move || {
+            for _ in 0..20 {
+                let (stream, _) = listener.accept().unwrap();
+                drain_busy(stream, &busy);
+            }
+        });
+        let head = format!("POST /park HTTP/1.1\r\nContent-Length: {MAX_BODY_BYTES}\r\n\r\n");
+        let whole = [head.as_bytes(), &vec![4u8; MAX_BODY_BYTES]].concat();
+        for i in 0..20 {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let _ = client.write_all(&whole);
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            assert!(got.starts_with("HTTP/1.1 503 "), "iter {i}: {got}");
+            assert!(
+                got.ends_with("\r\n\r\n{\"error\":\"server_busy\"}"),
+                "iter {i}: {got}"
+            );
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn drain_busy_finishes_within_overflow_linger_for_stalled_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let busy = vec![b'x'; 256];
+        let started = Instant::now();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drain_busy(stream, &busy);
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        std::thread::sleep(OVERFLOW_LINGER * 2);
+        drop(client);
+        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

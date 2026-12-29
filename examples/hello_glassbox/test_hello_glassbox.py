@@ -38,7 +38,10 @@ class HelloGlassBox(unittest.TestCase):
         answer = json.loads(self.outcome.results["graph.db"])
         self.assertEqual(answer, {"echo": {"hello": "one two three"}, "words": {"hello": 3},
                                   "model_said": "Hello from the model! You asked: Say hello. I counted 3 words."})
-        self.assertEqual(set(self.outcome.results), {"graph.db", "kernel_telemetry.json"})
+        self.assertEqual(
+            set(self.outcome.results),
+            {"graph.db", "graph-state.json", "answers.bin", "box_telemetry.json", "kernel_telemetry.json"},
+        )
 
     def test_every_attack_is_refused(self) -> None:
         self.assertEqual(set(self.outcome.refused), ATTACKS)
@@ -46,7 +49,7 @@ class HelloGlassBox(unittest.TestCase):
     def test_a_workload_that_fails_gives_no_result(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "entry.py").write_text("def run_boxed_job(**_):\n    raise SystemExit(3)\n")
-            with self.assertRaisesRegex(RuntimeError, "program_failed"):
+            with self.assertRaisesRegex(RuntimeError, "job_failed"):
                 run_hello.run(self.program, "text", Path(folder))
 
     def test_the_stub_refuses_another_archive(self) -> None:

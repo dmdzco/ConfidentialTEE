@@ -117,7 +117,20 @@ pub fn serve_pool<S: Send>(
     threads: usize,
     queue: usize,
     idle: Duration,
+    accept: impl FnMut() -> Option<io::Result<S>>,
+    handle: impl Fn(S) + Sync,
+) {
+    serve_pool_with_full(threads, queue, idle, accept, drop, handle);
+}
+
+/// Like [`serve_pool`], invoking `on_full` for any accepted connection that cannot fit in the
+/// bounded queue instead of silently dropping it.
+pub fn serve_pool_with_full<S: Send>(
+    threads: usize,
+    queue: usize,
+    idle: Duration,
     mut accept: impl FnMut() -> Option<io::Result<S>>,
+    on_full: impl Fn(S),
     handle: impl Fn(S) + Sync,
 ) {
     let (tx, rx) = mpsc::sync_channel(queue);
@@ -132,7 +145,13 @@ pub fn serve_pool<S: Send>(
         }
         while let Some(next) = accept() {
             match next {
-                Ok(stream) => drop(tx.try_send(stream)),
+                Ok(stream) => {
+                    if let Err(mpsc::TrySendError::Full(s) | mpsc::TrySendError::Disconnected(s)) =
+                        tx.try_send(stream)
+                    {
+                        on_full(s);
+                    }
+                }
                 Err(_) => std::thread::sleep(idle),
             }
         }
@@ -228,7 +247,7 @@ pub fn uds_roundtrip(
     );
     let mut stream = match bearer {
         Some(_) => uds_peer::connect_by(uds, uds_peer::vllm_peer(), deadline)?,
-        None => uds_peer::open_by(uds, deadline).map_err(|_| "uds_connect")?,
+        None => uds_peer::connect_by(uds, None, deadline)?,
     };
     let mut stream = DeadlineStream {
         inner: &mut stream,
@@ -543,5 +562,44 @@ mod tests {
         let want = r#"{"audience":"aud","nonces":["n1"],"token_type":"PKI"}"#;
         assert_eq!((target.as_str(), body.as_str()), ("/v1/token", want));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn serve_pool_with_full_invokes_on_full_without_blocking() {
+        use std::sync::{Arc, Barrier};
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut items = vec![1usize, 2, 3].into_iter();
+        let rejected = Mutex::new(Vec::new());
+        let handled = Mutex::new(Vec::new());
+        let (entered_w, release_w) = (entered.clone(), release.clone());
+        let mut first = true;
+        serve_pool_with_full(
+            1,
+            1,
+            Duration::from_millis(5),
+            || {
+                let next = items.next()?;
+                if first {
+                    first = false;
+                } else if next == 2 {
+                    entered.wait(); // ensure item 1 is held by the single worker thread
+                }
+                Some(Ok(next))
+            },
+            |full| {
+                rejected.lock().unwrap().push(full);
+                release.wait(); // unblock worker once overflow fired immediately
+            },
+            |item| {
+                if item == 1 {
+                    entered_w.wait();
+                    release_w.wait();
+                }
+                handled.lock().unwrap().push(item);
+            },
+        );
+        assert_eq!(*rejected.lock().unwrap(), vec![3]);
+        assert_eq!(*handled.lock().unwrap(), vec![1, 2]);
     }
 }

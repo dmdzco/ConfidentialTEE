@@ -390,6 +390,7 @@ impl BrokerState {
             spent.code,
         )?;
         let new = opened.and_then(|(grant, grant_digest)| {
+            check(grant.not_after > g.now, 400, "grant_not_after_invalid")?;
             let job = &grant.binding.job_id;
             let used = g.retired.contains_key(job) || g.grants.contains_key(job);
             check(!used, 409, "job_already_exists").map(|()| (grant, grant_digest))
@@ -497,8 +498,12 @@ impl BrokerState {
             check(cached.challenge_id == req.challenge_id, 409, spent.code)?;
             return Ok(cached.reply.clone());
         }
-        // An expired challenge is good for the answer it already got, and for no new one.
-        check(live, 409, spent.code)?;
+        // An expired or consumed challenge is good for the answer it already got, and for no new one.
+        check(
+            live && g.challenges.contains_key(&req.challenge_id),
+            409,
+            spent.code,
+        )?;
         let burned = g.burned_instances.contains(instance);
         check(!burned, 409, "instance_id_already_burned")?;
         let room = g.burned_instances.len() < self.cfg.max_burned_instances;
@@ -546,6 +551,7 @@ impl BrokerState {
         // For as long as this broker runs: it serves until its policy expires, and a VM can be kept
         // alive as long as that.
         g.burned_instances.insert(att.instance_id);
+        g.challenges.remove(&req.challenge_id);
         if exhausted {
             g.retire(&req.job_id);
         }
@@ -1107,8 +1113,10 @@ pub(crate) mod tests {
         Vm::new(&world, &b, "111").release("job-1", NOW).unwrap();
         let over = park(&b, "job-2", NOW, |_| ());
         assert_eq!(code(over), (429, "tenant_grant_cap_exceeded"));
-        // The two refused parks kept their challenges, and the release's own is the third.
-        let full = b.issue_challenge([0xab; 32], NOW);
+        // The two refused parks kept their challenges; the release consumed its own.
+        let third = b.issue_challenge([0xab; 32], NOW);
+        assert!(third.is_ok());
+        let full = b.issue_challenge([0xcd; 32], NOW);
         assert_eq!(code(full), (503, "challenge_table_full"));
         challenge(&b, NOW + 300);
 
@@ -1693,5 +1701,54 @@ pub(crate) mod tests {
         assert_eq!(held(&b).challenges.len(), 1);
         b.sweep(NOW + 301);
         assert!(held(&b).challenges.is_empty());
+    }
+
+    #[test]
+    fn release_consumes_its_challenge_while_same_vm_retry_hits_cache() {
+        let (world, b) = setup(BrokerConfig::default());
+        park(&b, "job-1", NOW, |g| g.max_instances = 2).unwrap();
+        let vm1 = Vm::new(&world, &b, "111");
+        let first_req = vm1.request("job-1", NOW, |_| ());
+        let ch_id = first_req.challenge_id.clone();
+        let first = b.release(&first_req, NOW).unwrap();
+        assert!(!held(&b).challenges.contains_key(&ch_id));
+
+        // Same VM retrying with the same consumed challenge gets its cached reply.
+        assert_eq!(b.release(&first_req, NOW).unwrap(), first);
+
+        // A second VM cannot reuse that challenge even though max_instances == 2.
+        let vm2 = Vm::new(&world, &b, "222");
+        let mut second_req = vm2.request("job-1", NOW, |_| ());
+        second_req.challenge_id = ch_id.clone();
+        assert_eq!(
+            b.release(&second_req, NOW),
+            Err(refuse(409, "challenge_unknown_or_used"))
+        );
+        // Nor can /park reuse it.
+        let (other_ch, _) = challenge(&b, NOW);
+        let mut g = grant(&other_ch, "job-2", [9; 32]);
+        g.challenge_id = ch_id.clone();
+        let mut reused_park = seal(&other_ch, &g);
+        reused_park.challenge_id = ch_id;
+        assert_eq!(
+            b.park(reused_park, NOW),
+            Err(refuse(409, "challenge_unknown_or_used"))
+        );
+    }
+
+    #[test]
+    fn park_rejects_grant_that_expired_before_lock_two() {
+        let (world, b) = setup(BrokerConfig::default());
+        let (ch, _) = challenge(&b, NOW);
+        let mut g = grant(&ch, "job-exp", [9; 32]);
+        g.not_after = NOW + 60;
+        let req = seal(&ch, &g);
+        let _ = world;
+        // Advance trusted clock past not_after before park takes Lock 2.
+        held(&b).clock = Some(Clock::starting(NOW + 120));
+        assert_eq!(
+            b.park(req, NOW + 120),
+            Err(refuse(400, "grant_not_after_invalid"))
+        );
     }
 }

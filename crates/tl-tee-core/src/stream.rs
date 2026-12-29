@@ -3,19 +3,121 @@
 //!
 //! A sealer always makes its own key and owns the chunk index, so a nonce cannot repeat.
 
+use std::io::{self, Read};
+
 use ring::digest::{Context as Sha256Ctx, SHA256};
 use zeroize::Zeroizing;
 
-use crate::crypto::{aead_open, aead_seal, ct_eq, random_bytes, sha256_hex, sha256_parts};
-use crate::wire::{encode_aad, validate_hex64, validate_id, JobBinding, MemberCipherMeta};
+use crate::crypto::{
+    aead_open, aead_seal, ct_eq, random_bytes, sha256_hex, sha256_parts, AEAD_TAG_LEN,
+};
+use crate::wire::{
+    encode_aad, validate_hex64, validate_id, validate_member_name, validate_sha256_digest,
+    validate_weights_hash, JobBinding, MemberCipherMeta,
+};
 use crate::{hex_encode, CoreResult, Domain};
 
 /// Plaintext size of every chunk but the last. Both sides of a stored file split it by this rule;
 /// the AEAD itself takes any size.
 pub const MEMBER_CHUNK_BYTES: usize = 1024 * 1024;
 
+/// Magic header for bucket-padded result members (`TLPAD\0\x04\0` + big-endian u64 raw length).
+pub const RESULT_PAD_MAGIC: [u8; 8] = *b"TLPAD\x00\x04\x00";
+pub const RESULT_PAD_HEADER_BYTES: u64 = 16;
+pub const RESULT_PAD_MIN_BUCKET: u64 = 64 * 1024;
+
 const CHUNK_NONCE_DOMAIN: &[u8] = b"tl-chunk-nonce-v4\x00";
 const STREAM: Domain = Domain("stream");
+
+/// Returns the padded plaintext size for a result member: the next power of two >= 64 KiB that
+/// holds the 16-byte header plus `raw_len`.
+pub fn padded_result_len(raw_len: u64) -> CoreResult<u64> {
+    let need = raw_len
+        .checked_add(RESULT_PAD_HEADER_BYTES)
+        .ok_or(STREAM.err("overflow"))?;
+    let target = need.max(RESULT_PAD_MIN_BUCKET);
+    target
+        .checked_next_power_of_two()
+        .ok_or(STREAM.err("overflow"))
+}
+
+/// Wraps a raw result member reader so it emits:
+/// `RESULT_PAD_MAGIC || raw_len.to_be_bytes() || <exact raw_len bytes> || <zeros to bucket>`.
+pub struct PaddedResultReader<R> {
+    inner: R,
+    header: [u8; RESULT_PAD_HEADER_BYTES as usize],
+    header_pos: usize,
+    raw_len: u64,
+    body_read: u64,
+    pad_left: u64,
+}
+
+impl<R: Read> PaddedResultReader<R> {
+    pub fn new(inner: R, raw_len: u64) -> CoreResult<Self> {
+        let total = padded_result_len(raw_len)?;
+        let mut header = [0u8; RESULT_PAD_HEADER_BYTES as usize];
+        header[..8].copy_from_slice(&RESULT_PAD_MAGIC);
+        header[8..16].copy_from_slice(&raw_len.to_be_bytes());
+        Ok(Self {
+            inner,
+            header,
+            header_pos: 0,
+            raw_len,
+            body_read: 0,
+            pad_left: total - RESULT_PAD_HEADER_BYTES - raw_len,
+        })
+    }
+}
+
+impl<R: Read> Read for PaddedResultReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.header_pos < self.header.len() {
+            let take = (self.header.len() - self.header_pos).min(buf.len());
+            buf[..take].copy_from_slice(&self.header[self.header_pos..self.header_pos + take]);
+            self.header_pos += take;
+            return Ok(take);
+        }
+        if self.body_read < self.raw_len {
+            let remain = self.raw_len - self.body_read;
+            let take = remain.min(buf.len() as u64) as usize;
+            let n = self.inner.read(&mut buf[..take])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "result member shorter than expected",
+                ));
+            }
+            self.body_read += n as u64;
+            return Ok(n);
+        }
+        if self.pad_left > 0 {
+            let take = self.pad_left.min(buf.len() as u64) as usize;
+            buf[..take].fill(0);
+            self.pad_left -= take as u64;
+            return Ok(take);
+        }
+        Ok(0)
+    }
+}
+
+/// Verifies the bucket-padded framing and returns the exact raw payload slice.
+pub fn unpad_result_member(padded: &[u8]) -> CoreResult<&[u8]> {
+    let total = padded.len() as u64;
+    STREAM.check(total >= RESULT_PAD_MIN_BUCKET, "bad pad size")?;
+    STREAM.check(padded[..8] == RESULT_PAD_MAGIC, "bad pad magic")?;
+    let mut len_bytes = [0u8; 8];
+    len_bytes.copy_from_slice(&padded[8..16]);
+    let raw_len = u64::from_be_bytes(len_bytes);
+    let expected = padded_result_len(raw_len)?;
+    STREAM.check(total == expected, "bad pad bucket")?;
+    let start = RESULT_PAD_HEADER_BYTES as usize;
+    let end = start + usize::try_from(raw_len).map_err(|_| STREAM.err("overflow"))?;
+    STREAM.check(padded[end..].iter().all(|&b| b == 0), "nonzero pad")?;
+    Ok(&padded[start..end])
+}
 
 /// Identifies one encrypted file; every chunk's AAD starts with all of it.
 pub struct ChunkScope {
@@ -31,7 +133,14 @@ impl ChunkScope {
         b: &JobBinding,
         member: &str,
     ) -> CoreResult<Self> {
-        validate_id(member)?;
+        validate_sha256_digest(image_digest)?;
+        validate_weights_hash(weights_hash)?;
+        validate_id(&b.job_id)?;
+        validate_hex64(&b.tenant_id)?;
+        if let Some(prev) = &b.prev_manifest_hash {
+            validate_hex64(prev)?;
+        }
+        validate_member_name(member)?;
         let seq = b.seq.to_string();
         let prev = b.prev_manifest_hash.as_deref().unwrap_or("none");
         let (job, tenant) = (&b.job_id, &b.tenant_id);
@@ -45,7 +154,7 @@ impl ChunkScope {
     pub fn input(job_id: &str, tenant_id: &str, bundle_id: &str) -> CoreResult<Self> {
         validate_id(job_id)?;
         validate_hex64(tenant_id)?;
-        validate_id(bundle_id)?;
+        validate_member_name(bundle_id)?;
         let aad = encode_aad("tl.input-chunk/v4", &[job_id, tenant_id, bundle_id])?;
         let name = bundle_id.into();
         Ok(Self { name, aad })
@@ -83,11 +192,21 @@ impl ChunkStream {
         (nonce, aad)
     }
 
+    /// Checks capacity before mutating state or sealing.
+    fn can_absorb(&self, ct_len: usize) -> CoreResult<(u64, u64)> {
+        let bytes = self
+            .bytes
+            .checked_add(ct_len as u64)
+            .ok_or(STREAM.err("overflow"))?;
+        let next = self.next.checked_add(1).ok_or(STREAM.err("overflow"))?;
+        Ok((bytes, next))
+    }
+
     /// Commits to one processed ciphertext chunk and moves to the next index.
     fn absorb(&mut self, ct: &[u8]) -> CoreResult<()> {
-        let bytes = self.bytes.checked_add(ct.len() as u64);
-        self.bytes = bytes.ok_or(STREAM.err("overflow"))?;
-        self.next = self.next.checked_add(1).ok_or(STREAM.err("overflow"))?;
+        let (bytes, next) = self.can_absorb(ct.len())?;
+        self.bytes = bytes;
+        self.next = next;
         self.hasher.update(ct);
         Ok(())
     }
@@ -117,6 +236,11 @@ impl MemberSealer {
 
     pub fn seal_chunk(&mut self, pt: &[u8], is_final: bool) -> CoreResult<Vec<u8>> {
         STREAM.check(!self.done, "finalized")?;
+        let ct_len = pt
+            .len()
+            .checked_add(AEAD_TAG_LEN)
+            .ok_or(STREAM.err("overflow"))?;
+        self.stream.can_absorb(ct_len)?;
         let (nonce, aad) = self.stream.nonce_and_aad(is_final);
         let ct = aead_seal(&self.stream.key, &nonce, &aad, pt)?;
         self.stream.absorb(&ct)?;
@@ -134,6 +258,7 @@ impl MemberSealer {
 pub struct MemberOpener {
     stream: ChunkStream,
     expected: MemberCipherMeta,
+    failed: bool,
 }
 
 impl MemberOpener {
@@ -143,21 +268,43 @@ impl MemberOpener {
         expected: MemberCipherMeta,
     ) -> CoreResult<Self> {
         check_key_commitment(&key, &expected)?;
+        let min_bytes = expected
+            .chunk_count
+            .checked_mul(AEAD_TAG_LEN as u64)
+            .filter(|_| expected.chunk_count > 0)
+            .ok_or(STREAM.err("bad meta"))?;
+        STREAM.check(expected.total_ciphertext_bytes >= min_bytes, "bad meta")?;
         let stream = ChunkStream::new(scope, key);
-        Ok(Self { stream, expected })
+        Ok(Self {
+            stream,
+            expected,
+            failed: false,
+        })
     }
 
     pub fn open_chunk(&mut self, ct: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+        if self.failed {
+            return Err(STREAM.err("poisoned"));
+        }
         let remaining = self.expected.chunk_count.saturating_sub(self.stream.next);
         STREAM.check(remaining > 0, "extra chunk")?;
+        let next_bytes = self.stream.bytes.checked_add(ct.len() as u64);
+        STREAM.check(
+            next_bytes.is_some_and(|n| n <= self.expected.total_ciphertext_bytes),
+            "extra bytes",
+        )?;
         let (nonce, aad) = self.stream.nonce_and_aad(remaining == 1);
         let pt = aead_open(&self.stream.key, &nonce, &aad, ct)?;
-        self.stream.absorb(ct)?;
+        if let Err(err) = self.stream.absorb(ct) {
+            self.failed = true;
+            return Err(err);
+        }
         Ok(pt)
     }
 
     /// Plaintext stays provisional until this confirms the count, length and ciphertext hash.
     pub fn finish(self) -> CoreResult<()> {
+        STREAM.check(!self.failed, "poisoned")?;
         let (_, actual) = self.stream.into_key_and_meta();
         STREAM.check(actual == self.expected, "manifest ciphertext mismatch")
     }
@@ -244,5 +391,96 @@ mod tests {
         let (_, aad) = stream.nonce_and_aad(true);
         let want = "063ac089997c60b8d5dc20d8d8e6a228d23ace4053a11835bf1af13c1b611b78";
         assert_eq!(sha256_hex(&aad), want);
+    }
+
+    #[test]
+    fn opener_refuses_zero_chunk_meta_and_extra_or_bad_bytes() {
+        let key = Zeroizing::new([3u8; 32]);
+        let zero_meta = MemberCipherMeta {
+            ciphertext_sha256: sha256_hex(b""),
+            key_sha256: sha256_hex(&*key),
+            chunk_count: 0,
+            total_ciphertext_bytes: 0,
+        };
+        assert_eq!(
+            MemberOpener::new(scope("b1"), key.clone(), zero_meta).err(),
+            Some(STREAM.err("bad meta"))
+        );
+        let (ct, real_key, real_meta) = sealed(&[b"hello"]);
+        let mut o = MemberOpener::new(scope("b1"), real_key, real_meta).unwrap();
+        let mut bad = ct[0].clone();
+        bad[0] ^= 1;
+        assert!(o.open_chunk(&bad).is_err());
+        let mut bigger = ct[0].clone();
+        bigger.push(0);
+        assert_eq!(o.open_chunk(&bigger).err(), Some(STREAM.err("extra bytes")));
+        assert_eq!(
+            o.finish().err(),
+            Some(STREAM.err("manifest ciphertext mismatch"))
+        );
+    }
+
+    #[test]
+    fn result_padding_buckets_and_validates_strictly() {
+        assert_eq!(padded_result_len(0).unwrap(), RESULT_PAD_MIN_BUCKET);
+        assert_eq!(padded_result_len(41).unwrap(), RESULT_PAD_MIN_BUCKET);
+        assert_eq!(
+            padded_result_len(RESULT_PAD_MIN_BUCKET - 16).unwrap(),
+            RESULT_PAD_MIN_BUCKET
+        );
+        assert_eq!(
+            padded_result_len(RESULT_PAD_MIN_BUCKET - 15).unwrap(),
+            RESULT_PAD_MIN_BUCKET * 2
+        );
+        assert_eq!(padded_result_len(2 * 1024 * 1024).unwrap(), 4 * 1024 * 1024);
+
+        for raw in [
+            vec![],
+            vec![0x42; 41],
+            vec![0x5a; (RESULT_PAD_MIN_BUCKET - 16) as usize],
+            vec![0x7c; (RESULT_PAD_MIN_BUCKET - 15) as usize],
+            vec![0x11; 2 * 1024 * 1024],
+        ] {
+            let mut reader = PaddedResultReader::new(raw.as_slice(), raw.len() as u64).unwrap();
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).unwrap();
+            assert_eq!(
+                out.len() as u64,
+                padded_result_len(raw.len() as u64).unwrap()
+            );
+            assert_eq!(unpad_result_member(&out).unwrap(), raw.as_slice());
+        }
+
+        let mut short_reader = PaddedResultReader::new(b"hi".as_slice(), 10).unwrap();
+        let mut sink = Vec::new();
+        assert!(short_reader.read_to_end(&mut sink).is_err());
+
+        let mut padded = Vec::new();
+        PaddedResultReader::new(b"abc".as_slice(), 3)
+            .unwrap()
+            .read_to_end(&mut padded)
+            .unwrap();
+        let mut bad_magic = padded.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            unpad_result_member(&bad_magic).err(),
+            Some(STREAM.err("bad pad magic"))
+        );
+        let mut nonzero = padded.clone();
+        *nonzero.last_mut().unwrap() = 1;
+        assert_eq!(
+            unpad_result_member(&nonzero).err(),
+            Some(STREAM.err("nonzero pad"))
+        );
+        assert_eq!(
+            unpad_result_member(&padded[..padded.len() - 1]).err(),
+            Some(STREAM.err("bad pad size"))
+        );
+        let mut extra = padded.clone();
+        extra.push(0);
+        assert_eq!(
+            unpad_result_member(&extra).err(),
+            Some(STREAM.err("bad pad bucket"))
+        );
     }
 }

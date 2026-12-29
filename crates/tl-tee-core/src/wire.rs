@@ -51,11 +51,30 @@ pub const GRANT_TTL_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
 const WIRE: Domain = Domain("wire");
 const UNSIGNED: CoreError = WIRE.err("unsigned");
 
+/// Reserved protocol filenames that must never appear as an input bundle or output member name.
+pub const RESERVED_MEMBER_NAMES: &[&str] = &[
+    "manifest",
+    "manifest.bin",
+    "wrapped_keys.bin",
+    "receipt.bin",
+    "worker.jwt",
+    "job.json",
+];
+
 /// Ids become file names, so none may start with a dot: neither `..` nor a hidden file is an id.
 pub fn validate_id(s: &str) -> CoreResult<()> {
     let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
     let ok = (1..=128).contains(&s.len()) && !s.starts_with('.') && s.bytes().all(allowed);
     WIRE.check(ok, "bad id")
+}
+
+/// Validates an input bundle or result member name: valid id and not a reserved protocol filename
+/// (checked case-insensitively to prevent collisions on case-insensitive filesystems such as APFS).
+pub fn validate_member_name(s: &str) -> CoreResult<()> {
+    validate_id(s)?;
+    let lower = s.to_ascii_lowercase();
+    let reserved = RESERVED_MEMBER_NAMES.iter().any(|r| *r == lower);
+    WIRE.check(!reserved, "reserved member name")
 }
 
 pub fn validate_digits_id(s: &str) -> CoreResult<()> {
@@ -138,6 +157,17 @@ impl Codec<'_> {
         WIRE.check(fits, "truncated").map(|()| len)
     }
 
+    /// Moves a number of bytes or items, checking `max` before any per-item allocation or decode.
+    fn len_capped(&mut self, len: usize, max: usize, err: &'static str) -> CoreResult<usize> {
+        let len = u32::try_from(len).map_err(|_| WIRE.err("too long"))?;
+        let mut bytes = len.to_be_bytes();
+        self.raw(&mut bytes)?;
+        let len = u32::from_be_bytes(bytes) as usize;
+        WIRE.check(len <= max, err)?;
+        let fits = !matches!(self, Self::Read(rest) if len > rest.len());
+        WIRE.check(fits, "truncated").map(|()| len)
+    }
+
     fn text(&mut self, v: &mut String, rule: Rule) -> CoreResult<()> {
         v.fields(self)?;
         rule(v)
@@ -145,22 +175,35 @@ impl Codec<'_> {
 
     /// One of a grant's two allowlists.
     fn allowlist(&mut self, v: &mut Vec<String>, rule: Rule) -> CoreResult<()> {
-        v.fields(self)?;
-        WIRE.check(v.len() <= MAX_ALLOWED_ITEMS, "allowlist too long")?;
+        let len = self.len_capped(v.len(), MAX_ALLOWED_ITEMS, "allowlist too long")?;
+        let mut items = mem::take(v).into_iter();
+        for _ in 0..len {
+            let mut item = items.next().unwrap_or_default();
+            item.fields(self)?;
+            v.push(item);
+        }
         validate_list(v, rule)
     }
 
-    /// A non-empty map whose keys are valid ids.
-    fn map<T: Fields + Default>(&mut self, v: &mut BTreeMap<String, T>) -> CoreResult<()> {
-        v.fields(self)?;
-        WIRE.check(!v.is_empty(), "empty map")?;
-        v.keys().try_for_each(|id| validate_id(id))
-    }
-
-    /// A map with one entry per input bundle, or per file of the result.
+    /// A non-empty map with at most `MAX_BUNDLES` entries whose keys are valid non-reserved member
+    /// names, distinct even under ASCII case folding (protecting case-insensitive filesystems).
     fn bundles<T: Fields + Default>(&mut self, v: &mut BTreeMap<String, T>) -> CoreResult<()> {
-        self.map(v)?;
-        WIRE.check(v.len() <= MAX_BUNDLES, "too many bundles")
+        let len = self.len_capped(v.len(), MAX_BUNDLES, "too many bundles")?;
+        WIRE.check(len > 0, "empty map")?;
+        let mut items = mem::take(v).into_iter();
+        let mut seen_lower = std::collections::BTreeSet::new();
+        for _ in 0..len {
+            let (mut key, mut value) = items.next().unwrap_or_default();
+            key.fields(self)?;
+            validate_member_name(&key)?;
+            value.fields(self)?;
+            let ascends = v.last_key_value().is_none_or(|(last, _)| *last < key);
+            WIRE.check(ascends, "map order")?;
+            let folded = key.to_ascii_lowercase();
+            WIRE.check(seen_lower.insert(folded), "duplicate member name")?;
+            v.insert(key, value);
+        }
+        Ok(())
     }
 }
 
@@ -956,6 +999,52 @@ mod tests {
             assert!(validate_id(bad).is_err(), "{bad:?}");
         }
         assert!(validate_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn reserved_and_case_colliding_member_names_are_rejected_and_caps_run_before_decode() {
+        for bad in [
+            "manifest",
+            "Manifest",
+            "manifest.bin",
+            "Manifest.BIN",
+            "wrapped_keys.bin",
+            "receipt.bin",
+            "worker.jwt",
+            "job.json",
+            "../x",
+        ] {
+            assert!(validate_member_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_member_name("graph.db").is_ok());
+
+        let m = meta(1, 16);
+        let manifest_with = |names: &[&str]| InputManifestV4 {
+            bundles: names.iter().map(|n| ((*n).into(), m.clone())).collect(),
+        };
+        assert_eq!(
+            encode_message(&manifest_with(&["manifest.bin"])).err(),
+            Some(WIRE.err("reserved member name"))
+        );
+        assert_eq!(
+            encode_message(&manifest_with(&["Graph.db", "graph.db"])).err(),
+            Some(WIRE.err("duplicate member name"))
+        );
+        let mut raw = vec![WIRE_VERSION];
+        raw.extend_from_slice(&(MAX_BUNDLES as u32 + 1).to_be_bytes());
+        assert_eq!(
+            decode_message::<InputManifestV4>(&raw).err(),
+            Some(WIRE.err("too many bundles"))
+        );
+
+        let mut raw_allow = vec![WIRE_VERSION];
+        raw_allow.extend_from_slice(&(MAX_ALLOWED_ITEMS as u32 + 1).to_be_bytes());
+        let mut c = Codec::Read(&raw_allow[1..]);
+        let mut out = Vec::new();
+        assert_eq!(
+            c.allowlist(&mut out, validate_sha256_digest).err(),
+            Some(WIRE.err("allowlist too long"))
+        );
     }
 
     #[test]

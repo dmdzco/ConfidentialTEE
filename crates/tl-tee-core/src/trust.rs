@@ -11,8 +11,10 @@ use webpki::anchor_from_trusted_cert;
 use crate::attest::MAX_CLOCK_SKEW_SECS;
 use crate::crypto::{ct_eq, sha256, sha256_hex, sha256_parts, verify_signature};
 use crate::json::{Field, JsonValue, Obj};
-use crate::wire::{lists_weights, signing_input, Codec, Fields, GRANT_TTL_SECS};
-use crate::wire::{validate_hex64, validate_list, validate_sha256_digest, validate_weights_hash};
+use crate::wire::{
+    lists_weights, signing_input, validate_hex64, validate_list, validate_sha256_digest,
+    validate_weights_hash, Codec, Fields, GRANT_TTL_SECS, MAX_ALLOWED_ITEMS,
+};
 use crate::{b64_decode_fixed, hex_decode_fixed, CoreResult, Domain};
 
 const P256_SPKI_PREFIX: [u8; 26] = [
@@ -28,6 +30,20 @@ const REKOR: Domain = Domain("rekor");
 
 fn not_empty(s: &str) -> CoreResult<()> {
     TRUST.check(!s.is_empty(), "empty")
+}
+
+/// Validates a pinned Cloud Run scheduler host (`<service>.run.app`).
+pub fn validate_scheduler_host(host: &str) -> CoreResult<()> {
+    let service = host.strip_suffix(".run.app");
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(plain)
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let ok = service.is_some_and(|s| s.len() <= 245 && s.split('.').all(label));
+    TRUST.check(ok, "bad scheduler host")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,9 +218,20 @@ impl RootsV1 {
             self.open_envelope(raw, "tl.worker-policy/v3", "policy_sha256_hex")?;
         let version = o.take("policy_version")?;
         let floor = self.min_policy_version.max(min);
+        let has_scheduler_hosts = o.0.contains_key("allowed_scheduler_hosts");
+        let allowed_scheduler_hosts: Vec<String> = o.take_or("allowed_scheduler_hosts", vec![])?;
+        if has_scheduler_hosts {
+            TRUST.check(!allowed_scheduler_hosts.is_empty(), "empty scheduler hosts")?;
+            TRUST.check(
+                allowed_scheduler_hosts.len() <= MAX_ALLOWED_ITEMS,
+                "too many scheduler hosts",
+            )?;
+            validate_list(&allowed_scheduler_hosts, validate_scheduler_host)?;
+        }
         let policy = VerifiedWorkerPolicy {
             workload: take_workload(&mut o, payload, version, floor, now)?,
             allowed_weights_hashes: o.take("allowed_weights_hashes")?,
+            allowed_scheduler_hosts,
         };
         validate_list(&policy.allowed_weights_hashes, validate_weights_hash)?;
         o.done()?;
@@ -313,6 +340,7 @@ pub struct SignedWorkload {
 pub struct VerifiedWorkerPolicy {
     pub workload: SignedWorkload,
     pub allowed_weights_hashes: Vec<String>,
+    pub allowed_scheduler_hosts: Vec<String>,
 }
 
 impl VerifiedWorkerPolicy {
@@ -367,11 +395,19 @@ impl Fields for TrustDocs {
 }
 
 impl TrustDocs {
-    pub fn verify(&self, expected_roots_sha256: &str, now: i64) -> CoreResult<VerifiedTrustBundle> {
-        let (min_policy, min_release) = (self.min_policy_version, self.min_broker_release_version);
+    /// Verifies trust documents using caller-trusted rollback floors (taking `max` with the
+    /// pinned roots document's own floors) rather than floors deserialized inside `self`.
+    pub fn verify_with_floors(
+        &self,
+        expected_roots_sha256: &str,
+        min_policy_version: u64,
+        min_broker_release_version: u64,
+        now: i64,
+    ) -> CoreResult<VerifiedTrustBundle> {
         let roots = RootsV1::parse_pinned(&self.roots, expected_roots_sha256)?;
-        let worker_policy = roots.worker_policy(&self.policy, now, min_policy)?;
-        let broker_release = roots.broker_release(&self.broker_release, now, min_release)?;
+        let worker_policy = roots.worker_policy(&self.policy, now, min_policy_version)?;
+        let broker_release =
+            roots.broker_release(&self.broker_release, now, min_broker_release_version)?;
         let (wp, br) = (&worker_policy.workload, &broker_release.workload);
         let version_ok = wp.version >= broker_release.min_worker_policy_version;
         TRUST.check(version_ok && wp.project_id == br.project_id, "linkage")?;
@@ -382,6 +418,15 @@ impl TrustDocs {
             worker_policy,
             broker_release,
         })
+    }
+
+    pub fn verify(&self, expected_roots_sha256: &str, now: i64) -> CoreResult<VerifiedTrustBundle> {
+        self.verify_with_floors(
+            expected_roots_sha256,
+            self.min_policy_version,
+            self.min_broker_release_version,
+            now,
+        )
     }
 }
 
@@ -725,5 +770,69 @@ mod tests {
         // An interior node cannot be passed off as a leaf: leaf hashes are domain-separated.
         let interior = [leaves[0], leaves[1]].concat();
         assert_ne!(sha256_parts(&[&[0], &interior]), left);
+    }
+
+    #[test]
+    fn allowed_scheduler_hosts_and_verify_with_floors_are_enforced() {
+        let mut world = World::new();
+        let good = world.verify();
+        assert!(good.worker_policy.allowed_scheduler_hosts.is_empty());
+
+        // Caller-supplied trusted floors override lower floors embedded in untrusted TrustDocs.
+        world.docs.min_policy_version = 1;
+        world.docs.min_broker_release_version = 1;
+        assert_eq!(
+            world
+                .docs
+                .verify_with_floors(&world.roots_sha256, 6, 1, NOW)
+                .err(),
+            Some(TRUST.err("version rollback"))
+        );
+        assert_eq!(
+            world
+                .docs
+                .verify_with_floors(&world.roots_sha256, 1, 3, NOW)
+                .err(),
+            Some(TRUST.err("version rollback"))
+        );
+        assert!(world
+            .docs
+            .verify_with_floors(&world.roots_sha256, 5, 2, NOW)
+            .is_ok());
+
+        let roots = good.roots;
+        let check_hosts = |hosts: &[&str]| {
+            let doc = worker_policy(5).val("allowed_scheduler_hosts", text(hosts));
+            let raw = world.publish_policy(&doc).envelope;
+            roots.worker_policy(&raw, NOW, 1)
+        };
+        let ok = check_hosts(&["teegen-ab12-uc.a.run.app"]).unwrap();
+        assert_eq!(ok.allowed_scheduler_hosts, ["teegen-ab12-uc.a.run.app"]);
+        assert_eq!(
+            check_hosts(&[]).err(),
+            Some(TRUST.err("empty scheduler hosts"))
+        );
+        for bad in [
+            "evil.example.com",
+            "BAD.run.app",
+            "run.app",
+            ".run.app",
+            "a..run.app",
+            "-bad.run.app",
+        ] {
+            assert_eq!(
+                check_hosts(&[bad]).err(),
+                Some(TRUST.err("bad scheduler host")),
+                "{bad}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_ALLOWED_ITEMS)
+            .map(|i| format!("s{i}.run.app"))
+            .collect();
+        let many_refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            check_hosts(&many_refs).err(),
+            Some(TRUST.err("too many scheduler hosts"))
+        );
     }
 }

@@ -77,11 +77,70 @@ pub fn verify_ignore_loglevel_off(raw: &str) -> Result<(), &'static str> {
     ensure(disabled, "ignore_loglevel_unreadable")
 }
 
-/// Refuses `/proc/sys/kernel/sysrq` when nonzero or unparseable, preventing host-triggered SysRq
-/// dumps (e.g. serial break) from writing kernel state onto `ttyS0`.
-pub fn verify_sysrq_disabled(raw: &str) -> Result<(), &'static str> {
+/// Validates `/proc/sys/kernel/sysrq`. Confidential Space `261100` boots with read-only
+/// `/proc/sys/kernel/sysrq = 1` (empirically confirmed via `tcb-probe-f112f5`), and PID 1
+/// intentionally lacks `CAP_SYS_ADMIN` to change it. Accepts `0`, stock `1`, and restricted
+/// safe bitmasks (`(mask & !0xb0) == 0`, e.g. `176`), while failing closed on unexpected masks
+/// or unparseable values. `/proc/sys` and `/proc/sysrq-trigger` are verified `ST_RDONLY` in
+/// PID 1 and `vLLM` (and absent in `box`), `console_loglevel <= 1` and `ignore_loglevel = N`
+/// stay enforced every 100 ms, and GCE sets `serial-port-enable=FALSE` to disable serial input.
+pub fn verify_sysrq_knob(raw: &str) -> Result<(), &'static str> {
     let mask = raw.trim().parse::<u32>().map_err(|_| "sysrq_unreadable")?;
-    ensure(mask == 0, "sysrq_enabled")
+    ensure(
+        mask == 0 || mask == 1 || (mask & !0xb0) == 0,
+        "sysrq_enabled",
+    )
+}
+
+/// Validates `/proc/cmdline` does not contain `sysrq_always_enabled` (or an enabled assignment).
+pub fn verify_cmdline_no_sysrq_always(raw: &str) -> Result<(), &'static str> {
+    const FLAG: &str = "SYSRQ_ALWAYS_ENABLED";
+    for tok in raw.split_whitespace() {
+        let (key, val) = tok
+            .split_once('=')
+            .map_or((tok, None), |(k, v)| (k, Some(v)));
+        if key.eq_ignore_ascii_case(FLAG) {
+            let on = val.is_none_or(|v| {
+                let v = v.trim();
+                v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("yes")
+                    || v.eq_ignore_ascii_case("on")
+            });
+            if on {
+                return Err("sysrq_cmdline_enabled");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates `/proc/sys/kernel/core_pattern` is not piped to a handler. Confidential Space `261100`
+/// ships `|/bin/false` (an intentional core-discard pipe), which is allowed; every other pipe fails closed.
+pub fn verify_core_pattern_not_piped(raw: &str) -> Result<(), &'static str> {
+    let trimmed = raw.trim();
+    ensure(
+        trimmed == "|/bin/false" || !trimmed.starts_with('|'),
+        "core_pattern_piped",
+    )
+}
+
+/// Validates `/proc/sys/fs/suid_dumpable` is `0`, or CS `261100`'s `2` (`suidsafe`) strictly when
+/// `/proc/sys/kernel/core_pattern` is the exact discard pipe `|/bin/false`.
+pub fn verify_suid_dumpable_with_core_pattern(
+    raw: &str,
+    core_pattern: Option<&str>,
+) -> Result<(), &'static str> {
+    match raw.trim() {
+        "0" => Ok(()),
+        "2" if core_pattern.map(str::trim) == Some("|/bin/false") => Ok(()),
+        _ => Err("suid_dumpable_enabled"),
+    }
+}
+
+/// Validates `/proc/sys/fs/suid_dumpable` is strictly `0`.
+pub fn verify_suid_dumpable_zero(raw: &str) -> Result<(), &'static str> {
+    verify_suid_dumpable_with_core_pattern(raw, None)
 }
 
 /// Reads an optional sysfs/procfs knob: `NotFound` is permitted when the kernel omits the knob,
@@ -163,7 +222,16 @@ pub const BOX_ALLOWED_SYSCALLS: &[u32] = &[
 /// killed before sealing/upload); the box's strict allowlist still refuses all of them.
 pub const SERVER_REFUSED_SYSCALLS: &[u32] = &[
     272, 308, 165, 166, 155, 161, 442, 428, 429, 430, 431, 432, 433, 101, 310, 311, 438, 321, 298,
-    304, 248, 249, 250, 175, 313, 246, 320, 103, 317, 323, 312, 440,
+    304, 248, 249, 250, 175, 313, 246, 320, 103, 317, 323, 312, 440, 154, 303, 278, 447, 448, 457,
+    458, 467,
+];
+/// `prctl(2)` options refused inside `vLLM` to prevent `comm` injection, re-enabling core dumps,
+/// or tampering with seccomp/ptrace policy.
+const SERVER_REFUSED_PRCTL: &[u32] = &[
+    4,           // PR_SET_DUMPABLE
+    15,          // PR_SET_NAME
+    22,          // PR_SET_SECCOMP
+    0x5961_6D61, // PR_SET_PTRACER
 ];
 /// Calls that answer as if this kernel did not have them (`io_uring_*`, `clone3`), which hide
 /// their arguments from a filter and have standard fallbacks.
@@ -293,7 +361,18 @@ pub fn build_server_filter() -> Result<Vec<SockFilter>, &'static str> {
     socket.extend(one_of(2, &[NETLINK_ROUTE], eperm));
     // Restrict socketpair(2) strictly to AF_UNIX (1), refusing AF_VSOCK / AF_INET / AF_NETLINK.
     let socketpair = one_of(0, &[1], eperm);
-    let ruled = [(56, clone_blk), (41, socket), (53, socketpair)];
+    let mut prctl = vec![ins(LD, 0, 0, 16)];
+    for &op in SERVER_REFUSED_PRCTL {
+        prctl.push(ins(JEQ, 0, 1, op));
+        prctl.push(eperm);
+    }
+    prctl.push(ret_allow());
+    let ruled = [
+        (56, clone_blk),
+        (41, socket),
+        (53, socketpair),
+        (157, prctl),
+    ];
     finish_filter(prog, ruled, ret_allow())
 }
 
@@ -434,8 +513,17 @@ impl SandboxProfile {
 /// Bounds PID 1's core dumps with `set`, which sets the soft and the hard limit to so many bytes and says
 /// if it could. One byte is best, see `sandbox::harden_pid1`. A container that starts with a hard limit of
 /// 0 may not raise it, and then that is what holds.
+/// Sets `RLIMIT_CORE` to 1 byte (preferred: stops piped `core_pattern` dumps too), falling back to
+/// 0 when the container hard limit prevents raising it. Returns `true` if 1 byte was set.
+pub fn limit_cores_reporting(set: impl Fn(u64) -> bool) -> Result<bool, &'static str> {
+    if set(1) {
+        return Ok(true);
+    }
+    ensure(set(0), "rlimit_core_failed").map(|()| false)
+}
+
 pub fn limit_cores(set: impl Fn(u64) -> bool) -> Result<(), &'static str> {
-    ensure(set(1) || set(0), "rlimit_core_failed")
+    limit_cores_reporting(set).map(drop)
 }
 
 fn check_path(p: &Path) -> Result<(), &'static str> {
@@ -462,10 +550,10 @@ mod tests {
             "984cc6bbe11443d0835f55d1618d2fce73ef47a726cd81a5e7bdf49be6212340"
         );
         let srv_prog = build_server_filter().unwrap();
-        assert_eq!(srv_prog.len(), 103);
+        assert_eq!(srv_prog.len(), 130);
         assert_eq!(
             sha256_hex(&encode_bpf_bytes(&srv_prog)),
-            "6b41f2a3a8d3384bb98deefca8a691a3786ba7a4a6bb7dd7959cc00ed88ec5ab"
+            "5ea7bdbd0e6f6435af6e5874d0423c47a8990aec7fa3262220a3a73ed48d3a71"
         );
     }
 
@@ -765,20 +853,20 @@ mod tests {
                 "{bogus:?}"
             );
         }
-        // sysrq parameter guard.
-        for ok in ["0\n", "0", "  0  \n"] {
-            assert_eq!(verify_sysrq_disabled(ok), Ok(()), "{ok:?}");
+        // sysrq parameter guard (CS 261100 ships read-only 1; 0 and safe 0xb0 masks allowed).
+        for ok in ["0\n", "0", "  0  \n", "1\n", "176\n"] {
+            assert_eq!(verify_sysrq_knob(ok), Ok(()), "{ok:?}");
         }
-        for enabled in ["1\n", "16", "176\n", "255"] {
+        for enabled in ["2\n", "8", "255"] {
             assert_eq!(
-                verify_sysrq_disabled(enabled),
+                verify_sysrq_knob(enabled),
                 Err("sysrq_enabled"),
                 "{enabled:?}"
             );
         }
         for bogus in ["", "   \n", "-1", "abc"] {
             assert_eq!(
-                verify_sysrq_disabled(bogus),
+                verify_sysrq_knob(bogus),
                 Err("sysrq_unreadable"),
                 "{bogus:?}"
             );
@@ -802,7 +890,7 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check_optional_knob(&missing, verify_sysrq_disabled, "sysrq_unreadable"),
+            check_optional_knob(&missing, verify_sysrq_knob, "sysrq_unreadable"),
             Ok(())
         );
 
@@ -817,7 +905,7 @@ mod tests {
             Err("ignore_loglevel_unreadable")
         );
         assert_eq!(
-            check_optional_knob(&dir, verify_sysrq_disabled, "sysrq_unreadable"),
+            check_optional_knob(&dir, verify_sysrq_knob, "sysrq_unreadable"),
             Err("sysrq_unreadable")
         );
 
@@ -843,14 +931,14 @@ mod tests {
         );
 
         let sysrq = dir.join("sysrq");
-        std::fs::write(&sysrq, "0\n").unwrap();
-        assert_eq!(
-            check_optional_knob(&sysrq, verify_sysrq_disabled, "sysrq_unreadable"),
-            Ok(())
-        );
         std::fs::write(&sysrq, "1\n").unwrap();
         assert_eq!(
-            check_optional_knob(&sysrq, verify_sysrq_disabled, "sysrq_unreadable"),
+            check_optional_knob(&sysrq, verify_sysrq_knob, "sysrq_unreadable"),
+            Ok(())
+        );
+        std::fs::write(&sysrq, "255\n").unwrap();
+        assert_eq!(
+            check_optional_knob(&sysrq, verify_sysrq_knob, "sysrq_unreadable"),
             Err("sysrq_enabled")
         );
 
@@ -932,6 +1020,87 @@ mod tests {
         assert_eq!(boxed.max_threads(), 1024);
         assert_eq!(good.gid(), GID_VLLM_SOCK);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn server_filter_refuses_dangerous_prctl_and_extra_syscalls() {
+        let srv = build_server_filter().unwrap();
+        let eperm = RET_ERRNO | LINUX_EPERM;
+        for op in SERVER_REFUSED_PRCTL {
+            assert_eq!(decide(&srv, 157, [u64::from(*op), 0, 0, 0, 0, 0]), eperm);
+        }
+        assert_eq!(decide(&srv, 157, [16, 0, 0, 0, 0, 0]), RET_ALLOW); // PR_GET_NAME
+        assert_eq!(decide(&srv, 135, [0, 0, 0, 0, 0, 0]), RET_ALLOW); // personality
+        for nr in [154, 303, 278, 447, 448, 457, 458, 467] {
+            assert_eq!(decide(&srv, nr, [0; 6]), eperm, "syscall {nr}");
+        }
+    }
+
+    #[test]
+    fn boot_hardening_validators_fail_closed() {
+        for ok in [
+            "",
+            "console=ttyS0 quiet",
+            "sysrq_always_enabled=0",
+            "sysrq_always_enabled=false",
+        ] {
+            assert_eq!(verify_cmdline_no_sysrq_always(ok), Ok(()), "{ok:?}");
+        }
+        for bad in [
+            "sysrq_always_enabled",
+            "console=ttyS0 sysrq_always_enabled=1",
+            "sysrq_always_enabled=true",
+            "sysrq_always_enabled=ON",
+        ] {
+            assert_eq!(
+                verify_cmdline_no_sysrq_always(bad),
+                Err("sysrq_cmdline_enabled"),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(verify_core_pattern_not_piped("core"), Ok(()));
+        assert_eq!(verify_core_pattern_not_piped("|/bin/false\n"), Ok(()));
+        assert_eq!(
+            verify_core_pattern_not_piped("|/bin/false --extra"),
+            Err("core_pattern_piped")
+        );
+        assert_eq!(
+            verify_core_pattern_not_piped("| /bin/false"),
+            Err("core_pattern_piped")
+        );
+        assert_eq!(
+            verify_core_pattern_not_piped(" |/usr/lib/systemd/systemd-coredump"),
+            Err("core_pattern_piped")
+        );
+        assert_eq!(verify_suid_dumpable_with_core_pattern("0\n", None), Ok(()));
+        assert_eq!(
+            verify_suid_dumpable_with_core_pattern("2\n", Some("|/bin/false\n")),
+            Ok(())
+        );
+        assert_eq!(
+            verify_suid_dumpable_with_core_pattern("2\n", Some("core")),
+            Err("suid_dumpable_enabled")
+        );
+        assert_eq!(
+            verify_suid_dumpable_with_core_pattern("2\n", None),
+            Err("suid_dumpable_enabled")
+        );
+        assert_eq!(
+            verify_suid_dumpable_with_core_pattern("1\n", Some("|/bin/false")),
+            Err("suid_dumpable_enabled")
+        );
+        assert_eq!(verify_suid_dumpable_zero("0\n"), Ok(()));
+        assert_eq!(
+            verify_suid_dumpable_zero("1\n"),
+            Err("suid_dumpable_enabled")
+        );
+        assert_eq!(
+            verify_suid_dumpable_zero("2\n"),
+            Err("suid_dumpable_enabled")
+        );
+        assert_eq!(limit_cores_reporting(|n| n == 1), Ok(true));
+        assert_eq!(limit_cores_reporting(|n| n == 0), Ok(false));
+        assert_eq!(limit_cores_reporting(|_| false), Err("rlimit_core_failed"));
     }
 
     #[test]
